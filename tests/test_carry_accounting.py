@@ -872,7 +872,7 @@ def test_r2_f1_hl_multi_dex_and_unified_account_equity() -> None:
             if rtype == "spotClearinghouseState":
                 return {
                     "balances": [
-                        {"coin": "USDC", "total": "600.00", "hold": "20.00"},
+                        {"coin": "USDC", "total": "615.00", "hold": "20.00"},
                         {"coin": "PURR", "total": "500.00", "hold": "0.00"},
                     ]
                 }
@@ -889,7 +889,7 @@ def test_r2_f1_hl_multi_dex_and_unified_account_equity() -> None:
     def pm_http(_m: str, _u: str, *, body=None, **_kw):
         rtype = body.get("type")
         if rtype == "spotClearinghouseState":
-            return {"balances": [{"coin": "USDC", "total": "600.00", "hold": "150.00"}]}
+            return {"balances": [{"coin": "USDC", "total": "615.00", "hold": "150.00"}]}
         return unified_http({"userAbstraction": "portfolioMargin"})(_m, _u, body=body)
 
     snap_pm = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=pm_http).fetch_venue_equity(
@@ -1431,3 +1431,171 @@ def test_r2_f12_depleted_zero_negative_equity_alerts(tmp_path: Path) -> None:
     assert any("[告警][严重] OKX 账户权益耗尽" in s for s in subjects)
     assert any("[告警][严重] BYBIT 可用保证金偏低" in s for s in subjects)
     led.close()
+
+
+
+def test_r3_f1_hl_unified_no_cross_upl_double_count_and_isolated_positions() -> None:
+    env = _placeholder_env()
+    now_s = 1_800_000_500
+
+    # Case A: cross-only unifiedAccount (USDC.total=615 already includes +15 open cross unrealizedPnl)
+    def cross_only_http(_m: str, _u: str, *, body=None, **_kw):
+        rtype = body.get("type")
+        if rtype == "userAbstraction":
+            return "unifiedAccount"
+        if rtype == "clearinghouseState":
+            if body.get("dex") == "xyz":
+                return {
+                    "marginSummary": {"accountValue": "615.00", "totalMarginUsed": "40.00"},
+                    "withdrawable": "515.00",
+                    "assetPositions": [
+                        {
+                            "position": {
+                                "coin": "xyz:NVDA",
+                                "szi": "2.0",
+                                "unrealizedPnl": "5.00",
+                                "leverage": {"type": "cross", "value": 5},
+                            }
+                        }
+                    ],
+                }
+            return {
+                "marginSummary": {"accountValue": "615.00", "totalMarginUsed": "60.00"},
+                "withdrawable": "515.00",
+                "assetPositions": [
+                    {
+                        "position": {
+                            "coin": "SOL",
+                            "szi": "1.0",
+                            "unrealizedPnl": "10.00",
+                            "leverage": {"type": "cross", "value": 5},
+                        }
+                    }
+                ],
+            }
+        if rtype == "spotClearinghouseState":
+            return {"balances": [{"coin": "USDC", "total": "615.00", "hold": "20.00"}]}
+        raise AssertionError(body)
+
+    snap_cross = CarryStartupAccountReader(
+        environment="mainnet", environ=env, http_request=cross_only_http
+    ).fetch_venue_equity("HL", now_s=now_s)
+    assert snap_cross is not None
+    assert snap_cross.equity_usd == D("615.00")
+    assert snap_cross.wallet_balance_usd == D("600.00")
+    assert snap_cross.available_margin_usd == D("515.00")
+
+    # Case B: mixed cross (+15 uPnL inside USDC.total=615) and isolated (marginUsed=100, uPnL=-10)
+    def mixed_http(_m: str, _u: str, *, body=None, **_kw):
+        rtype = body.get("type")
+        if rtype == "userAbstraction":
+            return "unifiedAccount"
+        if rtype == "clearinghouseState":
+            if body.get("dex") == "xyz":
+                return {
+                    "marginSummary": {"accountValue": "0.00", "totalMarginUsed": "0.00"},
+                    "withdrawable": "0.00",
+                    "assetPositions": [],
+                }
+            return {
+                "marginSummary": {"accountValue": "705.00", "totalMarginUsed": "150.00"},
+                "withdrawable": "555.00",
+                "assetPositions": [
+                    {
+                        "position": {
+                            "coin": "SOL",
+                            "szi": "1.0",
+                            "unrealizedPnl": "15.00",
+                            "leverage": {"type": "cross", "value": 5},
+                        }
+                    },
+                    {
+                        "position": {
+                            "coin": "ETH",
+                            "szi": "-0.5",
+                            "unrealizedPnl": "-10.00",
+                            "marginUsed": "100.00",
+                            "leverage": {"type": "isolated", "value": 3},
+                        }
+                    },
+                ],
+            }
+        if rtype == "spotClearinghouseState":
+            return {"balances": [{"coin": "USDC", "total": "615.00", "hold": "0.00"}]}
+        raise AssertionError(body)
+
+    snap_mixed = CarryStartupAccountReader(
+        environment="mainnet", environ=env, http_request=mixed_http
+    ).fetch_venue_equity("HL", now_s=now_s)
+    assert snap_mixed is not None
+    assert snap_mixed.equity_usd == D("705.00")
+    assert snap_mixed.wallet_balance_usd == D("700.00")
+    assert snap_mixed.available_margin_usd == D("555.00")
+
+
+def test_r3_f2_hl_portfolio_margin_non_usdc_collateral_fails_safely(tmp_path: Path) -> None:
+    env = _placeholder_env()
+    now_s = int(datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+
+    def hype_pm_http(_m: str, _u: str, *, body=None, **_kw):
+        rtype = body.get("type")
+        if rtype == "userAbstraction":
+            return "portfolioMargin"
+        if rtype == "clearinghouseState":
+            return {
+                "marginSummary": {"accountValue": "300.00", "totalMarginUsed": "50.00"},
+                "withdrawable": "250.00",
+                "assetPositions": [],
+            }
+        if rtype == "spotClearinghouseState":
+            return {
+                "balances": [
+                    {"coin": "HYPE", "total": "10", "hold": "0"},
+                    {"coin": "USDC", "total": "0", "hold": "0"},
+                ]
+            }
+        raise AssertionError(body)
+
+    reader = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=hype_pm_http)
+    with pytest.raises(StartupSnapshotError, match="non-USDC collateral valuation unavailable"):
+        reader.fetch_venue_equity("HL", now_s=now_s)
+
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
+    db_path = tmp_path / "r3_f2_pm.sqlite3"
+    led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="live")
+
+    class _PmOnlyReader:
+        def fetch_equity_snapshots(self, venues, *, now_s=None, errors_out=None):
+            return reader.fetch_equity_snapshots(("HL",), now_s=now_s, errors_out=errors_out)
+
+    strat = _create_carry_strategy(plan, led, mode="readonly", account_reader=_PmOnlyReader())  # type: ignore[arg-type]
+    strat.reconciled = True
+    poll_res = strat.poll_accounting_once(now_s=now_s)
+    assert poll_res["equity_saved"] == 0
+    assert poll_res["equity_errors"] == 1
+    assert "non-USDC collateral valuation unavailable" in strat._last_equity_errors["HL"]
+    assert led.latest_equity_snapshots() == []
+
+    cfg = load_email_config(_enabled_env(CARRY_DAILY_REPORT_HOUR_UTC="00:05", CARRY_EMAIL_ALERT_COOLDOWN_SECS="1800"))
+    sender = RecordingSender(cfg)
+    notifier = CarryNotifier(state_path=db_path, config=cfg, plan=plan, sender=sender, skip_existing_on_first_run=True)
+    notif_res = notifier.poll_once(now_s=now_s + 5)
+    assert notif_res.error is None
+    assert not any("权益耗尽" in s for s, _ in sender.sent)
+    led.close()
+
+    # PortfolioMargin with zero non-USDC balance succeeds cleanly
+    def zero_hype_pm_http(_m: str, _u: str, *, body=None, **_kw):
+        if body.get("type") == "spotClearinghouseState":
+            return {
+                "balances": [
+                    {"coin": "HYPE", "total": "0", "hold": "0"},
+                    {"coin": "USDC", "total": "500.00", "hold": "0"},
+                ]
+            }
+        return hype_pm_http(_m, _u, body=body)
+
+    snap_ok = CarryStartupAccountReader(
+        environment="mainnet", environ=env, http_request=zero_hype_pm_http
+    ).fetch_venue_equity("HL", now_s=now_s)
+    assert snap_ok == VenueEquitySnapshot("HL", D("500.00"), D("500.00"), D("400.00"), D("0.200000"), now_s)
