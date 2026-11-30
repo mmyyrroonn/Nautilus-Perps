@@ -318,9 +318,10 @@ def parse_bybit_tickers(
             explicit_nxt_out.add(raw)
         prev_1h = float(r["prevPrice1h"]) if r.get("prevPrice1h") not in (None, "") else None
         vol24 = float(r.get("turnover24h") or 0.0)
-        oi_usd = _opt_nonneg_float(r.get("openInterestValue"))
+        # Bybit openInterest / openInterestValue are two-sided (2x); read unilateral singleOpenInterest* only.
+        oi_usd = _opt_nonneg_float(r.get("singleOpenInterestValue"))
         if oi_usd is None:
-            oi_base = _opt_nonneg_float(r.get("openInterest"))
+            oi_base = _opt_nonneg_float(r.get("singleOpenInterest"))
             oi_usd = _opt_nonneg_float(oi_base * mark) if oi_base is not None else None
         out[sym] = LegMarketInfo(
             venue="BYBIT",

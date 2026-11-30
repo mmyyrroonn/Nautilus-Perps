@@ -206,12 +206,14 @@ def test_parse_bybit_tickers_oi_value_priority_and_base_fallback() -> None:
             "list": [
                 {
                     "symbol": "BTCUSDT",
-                    "markPrice": "60000",
-                    "bid1Price": "59999",
-                    "ask1Price": "60001",
+                    "markPrice": "50000",
+                    "bid1Price": "49999",
+                    "ask1Price": "50001",
                     "turnover24h": "5000000",
-                    "openInterestValue": "1500000.5",
-                    "openInterest": "999",
+                    "singleOpenInterestValue": "10000",
+                    "singleOpenInterest": "0.2",
+                    "openInterestValue": "20000",
+                    "openInterest": "0.4",
                 },
                 {
                     "symbol": "ZEROUSDT",
@@ -219,8 +221,10 @@ def test_parse_bybit_tickers_oi_value_priority_and_base_fallback() -> None:
                     "bid1Price": "9.99",
                     "ask1Price": "10.01",
                     "turnover24h": "500000",
-                    "openInterestValue": "0",
-                    "openInterest": "100",
+                    "singleOpenInterestValue": "0",
+                    "singleOpenInterest": "100",
+                    "openInterestValue": "2000",
+                    "openInterest": "200",
                 },
                 {
                     "symbol": "ETHUSDT",
@@ -228,8 +232,10 @@ def test_parse_bybit_tickers_oi_value_priority_and_base_fallback() -> None:
                     "bid1Price": "2999",
                     "ask1Price": "3001",
                     "turnover24h": "4000000",
-                    "openInterestValue": "",
-                    "openInterest": "250",
+                    "singleOpenInterestValue": "",
+                    "singleOpenInterest": "250",
+                    "openInterestValue": "1500000",
+                    "openInterest": "500",
                 },
                 {
                     "symbol": "SOLUSDT",
@@ -237,8 +243,19 @@ def test_parse_bybit_tickers_oi_value_priority_and_base_fallback() -> None:
                     "bid1Price": "149.9",
                     "ask1Price": "150.1",
                     "turnover24h": "3000000",
-                    "openInterestValue": "-10",
-                    "openInterest": "400",
+                    "singleOpenInterestValue": "-10",
+                    "singleOpenInterest": "400",
+                    "openInterestValue": "120000",
+                    "openInterest": "800",
+                },
+                {
+                    "symbol": "LEGACYUSDT",
+                    "markPrice": "100",
+                    "bid1Price": "99.9",
+                    "ask1Price": "100.1",
+                    "turnover24h": "2000000",
+                    "openInterestValue": "20000",
+                    "openInterest": "200",
                 },
                 {
                     "symbol": "BADUSDT",
@@ -246,17 +263,20 @@ def test_parse_bybit_tickers_oi_value_priority_and_base_fallback() -> None:
                     "bid1Price": "4.99",
                     "ask1Price": "5.01",
                     "turnover24h": "100000",
-                    "openInterestValue": "NaN",
-                    "openInterest": False,
+                    "singleOpenInterestValue": "NaN",
+                    "singleOpenInterest": False,
+                    "openInterestValue": "100",
+                    "openInterest": "20",
                 },
             ]
         }
     }
     legs = parse_bybit_tickers(payload, now_s=now_s)
-    assert legs["BTC"].oi_usd == pytest.approx(1_500_000.5)
+    assert legs["BTC"].oi_usd == pytest.approx(10_000.0)
     assert legs["ZERO"].oi_usd == 0.0
     assert legs["ETH"].oi_usd == pytest.approx(250.0 * 3000.0)
     assert legs["SOL"].oi_usd == pytest.approx(400.0 * 150.0)
+    assert legs["LEGACY"].oi_usd is None
     assert legs["BAD"].oi_usd is None
 
 
