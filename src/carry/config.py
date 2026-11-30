@@ -58,6 +58,9 @@ class CarryPolicy:
     taker_fast_entry_basis_bps: Decimal = Decimal("20")
     max_entry_basis_bps: Decimal = Decimal("60")
     min_24h_vol_usd: Decimal = Decimal("500000")
+    # Minimum per-leg Open Interest in USD required for entry.
+    # Default 0 keeps backward compatibility and does not affect fingerprint.
+    min_oi_usd: Decimal = Decimal("0")
     max_leg_spread_bps: Decimal = Decimal("25")
     max_price_ratio_deviation: Decimal = Decimal("0.05")
     max_1h_split_divergence: Decimal = Decimal("0.15")
@@ -186,6 +189,9 @@ class CarryPlan:
         # Preserve legacy fingerprint hashes when PR2 remediation features remain at disabled defaults.
         if not self.policy.cex_exit_defer_dual_leg_net:
             doc["policy"].pop("cex_exit_defer_dual_leg_net", None)
+        # Exclude default min_oi_usd from legacy fingerprint to preserve backward compatibility.
+        if self.policy.min_oi_usd == Decimal("0"):
+            doc["policy"].pop("min_oi_usd", None)
         if self.risk.soft_margin_guard_pct == Decimal("0"):
             doc["risk"].pop("soft_margin_guard_pct", None)
         if not self.risk.basis_stop_via_closing:
