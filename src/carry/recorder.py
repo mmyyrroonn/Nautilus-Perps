@@ -93,6 +93,7 @@ class CarryRecorder:
                         "a": leg.ask,
                         "v24": leg.vol24_usd,
                         "v1": leg.vol1h_usd,
+                        "oi": leg.oi_usd,
                     }
                 )
         cands = [

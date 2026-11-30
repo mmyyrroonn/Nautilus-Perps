@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import inspect
 import json
+import math
 import threading
 import time
 from typing import TYPE_CHECKING, Any, Callable, Mapping
@@ -80,6 +81,22 @@ def _callable_accepts_headers(fn: Callable[..., Any]) -> bool:
     return False
 
 
+def _opt_nonneg_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str):
+        val = val.strip()
+        if not val:
+            return None
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v) or v < 0.0:
+        return None
+    return 0.0 if v == 0.0 else v
+
+
 def _parse_okx_funding_row(row: Any) -> tuple[float | None, int | None, int | None]:
     """Extract (raw_funding_rate, interval_h, next_settle_ts) from an OKX funding-rate item."""
     if not isinstance(row, dict):
@@ -128,6 +145,7 @@ class LegMarketInfo:
     vol1h_usd: float | None
     fetched_ts: int
     market_id: int | None = None
+    oi_usd: float | None = None
 
     @property
     def mid(self) -> float:
@@ -181,6 +199,8 @@ def parse_hl_meta_and_ctxs(
         vol24 = float(ctx.get("dayNtlVlm") or 0.0)
         if mark <= 0 or bid <= 0 or ask <= 0:
             continue
+        oi_base = _opt_nonneg_float(ctx.get("openInterest"))
+        oi_usd = _opt_nonneg_float(oi_base * mark) if oi_base is not None else None
         out[sym] = LegMarketInfo(
             venue="HL",
             symbol=sym,
@@ -199,6 +219,7 @@ def parse_hl_meta_and_ctxs(
             vol24_usd=vol24,
             vol1h_usd=None,
             fetched_ts=now_s,
+            oi_usd=oi_usd,
         )
     return out
 
@@ -227,6 +248,9 @@ def parse_lighter_snapshots(
         if mark <= 0:
             continue
         vol24 = float(d.get("daily_quote_token_volume") or 0.0)
+        # Lighter open_interest_usd is two-sided (long + short = 2x notional); derive one-sided USD OI from open_interest * mark.
+        oi_base = _opt_nonneg_float(d.get("open_interest"))
+        oi_usd = _opt_nonneg_float(oi_base * mark) if oi_base is not None else None
         out[sym] = LegMarketInfo(
             venue="LIGHTER",
             symbol=sym,
@@ -246,6 +270,7 @@ def parse_lighter_snapshots(
             vol1h_usd=None,
             fetched_ts=now_s,
             market_id=int(d["market_id"]),
+            oi_usd=oi_usd,
         )
     return out
 
@@ -293,6 +318,10 @@ def parse_bybit_tickers(
             explicit_nxt_out.add(raw)
         prev_1h = float(r["prevPrice1h"]) if r.get("prevPrice1h") not in (None, "") else None
         vol24 = float(r.get("turnover24h") or 0.0)
+        oi_usd = _opt_nonneg_float(r.get("openInterestValue"))
+        if oi_usd is None:
+            oi_base = _opt_nonneg_float(r.get("openInterest"))
+            oi_usd = _opt_nonneg_float(oi_base * mark) if oi_base is not None else None
         out[sym] = LegMarketInfo(
             venue="BYBIT",
             symbol=sym,
@@ -311,6 +340,7 @@ def parse_bybit_tickers(
             vol24_usd=vol24,
             vol1h_usd=None,
             fetched_ts=now_s,
+            oi_usd=oi_usd,
         )
     return out
 
@@ -319,6 +349,7 @@ def parse_okx_tickers(
     inst_payload: Any,
     tickers_payload: Any,
     funding_payload: Any = None,
+    oi_payload: Any = None,
     *,
     now_s: int = 0,
 ) -> dict[str, LegMarketInfo]:
@@ -333,6 +364,17 @@ def parse_okx_tickers(
         for row in funding_payload.get("data", []):
             if isinstance(row, dict) and row.get("instId"):
                 funding_by_raw[str(row["instId"])] = _parse_okx_funding_row(row)
+
+    oi_by_raw: dict[str, tuple[float | None, float | None]] = {}
+    if isinstance(oi_payload, dict):
+        oi_rows = oi_payload.get("data", [])
+        if isinstance(oi_rows, list):
+            for row in oi_rows:
+                if isinstance(row, dict) and row.get("instId"):
+                    oi_by_raw[str(row["instId"])] = (
+                        _opt_nonneg_float(row.get("oiUsd")),
+                        _opt_nonneg_float(row.get("oiCcy")),
+                    )
 
     out: dict[str, LegMarketInfo] = {}
     for t in (tickers_payload.get("data", []) if isinstance(tickers_payload, dict) else []):
@@ -362,6 +404,13 @@ def parse_okx_tickers(
                 cur_rate_bps_h = raw_fr * 1e4 / max(1, iv)
         # OKX SWAP volCcy24h is denominated in base currency (coin units)
         vol24_usd = float(t.get("volCcy24h") or 0.0) * last
+        oi_usd: float | None = None
+        if raw in oi_by_raw:
+            raw_oi_usd, raw_oi_ccy = oi_by_raw[raw]
+            if raw_oi_usd is not None:
+                oi_usd = raw_oi_usd
+            elif raw_oi_ccy is not None:
+                oi_usd = _opt_nonneg_float(raw_oi_ccy * last)
         out[sym] = LegMarketInfo(
             venue="OKX",
             symbol=sym,
@@ -380,6 +429,7 @@ def parse_okx_tickers(
             vol24_usd=vol24_usd,
             vol1h_usd=None,
             fetched_ts=now_s,
+            oi_usd=oi_usd,
         )
     return out
 
@@ -499,6 +549,8 @@ def parse_bitget_tickers(
             vol24 = 0.0
 
         asset_class = "RWA" if meta.get("is_rwa") else classify_asset(sym)
+        oi_base = _opt_nonneg_float(r.get("holdingAmount"))
+        oi_usd = _opt_nonneg_float(oi_base * mark) if oi_base is not None else None
         out[sym] = LegMarketInfo(
             venue="BITGET",
             symbol=sym,
@@ -517,6 +569,7 @@ def parse_bitget_tickers(
             vol24_usd=vol24,
             vol1h_usd=None,
             fetched_ts=now_s,
+            oi_usd=oi_usd,
         )
     return out
 
@@ -1069,7 +1122,24 @@ class PublicCarryFeed:
                             parsed = _parse_okx_funding_row(row)
                             if any(val is not None for val in parsed):
                                 okx_bulk_fr[str(row["instId"])] = parsed
-                _merge(parse_okx_tickers(self._okx_inst_cache, tk, fr_payload, now_s=ts))
+                oi_payload = None
+                try:
+                    oi_payload = self._request(
+                        f"{self._okx_base}/api/v5/public/open-interest?instType=SWAP",
+                        None,
+                        headers=self._okx_headers,
+                    )
+                except Exception:
+                    oi_payload = None
+                _merge(
+                    parse_okx_tickers(
+                        self._okx_inst_cache,
+                        tk,
+                        fr_payload,
+                        now_s=ts,
+                        oi_payload=oi_payload,
+                    )
+                )
                 succeeded_venues.append("OKX")
             except Exception as exc:
                 venue_errors["OKX"] = f"{type(exc).__name__}: {exc}"
