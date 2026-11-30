@@ -1528,9 +1528,48 @@ def test_r3_f1_hl_unified_no_cross_upl_double_count_and_isolated_positions() -> 
         environment="mainnet", environ=env, http_request=mixed_http
     ).fetch_venue_equity("HL", now_s=now_s)
     assert snap_mixed is not None
-    assert snap_mixed.equity_usd == D("705.00")
-    assert snap_mixed.wallet_balance_usd == D("700.00")
-    assert snap_mixed.available_margin_usd == D("555.00")
+    assert snap_mixed.equity_usd == D("615.00")
+    assert snap_mixed.wallet_balance_usd == D("610.00")
+    assert snap_mixed.available_margin_usd == D("465.00")
+
+    # Case C: isolated-only unifiedAccount (USDC.total=600 already includes isolated margin; never double-counted)
+    def isolated_only_http(_m: str, _u: str, *, body=None, **_kw):
+        rtype = body.get("type")
+        if rtype == "userAbstraction":
+            return "unifiedAccount"
+        if rtype == "clearinghouseState":
+            if body.get("dex") == "xyz":
+                return {
+                    "marginSummary": {"accountValue": "0.00", "totalMarginUsed": "0.00"},
+                    "withdrawable": "0.00",
+                    "assetPositions": [],
+                }
+            return {
+                "marginSummary": {"accountValue": "600.00", "totalMarginUsed": "100.00"},
+                "withdrawable": "500.00",
+                "assetPositions": [
+                    {
+                        "position": {
+                            "coin": "ETH",
+                            "szi": "1.0",
+                            "unrealizedPnl": "0.00",
+                            "marginUsed": "100.00",
+                            "leverage": {"type": "isolated", "value": 3},
+                        }
+                    }
+                ],
+            }
+        if rtype == "spotClearinghouseState":
+            return {"balances": [{"coin": "USDC", "total": "600.00", "hold": "100.00"}]}
+        raise AssertionError(body)
+
+    snap_iso = CarryStartupAccountReader(
+        environment="mainnet", environ=env, http_request=isolated_only_http
+    ).fetch_venue_equity("HL", now_s=now_s)
+    assert snap_iso is not None
+    assert snap_iso.equity_usd == D("600.00")
+    assert snap_iso.wallet_balance_usd == D("600.00")
+    assert snap_iso.available_margin_usd == D("500.00")
 
 
 def test_r3_f2_hl_portfolio_margin_non_usdc_collateral_fails_safely(tmp_path: Path) -> None:

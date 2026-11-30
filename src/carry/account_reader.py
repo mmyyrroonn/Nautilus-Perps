@@ -1236,9 +1236,7 @@ class CarryStartupAccountReader:
         has_margin_used = False
         sum_withdrawable = Decimal("0")
         all_have_withdrawable = True
-        sum_cross_upl = Decimal("0")
-        sum_isolated_upl = Decimal("0")
-        sum_isolated_margin = Decimal("0")
+        sum_upl = Decimal("0")
 
         for dex in dexes:
             req_body: dict[str, Any] = {"type": "clearinghouseState", "user": addr}
@@ -1258,33 +1256,15 @@ class CarryStartupAccountReader:
             dex_raw_usd = _opt_decimal(ms.get("totalRawUsd"), "HL totalRawUsd")
 
             dex_has_upl = False
-            dex_cross_upl = Decimal("0")
-            dex_isolated_upl = Decimal("0")
-            dex_isolated_margin = Decimal("0")
+            dex_upl = Decimal("0")
             asset_positions = state.get("assetPositions")
             if isinstance(asset_positions, list):
                 for row in asset_positions:
                     if isinstance(row, dict) and isinstance(row.get("position"), dict):
                         pos_item = row["position"]
-                        lev = pos_item.get("leverage")
-                        lev_type = (
-                            str(lev.get("type") or "cross").strip().lower()
-                            if isinstance(lev, dict)
-                            else "cross"
-                        )
-                        is_iso = lev_type == "isolated"
                         if pos_item.get("unrealizedPnl") not in (None, ""):
-                            upl_val = _exact_decimal(pos_item.get("unrealizedPnl"), "HL unrealizedPnl")
-                            if is_iso:
-                                dex_isolated_upl += upl_val
-                            else:
-                                dex_cross_upl += upl_val
+                            dex_upl += _exact_decimal(pos_item.get("unrealizedPnl"), "HL unrealizedPnl")
                             dex_has_upl = True
-                        if is_iso:
-                            iso_margin = _opt_decimal(pos_item.get("marginUsed"), "HL isolated marginUsed")
-                            if iso_margin is not None:
-                                dex_isolated_margin += iso_margin
-            dex_upl = dex_cross_upl + dex_isolated_upl
 
             sum_equity += dex_equity
             if dex_margin_used is not None:
@@ -1294,9 +1274,7 @@ class CarryStartupAccountReader:
                 all_have_withdrawable = False
             else:
                 sum_withdrawable += dex_withdrawable
-            sum_cross_upl += dex_cross_upl
-            sum_isolated_upl += dex_isolated_upl
-            sum_isolated_margin += dex_isolated_margin
+            sum_upl += dex_upl
 
             if dex_has_upl:
                 dex_wallet = dex_equity - dex_upl
@@ -1325,8 +1303,8 @@ class CarryStartupAccountReader:
                     bal_total = _opt_decimal(row.get("total"), "HL spot balance total")
                     if bal_total is not None and bal_total > Decimal("0"):
                         raise StartupSnapshotError("HL portfolioMargin non-USDC collateral valuation unavailable")
-            equity_usd = spot_total + sum_isolated_margin + sum_isolated_upl
-            wallet_balance_usd = spot_total - sum_cross_upl + sum_isolated_margin
+            equity_usd = spot_total
+            wallet_balance_usd = spot_total - sum_upl
             used_margin_usd = max(sum_margin_used, spot_hold)
             available_margin_usd = max(Decimal("0"), equity_usd - used_margin_usd)
             margin_ratio = _calc_margin_ratio(
