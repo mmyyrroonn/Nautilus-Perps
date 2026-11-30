@@ -3961,7 +3961,7 @@ def test_testnet_public_carry_feed_urls_and_okx_demo_header(
     assert not any((b or {}).get("dex") == "xyz" for u, b, _h in testnet_calls if "hyperliquid" in u)
     assert lt_urls and all(u.startswith("https://testnet.zklighter.elliot.ai/") for u in lt_urls)
     assert byb_urls and all(u.startswith("https://api-testnet.bybit.com/") for u in byb_urls)
-    assert len(okx_calls) == 6  # instruments, tickers, instId=ANY, single-leg fallback, history, candles
+    assert len(okx_calls) == 7  # instruments, tickers, instId=ANY, open-interest, single-leg fallback, history, candles
     assert all(u.startswith("https://www.okx.com/") and h == {"x-simulated-trading": "1"} for u, h in okx_calls)
     assert all(h is None for _u, h in non_okx_calls)
 

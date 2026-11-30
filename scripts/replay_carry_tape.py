@@ -26,7 +26,7 @@ from carry.config import (  # noqa: E402
     DEX_VENUES,
     load_carry_plan,
 )
-from carry.funding_feed import LegMarketInfo  # noqa: E402
+from carry.funding_feed import LegMarketInfo, _opt_nonneg_float  # noqa: E402
 from carry.ledger import close_reason_priority  # noqa: E402
 from carry.risk import BasisStopTracker, CarryInversionTracker, FastRiskEvaluator  # noqa: E402
 from carry.signal import (  # noqa: E402
@@ -180,6 +180,7 @@ def _decode_slow_snapshot(row: Mapping[str, Any], ts_s: int) -> dict[str, dict[s
             vol24_usd=float(leg.get("v24") or 0.0),
             vol1h_usd=float(leg["v1"]) if leg.get("v1") is not None else None,
             fetched_ts=ts_s,
+            oi_usd=_opt_nonneg_float(leg.get("oi")),
         )
         snap.setdefault(sym, {})[venue] = info
     return snap
