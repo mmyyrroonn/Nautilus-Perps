@@ -8,6 +8,7 @@ __all__ = [
     "funding_feed",
     "ledger",
     "limits",
+    "notifier",
     "review",
     "risk",
     "runtime",

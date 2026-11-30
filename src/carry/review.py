@@ -10,7 +10,7 @@ import sqlite3
 import sys
 from typing import Any, Mapping
 
-from .config import CarryConfigError, load_carry_plan
+from .config import CarryConfigError, CarryPlan, load_carry_plan
 
 _MAKER_ROLES = frozenset({"MAKER_OPEN", "MAKER_CLOSE"})
 _PNL_QUANT = Decimal("0.0001")
@@ -63,15 +63,16 @@ def load_review_report(
     state_path: Path,
     *,
     config_path: Path | None = None,
+    plan: CarryPlan | None = None,
     now_s: int | None = None,
 ) -> dict[str, Any]:
     """Read Carry SQLite ledger strictly read-only without acquiring FileLock."""
     maker_fees: dict[str, Decimal] | None = None
     taker_fees: dict[str, Decimal] | None = None
-    if config_path is not None:
-        plan = load_carry_plan(config_path)
-        maker_fees = dict(plan.policy.maker_fee_bps_by_venue)
-        taker_fees = dict(plan.policy.taker_fee_bps_by_venue)
+    resolved_plan = plan if plan is not None else (load_carry_plan(config_path) if config_path is not None else None)
+    if resolved_plan is not None:
+        maker_fees = dict(resolved_plan.policy.maker_fee_bps_by_venue)
+        taker_fees = dict(resolved_plan.policy.taker_fee_bps_by_venue)
 
     conn = _open_readonly_sqlite(state_path)
     try:

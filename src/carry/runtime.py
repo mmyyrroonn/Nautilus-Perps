@@ -479,6 +479,11 @@ def _create_carry_strategy(
             self._slow_poll_stopped: bool = False
             self._pending_slow_result: _SlowPollResult | None = None
             self._last_slow_poll_error: str | None = None
+            self._consecutive_slow_poll_failures: int = 0
+            self._stale_meta_venues: set[str] = set()
+            self._notifier_snap_lock = threading.Lock()
+            self._notifier_snapshot_enabled: bool = False
+            self._notifier_market_snap: Mapping[str, Mapping[str, Mapping[str, Any]]] = MappingProxyType({})
             self._order_fill_fees_usd: dict[str, Decimal] = {}
             self._order_fee_invalid: set[str] = set()
             self._seen_fill_keys: set[tuple[str, str]] = set()
@@ -1079,6 +1084,22 @@ def _create_carry_strategy(
                 return False
             return True
 
+        def enable_notifier_snapshots(self, enabled: bool = True) -> None:
+            self._notifier_snapshot_enabled = bool(enabled)
+            if not enabled:
+                with self._notifier_snap_lock:
+                    self._notifier_market_snap = MappingProxyType({})
+
+        def notifier_market_snapshot(self) -> Mapping[str, Mapping[str, Mapping[str, Any]]]:
+            with self._notifier_snap_lock:
+                return self._notifier_market_snap
+
+        def _record_notifier_event_safe(self, kind: str, payload: dict[str, Any], ts_s: int) -> None:
+            try:
+                self.ledger.record_event(kind, payload, ts_s)
+            except Exception:
+                pass
+
         def _consume_pending_slow_snapshot(self) -> bool:
             with self._slow_poll_lock:
                 res = self._pending_slow_result
@@ -1087,7 +1108,13 @@ def _create_carry_strategy(
                 return False
             if res.error is not None:
                 self._last_slow_poll_error = res.error
+                self._consecutive_slow_poll_failures += 1
                 self.log.warning(f"[carry] slow poll failed: {res.error}")
+                self._record_notifier_event_safe(
+                    "slow_poll_failed",
+                    {"consecutive_failures": self._consecutive_slow_poll_failures, "error": str(res.error)[:240]},
+                    int(time.time()),
+                )
                 return False
             if res.snapshot is None:
                 return False
@@ -1096,8 +1123,33 @@ def _create_carry_strategy(
             if res.poll_ts_s <= 0 or (now_s - res.poll_ts_s) > max_slow_age_s:
                 age_s = now_s - res.poll_ts_s
                 self._last_slow_poll_error = f"stale_slow_snapshot:age={age_s}s"
+                self._consecutive_slow_poll_failures += 1
                 self.log.warning(f"[carry] discarding stale slow poll snapshot: age={age_s}s > {max_slow_age_s}s")
+                self._record_notifier_event_safe(
+                    "slow_poll_failed",
+                    {
+                        "consecutive_failures": self._consecutive_slow_poll_failures,
+                        "error": f"stale_slow_snapshot:age={age_s}s",
+                    },
+                    now_s,
+                )
                 return False
+            self._consecutive_slow_poll_failures = 0
+            stale_fn = getattr(self.feed, "stale_metadata_venues", None)
+            if callable(stale_fn):
+                try:
+                    stale_venues = stale_fn() or {}
+                except Exception:
+                    stale_venues = {}
+                for venue, reason in sorted(stale_venues.items()):
+                    if venue not in self._stale_meta_venues:
+                        self._stale_meta_venues.add(venue)
+                        self._record_notifier_event_safe(
+                            "venue_metadata_stale",
+                            {"venue": venue, "reason": str(reason)[:240], "entry_paused": True},
+                            now_s,
+                        )
+                self._stale_meta_venues &= set(stale_venues)
             if res.partial_errors:
                 summary = "; ".join(f"{v}={err}" for v, err in res.partial_errors)
                 self._last_slow_poll_error = f"partial_venue_failures:{summary}"
@@ -1172,6 +1224,31 @@ def _create_carry_strategy(
 
             # Overlay only fresh WS BBO quotes onto slow snapshot; stale quotes are evicted to REST
             self._overlay_fresh_quotes(time.time())
+            if self._notifier_snapshot_enabled:
+                notifier_snap = MappingProxyType(
+                    {
+                        sym: MappingProxyType(
+                            {
+                                v: MappingProxyType(
+                                    {
+                                        "bid": leg.bid,
+                                        "ask": leg.ask,
+                                        "mid": leg.mid,
+                                        "mark_price": leg.mark_price,
+                                        "r8_bps_h": leg.r8_bps_h,
+                                        "r24_bps_h": leg.r24_bps_h,
+                                        "current_rate_bps_h": leg.current_rate_bps_h,
+                                        "fetched_ts": leg.fetched_ts,
+                                    }
+                                )
+                                for v, leg in vmap.items()
+                            }
+                        )
+                        for sym, vmap in self.snapshot.items()
+                    }
+                )
+                with self._notifier_snap_lock:
+                    self._notifier_market_snap = notifier_snap
             self._record_active_funding_settlements(active, now_s)
 
             entry_snapshot = {
@@ -1471,7 +1548,14 @@ def build_live_node(plan: CarryPlan, *, mode: str, environ: Mapping[str, str] | 
         raise
 
 
-def run_node(plan: CarryPlan, *, mode: str, execute_live: bool = False, duration_secs: int | None = None) -> int:
+def run_node(
+    plan: CarryPlan,
+    *,
+    mode: str,
+    execute_live: bool = False,
+    duration_secs: int | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int:
     plan_domain = ledger_domain_for_mode(plan.mode)
     run_domain = ledger_domain_for_mode(mode)
     if plan_domain != run_domain:
@@ -1482,6 +1566,23 @@ def run_node(plan: CarryPlan, *, mode: str, execute_live: bool = False, duration
         raise ValueError("--mode live refuses to start without explicit --execute-live")
     dur = plan.runtime.duration_secs if duration_secs is None else duration_secs
     node, ledger, strategy = build_live_node(plan, mode=mode)
+    notifier = None
+    try:
+        from .notifier import CarryNotifier, load_email_config
+
+        email_cfg = load_email_config(environ, load_env=(environ is None))
+        if email_cfg.enabled:
+            if hasattr(strategy, "enable_notifier_snapshots"):
+                strategy.enable_notifier_snapshots(True)
+            notifier = CarryNotifier(
+                state_path=plan.state_path,
+                config=email_cfg,
+                plan=plan,
+                market_snapshot_provider=getattr(strategy, "notifier_market_snapshot", None),
+            )
+            notifier.start()
+    except Exception:
+        notifier = None
     handle = node.handle()
     timer = None
     hard_timer = None
@@ -1596,5 +1697,15 @@ def run_node(plan: CarryPlan, *, mode: str, execute_live: bool = False, duration
                 strategy.recorder.close()
             except Exception:
                 pass
+        if notifier is not None:
+            try:
+                notifier.stop(timeout=3.0)
+            except Exception:
+                pass
+            if hasattr(strategy, "enable_notifier_snapshots"):
+                try:
+                    strategy.enable_notifier_snapshots(False)
+                except Exception:
+                    pass
         ledger.close()
     return 0
