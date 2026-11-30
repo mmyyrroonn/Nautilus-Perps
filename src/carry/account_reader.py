@@ -1,4 +1,4 @@
-"""Read-only exchange account snapshot reader for cold-start reconciliation ground truth.
+"""Read-only exchange account snapshot, equity/margin, and funding bill reader.
 
 Importing or instantiating CarryStartupAccountReader performs no network I/O and
 reads no credentials. All error messages are sanitized to omit credentials,
@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.error
@@ -31,11 +32,21 @@ from .bitget_gateway import (
     is_bitget_uta_error,
 )
 
+ACCOUNT_READABLE_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET"})
+PAPER_ONLY_ACCOUNT_VENUES = frozenset({"GATE", "BINANCE"})
+
 _MAX_PAGES = 20
+_RATIO_QUANT = Decimal("0.000001")
+_STABLECOIN_CCYS = frozenset({"USD", "USDT", "USDC"})
+_KEY_SECRET_ENV_SUFFIXES = ("API_KEY", "API_SECRET")
+_KEY_SECRET_PASS_ENV_SUFFIXES = ("API_KEY", "API_SECRET", "API_PASSPHRASE")
 _USER_AGENT = "Mozilla/5.0 (compatible; NautilusPerpsCarry/1.0)"
 _OKX_ALGO_ORD_TYPES = ("conditional", "oco", "trigger", "move_order_stop", "twap", "chase")
 _BITGET_PLAN_TYPES = ("normal_plan", "profit_loss", "track_plan")
 _BITGET_PENDING_STATUSES = ("live", "partially_filled")
+_SENSITIVE_ENV_KEY_RE = re.compile(r"(?:key|secret|pass|token|pk|auth|vault|address)", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_BEARER_RE = re.compile(r"\bBearer\s+\S+", re.IGNORECASE)
 
 
 class StartupSnapshotError(RuntimeError):
@@ -48,6 +59,29 @@ class VenueAccountSnapshot:
     open_orders: dict[tuple[str, str], int]
 
 
+@dataclass(frozen=True)
+class VenueEquitySnapshot:
+    venue: str
+    wallet_balance_usd: Decimal
+    equity_usd: Decimal
+    available_margin_usd: Decimal
+    margin_ratio: Decimal | None
+    fetched_ts: int
+
+
+@dataclass(frozen=True)
+class VenueFundingBill:
+    venue: str
+    symbol: str
+    instrument_id: str | None
+    bill_id: str
+    settle_ts: int
+    funding_usd: Decimal
+    funding_rate: Decimal | None = None
+    position_qty: Decimal | None = None
+    asset: str = "USD"
+
+
 def _exact_decimal(raw: Any, name: str) -> Decimal:
     if isinstance(raw, bool) or raw is None or not isinstance(raw, (str, int, float, Decimal)):
         raise StartupSnapshotError(f"invalid {name}")
@@ -58,6 +92,47 @@ def _exact_decimal(raw: Any, name: str) -> Decimal:
     if not val.is_finite():
         raise StartupSnapshotError(f"non-finite {name}")
     return val
+
+
+def _opt_decimal(raw: Any, name: str) -> Decimal | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    return _exact_decimal(raw, name)
+
+
+def _parse_ts_secs(raw: Any, name: str) -> int:
+    if isinstance(raw, bool) or raw is None or not isinstance(raw, (str, int, float, Decimal)):
+        raise StartupSnapshotError(f"invalid {name}")
+    try:
+        val = Decimal(str(raw).strip()) if isinstance(raw, str) else Decimal(str(raw))
+    except Exception:
+        raise StartupSnapshotError(f"invalid {name}") from None
+    if not val.is_finite():
+        raise StartupSnapshotError(f"invalid {name}")
+    ts = int(val)
+    if ts > 10_000_000_000:
+        ts //= 1000
+    if ts <= 0:
+        raise StartupSnapshotError(f"invalid {name}")
+    return ts
+
+
+def _calc_margin_ratio(
+    *,
+    equity_usd: Decimal,
+    available_margin_usd: Decimal,
+    used_margin_usd: Decimal | None = None,
+    explicit_ratio: Decimal | None = None,
+) -> Decimal | None:
+    """Normalize margin_ratio to margin utilization ratio (>= 0; higher = tighter)."""
+    if explicit_ratio is not None:
+        return max(Decimal("0"), explicit_ratio).quantize(_RATIO_QUANT)
+    if equity_usd < 0:
+        return None
+    if equity_usd == 0:
+        return Decimal("0")
+    used = used_margin_usd if used_margin_usd is not None else (equity_usd - available_margin_usd)
+    return max(Decimal("0"), used / equity_usd).quantize(_RATIO_QUANT)
 
 
 def default_signed_http_json(
@@ -106,7 +181,7 @@ def default_signed_http_json(
 
 
 class CarryStartupAccountReader:
-    """Direct REST snapshot reader across HL, LIGHTER, OKX, and BYBIT for startup reconcile."""
+    """Direct REST snapshot, equity/margin, and funding bill reader across live venues."""
 
     def __init__(
         self,
@@ -115,6 +190,7 @@ class CarryStartupAccountReader:
         environ: Mapping[str, str] | None = None,
         http_request: Callable[..., Any] | None = None,
         timeout_secs: float = 10.0,
+        lighter_auth_token_provider: Callable[[], str | None] | None = None,
     ) -> None:
         if environment not in ("mainnet", "testnet"):
             raise ValueError(f"unsupported environment: {environment!r}")
@@ -122,9 +198,32 @@ class CarryStartupAccountReader:
         self._environ = environ
         self._http = http_request or default_signed_http_json
         self.timeout_secs = float(timeout_secs)
+        self._lighter_auth_token_provider = lighter_auth_token_provider
 
     def _env_map(self) -> Mapping[str, str]:
         return os.environ if self._environ is None else self._environ
+
+    def _sanitize_error_message(self, msg: str, *, extra_secrets: Sequence[str] = ()) -> str:
+        secrets: set[str] = set()
+        for k, v in self._env_map().items():
+            if isinstance(v, str):
+                cleaned = v.strip()
+                if len(cleaned) >= 4 and _SENSITIVE_ENV_KEY_RE.search(str(k)):
+                    secrets.add(cleaned)
+        for item in extra_secrets:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if len(cleaned) >= 4:
+                    secrets.add(cleaned)
+        sanitized = str(msg or "")
+        for sec in sorted(secrets, key=len, reverse=True):
+            sanitized = sanitized.replace(sec, "[redacted]")
+        sanitized = _URL_RE.sub("[redacted-url]", sanitized)
+        sanitized = _BEARER_RE.sub("Bearer [redacted]", sanitized)
+        sanitized = re.sub(r"\s+", " ", sanitized).strip()
+        if len(sanitized) > 240:
+            sanitized = sanitized[:237] + "..."
+        return sanitized or "account read failed"
 
     def _require_env(self, keys: tuple[str, ...], venue: str) -> dict[str, str]:
         env = self._env_map()
@@ -179,6 +278,227 @@ class CarryStartupAccountReader:
             else:
                 raise StartupSnapshotError(f"unsupported venue {venue}")
         return VenueAccountSnapshot(positions=positions, open_orders=open_orders)
+
+    def fetch_venue_equity(self, venue: str, *, now_s: int | None = None) -> VenueEquitySnapshot | None:
+        v = str(venue or "").strip().upper()
+        if v in PAPER_ONLY_ACCOUNT_VENUES:
+            return None
+        fetched_ts = int(time.time()) if now_s is None else int(now_s)
+        try:
+            if v == "HL":
+                return self._read_hl_equity(fetched_ts)
+            if v == "LIGHTER":
+                return self._read_lighter_equity(fetched_ts)
+            if v == "OKX":
+                return self._read_okx_equity(fetched_ts)
+            if v == "BYBIT":
+                return self._read_bybit_equity(fetched_ts)
+            if v == "BITGET":
+                return self._read_bitget_equity(fetched_ts)
+            raise StartupSnapshotError(f"unsupported venue {v}")
+        except StartupSnapshotError as exc:
+            raise StartupSnapshotError(self._sanitize_error_message(str(exc))) from None
+        except Exception as exc:
+            raise StartupSnapshotError(f"{v} equity read failed: {type(exc).__name__}") from None
+
+    def fetch_equity_snapshots(
+        self,
+        venues: Sequence[str],
+        *,
+        now_s: int | None = None,
+        errors_out: dict[str, str] | None = None,
+    ) -> list[VenueEquitySnapshot]:
+        fetched_ts = int(time.time()) if now_s is None else int(now_s)
+        seen: set[str] = set()
+        out: list[VenueEquitySnapshot] = []
+        for raw_venue in venues:
+            v = str(raw_venue or "").strip().upper()
+            if not v or v in seen:
+                continue
+            seen.add(v)
+            if v in PAPER_ONLY_ACCOUNT_VENUES:
+                continue
+            try:
+                snap = self.fetch_venue_equity(v, now_s=fetched_ts)
+            except StartupSnapshotError as exc:
+                if errors_out is not None:
+                    errors_out[v] = self._sanitize_error_message(str(exc))
+                    continue
+                raise
+            if snap is not None:
+                out.append(snap)
+        return out
+
+    def fetch_venue_funding_bills(
+        self,
+        venue: str,
+        *,
+        start_ts: int,
+        end_ts: int,
+        symbols: Sequence[str] | None = None,
+        market_id_to_symbol: Mapping[int, str] | None = None,
+    ) -> list[VenueFundingBill]:
+        v = str(venue or "").strip().upper()
+        if v in PAPER_ONLY_ACCOUNT_VENUES:
+            return []
+        lo_ts = int(start_ts)
+        hi_ts = int(end_ts)
+        sym_filter = {s.strip().upper() for s in symbols if s and s.strip()} if symbols is not None else None
+        extra_secrets: list[str] = []
+        try:
+            if v == "HL":
+                bills = self._read_hl_funding_bills(lo_ts, hi_ts)
+            elif v == "LIGHTER":
+                bills = self._read_lighter_funding_bills(
+                    lo_ts, hi_ts, market_id_to_symbol=market_id_to_symbol, extra_secrets=extra_secrets
+                )
+            elif v == "OKX":
+                bills = self._read_okx_funding_bills(lo_ts, hi_ts)
+            elif v == "BYBIT":
+                bills = self._read_bybit_funding_bills(lo_ts, hi_ts)
+            elif v == "BITGET":
+                bills = self._read_bitget_funding_bills(lo_ts, hi_ts)
+            else:
+                raise StartupSnapshotError(f"unsupported venue {v}")
+        except StartupSnapshotError as exc:
+            raise StartupSnapshotError(self._sanitize_error_message(str(exc), extra_secrets=extra_secrets)) from None
+        except Exception as exc:
+            raise StartupSnapshotError(f"{v} funding bills read failed: {type(exc).__name__}") from None
+
+        deduped: dict[tuple[str, str], VenueFundingBill] = {}
+        for bill in bills:
+            if not (lo_ts <= bill.settle_ts <= hi_ts):
+                continue
+            if sym_filter is not None and bill.symbol not in sym_filter:
+                continue
+            deduped[(bill.venue, bill.bill_id)] = bill
+        return sorted(deduped.values(), key=lambda b: (b.settle_ts, b.symbol, b.bill_id))
+
+    def fetch_funding_bills(
+        self,
+        venues: Sequence[str],
+        *,
+        start_ts: int,
+        end_ts: int,
+        symbols: Sequence[str] | None = None,
+        market_id_to_symbol: Mapping[int, str] | None = None,
+        errors_out: dict[str, str] | None = None,
+    ) -> list[VenueFundingBill]:
+        seen: set[str] = set()
+        out: list[VenueFundingBill] = []
+        for raw_venue in venues:
+            v = str(raw_venue or "").strip().upper()
+            if not v or v in seen:
+                continue
+            seen.add(v)
+            if v in PAPER_ONLY_ACCOUNT_VENUES:
+                continue
+            try:
+                bills = self.fetch_venue_funding_bills(
+                    v,
+                    start_ts=start_ts,
+                    end_ts=end_ts,
+                    symbols=symbols,
+                    market_id_to_symbol=market_id_to_symbol,
+                )
+            except StartupSnapshotError as exc:
+                if errors_out is not None:
+                    errors_out[v] = self._sanitize_error_message(str(exc))
+                    continue
+                raise
+            out.extend(bills)
+        return sorted(out, key=lambda b: (b.settle_ts, b.venue, b.symbol, b.bill_id))
+
+    def _hl_address_and_url(self) -> tuple[str, str]:
+        is_main = self.environment == "mainnet"
+        pfx = "HYPERLIQUID_" if is_main else "HYPERLIQUID_TESTNET_"
+        creds = self._require_env((pfx + "ACCOUNT_ADDRESS",), "HL")
+        vault = (self._env_map().get(pfx + "VAULT") or "").strip()
+        addr = vault or creds[pfx + "ACCOUNT_ADDRESS"]
+        if len(addr) != 42 or not addr.startswith("0x"):
+            raise StartupSnapshotError("HL invalid account address")
+        try:
+            int(addr[2:], 16)
+        except ValueError:
+            raise StartupSnapshotError("HL invalid account address") from None
+        url = "https://api.hyperliquid.xyz/info" if is_main else "https://api.hyperliquid-testnet.xyz/info"
+        return addr, url
+
+    def _lighter_index_and_base(self) -> tuple[str, str, str]:
+        is_main = self.environment == "mainnet"
+        pfx = "LIGHTER_" if is_main else "LIGHTER_TESTNET_"
+        creds = self._require_env((pfx + "ACCOUNT_INDEX",), "LIGHTER")
+        idx_str = creds[pfx + "ACCOUNT_INDEX"]
+        if not idx_str.isdigit():
+            raise StartupSnapshotError("LIGHTER invalid account index")
+        expected_idx = str(int(idx_str))
+        base = "https://mainnet.zklighter.elliot.ai" if is_main else "https://testnet.zklighter.elliot.ai"
+        return expected_idx, base, pfx
+
+    def _okx_signed_get_data(self, path_and_query: str) -> list[Any]:
+        is_main = self.environment == "mainnet"
+        pfx = "OKX_" if is_main else "OKX_DEMO_"
+        creds = self._require_env(tuple(f"{pfx}{s}" for s in _KEY_SECRET_PASS_ENV_SUFFIXES), "OKX")
+        base = "https://www.okx.com"
+        headers = self._okx_headers(
+            api_key=creds[pfx + "API_KEY"],
+            api_secret=creds[pfx + "API_SECRET"],
+            api_passphrase=creds[pfx + "API_PASSPHRASE"],
+            method="GET",
+            path_and_query=path_and_query,
+        )
+        resp = self._request_json("GET", f"{base}{path_and_query}", headers=headers)
+        if not isinstance(resp, dict) or resp.get("code") != "0" or not isinstance(resp.get("data"), list):
+            code = resp.get("code") if isinstance(resp, dict) else "invalid"
+            raise StartupSnapshotError(f"OKX API error code={code}")
+        return resp["data"]
+
+    def _bybit_signed_get_result(self, path: str, params: list[tuple[str, str]]) -> dict[str, Any]:
+        is_main = self.environment == "mainnet"
+        pfx = "BYBIT_" if is_main else "BYBIT_TESTNET_"
+        creds = self._require_env(tuple(f"{pfx}{s}" for s in _KEY_SECRET_ENV_SUFFIXES), "BYBIT")
+        base = "https://api.bybit.com" if is_main else "https://api-testnet.bybit.com"
+        qs = urllib.parse.urlencode(params)
+        headers = self._bybit_headers(
+            api_key=creds[pfx + "API_KEY"],
+            api_secret=creds[pfx + "API_SECRET"],
+            query_string=qs,
+        )
+        resp = self._request_json("GET", f"{base}{path}?{qs}", headers=headers)
+        if not isinstance(resp, dict) or resp.get("retCode") != 0 or not isinstance(resp.get("result"), dict):
+            code = resp.get("retCode") if isinstance(resp, dict) else "invalid"
+            raise StartupSnapshotError(f"BYBIT API error retCode={code}")
+        result = resp["result"]
+        if not isinstance(result.get("list"), list):
+            raise StartupSnapshotError("BYBIT response missing result.list")
+        return result
+
+    def _bitget_signed_get_data(self, path_and_query: str) -> Any:
+        is_main = self.environment == "mainnet"
+        pfx = "BITGET_" if is_main else "BITGET_DEMO_"
+        creds = self._require_env(tuple(f"{pfx}{s}" for s in _KEY_SECRET_PASS_ENV_SUFFIXES), "BITGET")
+        headers = bitget_rest_headers(
+            api_key=creds[pfx + "API_KEY"],
+            api_secret=creds[pfx + "API_SECRET"],
+            api_passphrase=creds[pfx + "API_PASSPHRASE"],
+            method="GET",
+            request_path_and_query=path_and_query,
+            environment=self.environment,
+        )
+        resp = self._request_json("GET", f"{BITGET_REST_BASE}{path_and_query}", headers=headers)
+        if not isinstance(resp, dict):
+            raise StartupSnapshotError("BITGET invalid response payload")
+        code = str(resp.get("code") or "")
+        msg = resp.get("msg")
+        if is_bitget_uta_error(code, msg):
+            raise StartupSnapshotError(
+                f"BITGET UTA account not supported (code={code}); Classic v2 account required"
+            )
+        if code != "00000":
+            raise StartupSnapshotError(f"BITGET API error code={code}")
+        if "data" not in resp:
+            raise StartupSnapshotError("BITGET response missing data")
+        return resp["data"]
 
     def _read_hl(
         self,
@@ -364,7 +684,7 @@ class CarryStartupAccountReader:
     ) -> None:
         is_main = self.environment == "mainnet"
         pfx = "OKX_" if is_main else "OKX_DEMO_"
-        creds = self._require_env((pfx + "API_KEY", pfx + "API_SECRET", pfx + "API_PASSPHRASE"), "OKX")
+        creds = self._require_env(tuple(f"{pfx}{s}" for s in _KEY_SECRET_PASS_ENV_SUFFIXES), "OKX")
         base = "https://www.okx.com"
 
         def _signed_get(path_and_query: str) -> Any:
@@ -526,7 +846,7 @@ class CarryStartupAccountReader:
     ) -> None:
         is_main = self.environment == "mainnet"
         pfx = "BYBIT_" if is_main else "BYBIT_TESTNET_"
-        creds = self._require_env((pfx + "API_KEY", pfx + "API_SECRET"), "BYBIT")
+        creds = self._require_env(tuple(f"{pfx}{s}" for s in _KEY_SECRET_ENV_SUFFIXES), "BYBIT")
         base = "https://api.bybit.com" if is_main else "https://api-testnet.bybit.com"
 
         def _signed_get(path: str, params: list[tuple[str, str]]) -> dict[str, Any]:
@@ -643,7 +963,7 @@ class CarryStartupAccountReader:
     ) -> None:
         is_main = self.environment == "mainnet"
         pfx = "BITGET_" if is_main else "BITGET_DEMO_"
-        creds = self._require_env((pfx + "API_KEY", pfx + "API_SECRET", pfx + "API_PASSPHRASE"), "BITGET")
+        creds = self._require_env(tuple(f"{pfx}{s}" for s in _KEY_SECRET_PASS_ENV_SUFFIXES), "BITGET")
         base = BITGET_REST_BASE
 
         def _signed_get(path_and_query: str) -> Any:
@@ -861,3 +1181,611 @@ class CarryStartupAccountReader:
         if pos_before != pos_after:
             raise StartupSnapshotError("BITGET positions changed during startup snapshot read")
         positions.update(pos_after)
+
+    def _read_hl_equity(self, fetched_ts: int) -> VenueEquitySnapshot:
+        addr, url = self._hl_address_and_url()
+        state = self._request_json("POST", url, body={"type": "clearinghouseState", "user": addr})
+        if not isinstance(state, dict):
+            raise StartupSnapshotError("HL clearinghouseState invalid payload")
+        ms = state.get("marginSummary")
+        if ms is None:
+            ms = state.get("crossMarginSummary")
+        if not isinstance(ms, dict):
+            raise StartupSnapshotError("HL clearinghouseState missing marginSummary")
+        equity_usd = _exact_decimal(ms.get("accountValue"), "HL accountValue")
+        total_margin_used = _opt_decimal(ms.get("totalMarginUsed"), "HL totalMarginUsed")
+        withdrawable = _opt_decimal(state.get("withdrawable"), "HL withdrawable")
+        if withdrawable is not None:
+            available_margin_usd = withdrawable
+        elif total_margin_used is not None:
+            available_margin_usd = max(Decimal("0"), equity_usd - total_margin_used)
+        else:
+            available_margin_usd = equity_usd
+
+        asset_positions = state.get("assetPositions")
+        has_upl = False
+        total_upl = Decimal("0")
+        if isinstance(asset_positions, list):
+            for row in asset_positions:
+                if isinstance(row, dict) and isinstance(row.get("position"), dict):
+                    pos_item = row["position"]
+                    if pos_item.get("unrealizedPnl") not in (None, ""):
+                        total_upl += _exact_decimal(pos_item.get("unrealizedPnl"), "HL unrealizedPnl")
+                        has_upl = True
+        total_raw_usd = _opt_decimal(ms.get("totalRawUsd"), "HL totalRawUsd")
+        if has_upl:
+            wallet_balance_usd = equity_usd - total_upl
+        elif total_raw_usd is not None and total_raw_usd >= 0:
+            wallet_balance_usd = total_raw_usd
+        else:
+            wallet_balance_usd = equity_usd
+
+        margin_ratio = _calc_margin_ratio(
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            used_margin_usd=total_margin_used,
+        )
+        return VenueEquitySnapshot(
+            venue="HL",
+            wallet_balance_usd=wallet_balance_usd,
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            margin_ratio=margin_ratio,
+            fetched_ts=fetched_ts,
+        )
+
+    def _read_lighter_equity(self, fetched_ts: int) -> VenueEquitySnapshot:
+        expected_idx, base, _ = self._lighter_index_and_base()
+        qs = urllib.parse.urlencode({"by": "index", "value": expected_idx, "active_only": "false"})
+        payload = self._request_json("GET", f"{base}/api/v1/account?{qs}")
+        if not isinstance(payload, dict) or payload.get("code") != 200:
+            raise StartupSnapshotError("LIGHTER account query failed")
+        accounts = payload.get("accounts")
+        if not isinstance(accounts, list) or len(accounts) != 1 or not isinstance(accounts[0], dict):
+            raise StartupSnapshotError("LIGHTER invalid accounts payload")
+        acct = accounts[0]
+        acct_id = acct.get("account_index", acct.get("index"))
+        if acct_id is None or str(acct_id) != expected_idx:
+            raise StartupSnapshotError("LIGHTER account index mismatch")
+        if "index" in acct and str(acct["index"]) != expected_idx:
+            raise StartupSnapshotError("LIGHTER account index mismatch")
+
+        collateral = _opt_decimal(acct.get("collateral"), "LIGHTER collateral")
+        total_asset_value = _opt_decimal(acct.get("total_asset_value"), "LIGHTER total_asset_value")
+        cross_asset_value = _opt_decimal(acct.get("cross_asset_value"), "LIGHTER cross_asset_value")
+        avail_bal = _opt_decimal(acct.get("available_balance"), "LIGHTER available_balance")
+        if total_asset_value is not None:
+            equity_usd = total_asset_value
+        elif cross_asset_value is not None:
+            equity_usd = cross_asset_value
+        elif collateral is not None:
+            equity_usd = collateral
+        else:
+            raise StartupSnapshotError("LIGHTER account missing equity fields")
+
+        wallet_balance_usd = collateral if collateral is not None else equity_usd
+        available_margin_usd = avail_bal if avail_bal is not None else equity_usd
+        margin_ratio = _calc_margin_ratio(
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+        )
+        return VenueEquitySnapshot(
+            venue="LIGHTER",
+            wallet_balance_usd=wallet_balance_usd,
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            margin_ratio=margin_ratio,
+            fetched_ts=fetched_ts,
+        )
+
+    def _read_okx_equity(self, fetched_ts: int) -> VenueEquitySnapshot:
+        data = self._okx_signed_get_data("/api/v5/account/balance")
+        if not data or not isinstance(data[0], dict):
+            raise StartupSnapshotError("OKX balance missing data")
+        acct = data[0]
+        details = acct.get("details") if isinstance(acct.get("details"), list) else []
+
+        stable_wallet = Decimal("0")
+        has_stable_wallet = False
+        stable_avail = Decimal("0")
+        has_stable_avail = False
+        fallback_eq = Decimal("0")
+        has_fallback_eq = False
+        for item in details:
+            if not isinstance(item, dict):
+                continue
+            eq_item = _opt_decimal(item.get("eqUsd"), "OKX detail eqUsd")
+            if eq_item is None:
+                eq_item = _opt_decimal(item.get("eq"), "OKX detail eq")
+            if eq_item is not None:
+                fallback_eq += eq_item
+                has_fallback_eq = True
+            ccy = str(item.get("ccy") or "").strip().upper()
+            if ccy in _STABLECOIN_CCYS:
+                cash_bal = _opt_decimal(item.get("cashBal"), "OKX cashBal")
+                if cash_bal is not None:
+                    stable_wallet += cash_bal
+                    has_stable_wallet = True
+                elif eq_item is not None:
+                    upl_item = _opt_decimal(item.get("upl"), "OKX detail upl")
+                    stable_wallet += eq_item - (upl_item if upl_item is not None else Decimal("0"))
+                    has_stable_wallet = True
+                d_avail = _opt_decimal(item.get("availEq"), "OKX detail availEq")
+                if d_avail is None:
+                    d_avail = _opt_decimal(item.get("availBal"), "OKX detail availBal")
+                if d_avail is not None:
+                    stable_avail += d_avail
+                    has_stable_avail = True
+
+        equity_usd = _opt_decimal(acct.get("totalEq"), "OKX totalEq")
+        if equity_usd is None:
+            equity_usd = _opt_decimal(acct.get("adjEq"), "OKX adjEq")
+        if equity_usd is None:
+            if not has_fallback_eq:
+                raise StartupSnapshotError("OKX balance missing totalEq")
+            equity_usd = fallback_eq
+
+        imr = _opt_decimal(acct.get("imr"), "OKX imr")
+        avail_top = _opt_decimal(acct.get("availEq"), "OKX availEq")
+        if avail_top is not None:
+            available_margin_usd = avail_top
+        elif has_stable_avail:
+            available_margin_usd = stable_avail
+        elif imr is not None:
+            available_margin_usd = max(Decimal("0"), equity_usd - imr)
+        else:
+            available_margin_usd = equity_usd
+
+        wallet_balance_usd = stable_wallet if has_stable_wallet else equity_usd
+        margin_ratio = _calc_margin_ratio(
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            used_margin_usd=imr,
+        )
+        return VenueEquitySnapshot(
+            venue="OKX",
+            wallet_balance_usd=wallet_balance_usd,
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            margin_ratio=margin_ratio,
+            fetched_ts=fetched_ts,
+        )
+
+    def _read_bybit_equity(self, fetched_ts: int) -> VenueEquitySnapshot:
+        result = self._bybit_signed_get_result("/v5/account/wallet-balance", [("accountType", "UNIFIED")])
+        rows = result["list"]
+        if not rows or not isinstance(rows[0], dict):
+            raise StartupSnapshotError("BYBIT wallet-balance missing account row")
+        acct = rows[0]
+        equity_usd = _exact_decimal(acct.get("totalEquity"), "BYBIT totalEquity")
+        wb = _opt_decimal(acct.get("totalWalletBalance"), "BYBIT totalWalletBalance")
+        wallet_balance_usd = wb if wb is not None else equity_usd
+        total_im = _opt_decimal(acct.get("totalInitialMargin"), "BYBIT totalInitialMargin")
+        avail = _opt_decimal(acct.get("totalAvailableBalance"), "BYBIT totalAvailableBalance")
+        if avail is not None:
+            available_margin_usd = avail
+        elif total_im is not None:
+            available_margin_usd = max(Decimal("0"), equity_usd - total_im)
+        else:
+            available_margin_usd = equity_usd
+        im_rate = _opt_decimal(acct.get("accountIMRate"), "BYBIT accountIMRate")
+        margin_ratio = _calc_margin_ratio(
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            used_margin_usd=total_im,
+            explicit_ratio=im_rate,
+        )
+        return VenueEquitySnapshot(
+            venue="BYBIT",
+            wallet_balance_usd=wallet_balance_usd,
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            margin_ratio=margin_ratio,
+            fetched_ts=fetched_ts,
+        )
+
+    def _read_bitget_equity(self, fetched_ts: int) -> VenueEquitySnapshot:
+        data = self._bitget_signed_get_data(
+            bitget_signed_get_path(
+                "/api/v2/mix/account/accounts",
+                {"productType": BITGET_PRODUCT_TYPE},
+            )
+        )
+        target_row: dict[str, Any] | None = None
+        if isinstance(data, list):
+            for item in data:
+                if not isinstance(item, dict):
+                    continue
+                if str(item.get("marginCoin") or "").strip().upper() == BITGET_MARGIN_COIN:
+                    target_row = item
+                    break
+            if target_row is None and len(data) == 1 and isinstance(data[0], dict) and not data[0].get("marginCoin"):
+                target_row = data[0]
+        elif isinstance(data, dict):
+            mc = str(data.get("marginCoin") or "").strip().upper()
+            if not mc or mc == BITGET_MARGIN_COIN:
+                target_row = data
+        if target_row is None:
+            raise StartupSnapshotError("BITGET USDT account row missing")
+
+        equity_usd = _opt_decimal(target_row.get("accountEquity"), "BITGET accountEquity")
+        if equity_usd is None:
+            equity_usd = _opt_decimal(target_row.get("usdtEquity"), "BITGET usdtEquity")
+        if equity_usd is None:
+            raise StartupSnapshotError("BITGET account missing accountEquity")
+        upl = _opt_decimal(target_row.get("unrealizedPL"), "BITGET unrealizedPL")
+        if upl is None:
+            upl = _opt_decimal(target_row.get("crossedUnrealizedPL"), "BITGET crossedUnrealizedPL")
+        wallet_balance_usd = equity_usd - (upl if upl is not None else Decimal("0"))
+
+        available_margin_usd = _opt_decimal(target_row.get("crossedMaxAvailable"), "BITGET crossedMaxAvailable")
+        if available_margin_usd is None:
+            available_margin_usd = _opt_decimal(target_row.get("available"), "BITGET available")
+        if available_margin_usd is None:
+            raise StartupSnapshotError("BITGET account missing available margin")
+        risk_rate = _opt_decimal(target_row.get("crossedRiskRate"), "BITGET crossedRiskRate")
+        margin_ratio = _calc_margin_ratio(
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            explicit_ratio=risk_rate,
+        )
+        return VenueEquitySnapshot(
+            venue="BITGET",
+            wallet_balance_usd=wallet_balance_usd,
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            margin_ratio=margin_ratio,
+            fetched_ts=fetched_ts,
+        )
+
+    def _read_hl_funding_bills(self, start_ts: int, end_ts: int) -> list[VenueFundingBill]:
+        addr, url = self._hl_address_and_url()
+        rows = self._request_json(
+            "POST",
+            url,
+            body={
+                "type": "userFunding",
+                "user": addr,
+                "startTime": int(start_ts) * 1000,
+                "endTime": int(end_ts) * 1000,
+            },
+        )
+        if not isinstance(rows, list):
+            raise StartupSnapshotError("HL userFunding invalid payload")
+        out: list[VenueFundingBill] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise StartupSnapshotError("HL userFunding invalid row")
+            delta = row.get("delta")
+            if not isinstance(delta, dict):
+                raise StartupSnapshotError("HL userFunding missing delta")
+            dtype = delta.get("type")
+            if dtype is not None and str(dtype).strip().lower() != "funding":
+                continue
+            coin = delta.get("coin")
+            if not isinstance(coin, str) or not coin.strip():
+                raise StartupSnapshotError("HL userFunding missing coin")
+            coin_s = coin.strip()
+            sym = coin_s.split(":", 1)[1].upper() if ":" in coin_s else coin_s.upper()
+            iid = f"{coin_s}-USD-PERP.HYPERLIQUID"
+            ts_s = _parse_ts_secs(row.get("time"), "HL funding time")
+            funding_usd = _exact_decimal(delta.get("usdc"), "HL funding usdc")
+            funding_rate = _opt_decimal(delta.get("fundingRate"), "HL fundingRate")
+            pos_qty = _opt_decimal(delta.get("szi"), "HL funding szi")
+            bill_id = f"{row.get('hash') or 'hl'}:{coin_s}:{row.get('time')}"
+            out.append(
+                VenueFundingBill(
+                    venue="HL",
+                    symbol=sym,
+                    instrument_id=iid,
+                    bill_id=bill_id,
+                    settle_ts=ts_s,
+                    funding_usd=funding_usd,
+                    funding_rate=funding_rate,
+                    position_qty=pos_qty,
+                    asset="USDC",
+                )
+            )
+        return out
+
+    def _read_lighter_funding_bills(
+        self,
+        start_ts: int,
+        end_ts: int,
+        *,
+        market_id_to_symbol: Mapping[int, str] | None = None,
+        extra_secrets: list[str] | None = None,
+    ) -> list[VenueFundingBill]:
+        expected_idx, base, pfx = self._lighter_index_and_base()
+        auth_token: str | None = None
+        if self._lighter_auth_token_provider is not None:
+            raw_tok = self._lighter_auth_token_provider()
+            if isinstance(raw_tok, str) and raw_tok.strip():
+                auth_token = raw_tok.strip()
+        if auth_token is None:
+            env_tok = self._env_map().get(pfx + "AUTH_TOKEN")
+            if isinstance(env_tok, str) and env_tok.strip():
+                auth_token = env_tok.strip()
+        if auth_token and extra_secrets is not None:
+            extra_secrets.append(auth_token)
+        req_headers = {"Authorization": auth_token} if auth_token else None
+
+        out: list[VenueFundingBill] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        for _ in range(_MAX_PAGES):
+            params: list[tuple[str, str]] = [
+                ("account_index", expected_idx),
+                ("limit", "100"),
+                ("side", "all"),
+            ]
+            if cursor:
+                params.append(("cursor", cursor))
+            qs = urllib.parse.urlencode(params)
+            payload = self._request_json("GET", f"{base}/api/v1/positionFunding?{qs}", headers=req_headers)
+            if not isinstance(payload, dict) or payload.get("code") != 200:
+                raise StartupSnapshotError("LIGHTER positionFunding query failed")
+            rows = payload.get("position_fundings")
+            if rows is None:
+                rows = []
+            if not isinstance(rows, list):
+                raise StartupSnapshotError("LIGHTER invalid position_fundings payload")
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise StartupSnapshotError("LIGHTER invalid position_fundings row")
+                sym_raw = row.get("symbol")
+                raw_mid = row.get("market_id", row.get("market_index"))
+                mid_int: int | None = None
+                if raw_mid is not None and not isinstance(raw_mid, bool):
+                    try:
+                        mid_int = int(raw_mid)
+                    except (TypeError, ValueError):
+                        mid_int = None
+                if isinstance(sym_raw, str) and sym_raw.strip():
+                    sym = sym_raw.strip().upper()
+                    iid: str | None = f"{sym}-PERP.LIGHTER"
+                elif mid_int is not None:
+                    mapped = (market_id_to_symbol or {}).get(mid_int)
+                    if isinstance(mapped, str) and mapped.strip():
+                        sym = mapped.strip().upper()
+                        iid = f"{sym}-PERP.LIGHTER"
+                    else:
+                        sym = f"MARKET_{mid_int}"
+                        iid = None
+                else:
+                    raise StartupSnapshotError("LIGHTER funding row missing symbol and market_id")
+
+                ts_s = _parse_ts_secs(row.get("timestamp"), "LIGHTER funding timestamp")
+                raw_change = row.get("change")
+                if raw_change in (None, ""):
+                    raw_change = row.get("funding_amount")
+                funding_usd = _exact_decimal(raw_change, "LIGHTER funding change")
+                raw_rate = row.get("rate")
+                if raw_rate in (None, ""):
+                    raw_rate = row.get("funding_rate")
+                funding_rate = _opt_decimal(raw_rate, "LIGHTER funding rate")
+                pos_qty = _opt_decimal(row.get("position_size"), "LIGHTER position_size")
+                fid = row.get("funding_id")
+                bill_id = str(fid) if fid not in (None, "") else f"lighter:{mid_int if mid_int is not None else sym}:{ts_s}"
+                out.append(
+                    VenueFundingBill(
+                        venue="LIGHTER",
+                        symbol=sym,
+                        instrument_id=iid,
+                        bill_id=bill_id,
+                        settle_ts=ts_s,
+                        funding_usd=funding_usd,
+                        funding_rate=funding_rate,
+                        position_qty=pos_qty,
+                        asset="USDC",
+                    )
+                )
+            next_cursor = str(payload.get("next_cursor") or "")
+            if not rows or not next_cursor:
+                break
+            if next_cursor in seen_cursors:
+                raise StartupSnapshotError("LIGHTER positionFunding pagination loop")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        else:
+            raise StartupSnapshotError("LIGHTER positionFunding pagination exceeded max pages")
+        return out
+
+    def _read_okx_funding_bills(self, start_ts: int, end_ts: int) -> list[VenueFundingBill]:
+        out: list[VenueFundingBill] = []
+        after: str | None = None
+        seen_cursors: set[str] = set()
+        begin_ms = str(int(start_ts) * 1000)
+        end_ms = str(int(end_ts) * 1000)
+        for _ in range(_MAX_PAGES):
+            qs = (
+                f"instType=SWAP&type=8&begin={urllib.parse.quote(begin_ms)}"
+                f"&end={urllib.parse.quote(end_ms)}&limit=100"
+                + (f"&after={urllib.parse.quote(after)}" if after else "")
+            )
+            page = self._okx_signed_get_data(f"/api/v5/account/bills?{qs}")
+            for row in page:
+                if not isinstance(row, dict):
+                    raise StartupSnapshotError("OKX invalid bill row")
+                btype = str(row.get("type") or "").strip()
+                sub_type = str(row.get("subType") or "").strip()
+                if btype != "8" and sub_type not in ("173", "174"):
+                    continue
+                ccy = str(row.get("ccy") or "").strip().upper()
+                if ccy and ccy not in _STABLECOIN_CCYS:
+                    continue
+                inst_id = row.get("instId")
+                if not isinstance(inst_id, str) or not inst_id.strip():
+                    continue
+                inst_s = inst_id.strip()
+                sym = inst_s.split("-", 1)[0].upper()
+                iid = f"{inst_s}.OKX"
+                raw_chg = row.get("balChg")
+                if raw_chg in (None, ""):
+                    raw_chg = row.get("pnl")
+                funding_usd = _exact_decimal(raw_chg, "OKX funding balChg")
+                ts_s = _parse_ts_secs(row.get("ts"), "OKX bill ts")
+                bill_id = str(row.get("billId") or f"okx:{inst_s}:{ts_s}")
+                out.append(
+                    VenueFundingBill(
+                        venue="OKX",
+                        symbol=sym,
+                        instrument_id=iid,
+                        bill_id=bill_id,
+                        settle_ts=ts_s,
+                        funding_usd=funding_usd,
+                        asset=ccy or "USDT",
+                    )
+                )
+            if len(page) < 100:
+                break
+            next_after = str(page[-1].get("billId") or "")
+            if not next_after:
+                break
+            if next_after in seen_cursors:
+                raise StartupSnapshotError("OKX bills pagination loop")
+            seen_cursors.add(next_after)
+            after = next_after
+        else:
+            raise StartupSnapshotError("OKX bills pagination exceeded max pages")
+        return out
+
+    def _read_bybit_funding_bills(self, start_ts: int, end_ts: int) -> list[VenueFundingBill]:
+        out: list[VenueFundingBill] = []
+        cursor: str | None = None
+        seen_cursors: set[str] = set()
+        start_ms = str(int(start_ts) * 1000)
+        end_ms = str(int(end_ts) * 1000)
+        for _ in range(_MAX_PAGES):
+            params: list[tuple[str, str]] = [
+                ("accountType", "UNIFIED"),
+                ("category", "linear"),
+                ("type", "SETTLEMENT"),
+                ("startTime", start_ms),
+                ("endTime", end_ms),
+                ("limit", "50"),
+            ]
+            if cursor:
+                params.append(("cursor", cursor))
+            result = self._bybit_signed_get_result("/v5/account/transaction-log", params)
+            for row in result["list"]:
+                if not isinstance(row, dict):
+                    raise StartupSnapshotError("BYBIT invalid transaction-log row")
+                if str(row.get("type") or "").strip().upper() != "SETTLEMENT":
+                    continue
+                raw_sym = str(row.get("symbol") or "").strip().upper()
+                if not raw_sym:
+                    continue
+                ccy = str(row.get("currency") or "USDT").strip().upper()
+                if ccy and ccy not in _STABLECOIN_CCYS:
+                    continue
+                if raw_sym.endswith("USDT") and len(raw_sym) > 4:
+                    sym = raw_sym[:-4]
+                elif raw_sym.endswith("USDC") and len(raw_sym) > 4:
+                    sym = raw_sym[:-4]
+                elif raw_sym.endswith("PERP") and len(raw_sym) > 4:
+                    sym = raw_sym[:-4]
+                else:
+                    sym = raw_sym
+                iid = f"{raw_sym}-LINEAR.BYBIT"
+                raw_fund = row.get("funding")
+                if raw_fund in (None, ""):
+                    raw_fund = row.get("change")
+                funding_usd = _exact_decimal(raw_fund, "BYBIT transaction-log funding")
+                funding_rate = _opt_decimal(row.get("fundingRate"), "BYBIT fundingRate")
+                pos_qty = _opt_decimal(row.get("size"), "BYBIT size")
+                ts_s = _parse_ts_secs(row.get("transactionTime"), "BYBIT transactionTime")
+                bill_id = str(row.get("id") or f"bybit:{raw_sym}:{ts_s}")
+                out.append(
+                    VenueFundingBill(
+                        venue="BYBIT",
+                        symbol=sym,
+                        instrument_id=iid,
+                        bill_id=bill_id,
+                        settle_ts=ts_s,
+                        funding_usd=funding_usd,
+                        funding_rate=funding_rate,
+                        position_qty=pos_qty,
+                        asset=ccy or "USDT",
+                    )
+                )
+            next_cursor = str(result.get("nextPageCursor") or "")
+            if not next_cursor:
+                break
+            if next_cursor in seen_cursors:
+                raise StartupSnapshotError("BYBIT transaction-log pagination loop")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        else:
+            raise StartupSnapshotError("BYBIT transaction-log pagination exceeded max pages")
+        return out
+
+    def _read_bitget_funding_bills(self, start_ts: int, end_ts: int) -> list[VenueFundingBill]:
+        out: list[VenueFundingBill] = []
+        id_less_than: str | None = None
+        seen_cursors: set[str] = set()
+        start_ms = str(int(start_ts) * 1000)
+        end_ms = str(int(end_ts) * 1000)
+        for _ in range(_MAX_PAGES):
+            params: dict[str, Any] = {
+                "productType": BITGET_PRODUCT_TYPE,
+                "businessType": "contract_settle_fee",
+                "startTime": start_ms,
+                "endTime": end_ms,
+                "limit": "100",
+            }
+            if id_less_than:
+                params["idLessThan"] = id_less_than
+            data = self._bitget_signed_get_data(bitget_signed_get_path("/api/v2/mix/account/bill", params))
+            if isinstance(data, dict):
+                rows = data.get("bills")
+                if rows is None:
+                    rows = []
+                if not isinstance(rows, list):
+                    raise StartupSnapshotError("BITGET account bill invalid bills list")
+                end_id = str(data.get("endId") or "")
+            elif isinstance(data, list):
+                rows = data
+                end_id = ""
+            else:
+                raise StartupSnapshotError("BITGET account bill invalid payload")
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise StartupSnapshotError("BITGET invalid bill row")
+                biz = str(row.get("businessType") or row.get("billType") or "").strip().lower()
+                if biz and biz != "contract_settle_fee" and "funding" not in biz:
+                    continue
+                raw_sym = str(row.get("symbol") or "").strip().upper()
+                if not raw_sym:
+                    continue
+                ccy = str(row.get("coin") or row.get("marginCoin") or "USDT").strip().upper()
+                if ccy and ccy not in _STABLECOIN_CCYS:
+                    continue
+                sym = raw_sym[:-4] if raw_sym.endswith("USDT") and len(raw_sym) > 4 else raw_sym
+                try:
+                    iid = bitget_instrument_id(raw_sym)
+                except ValueError:
+                    raise StartupSnapshotError("BITGET funding bill invalid symbol") from None
+                funding_usd = _exact_decimal(row.get("amount"), "BITGET bill amount")
+                ts_s = _parse_ts_secs(row.get("cTime"), "BITGET bill cTime")
+                bill_id = str(row.get("billId") or f"bitget:{raw_sym}:{ts_s}")
+                out.append(
+                    VenueFundingBill(
+                        venue="BITGET",
+                        symbol=sym,
+                        instrument_id=iid,
+                        bill_id=bill_id,
+                        settle_ts=ts_s,
+                        funding_usd=funding_usd,
+                        asset=ccy or "USDT",
+                    )
+                )
+            if len(rows) < 100 or not end_id:
+                break
+            if end_id in seen_cursors:
+                raise StartupSnapshotError("BITGET account bill pagination loop")
+            seen_cursors.add(end_id)
+            id_less_than = end_id
+        else:
+            raise StartupSnapshotError("BITGET account bill pagination exceeded max pages")
+        return out

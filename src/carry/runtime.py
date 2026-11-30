@@ -13,10 +13,15 @@ import signal
 import threading
 import time
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 import uuid
 
-from .account_reader import CarryStartupAccountReader, StartupSnapshotError
+from .account_reader import (
+    CarryStartupAccountReader,
+    StartupSnapshotError,
+    VenueEquitySnapshot,
+    VenueFundingBill,
+)
 from .bitget_gateway import (
     BitgetPreflightError,
     BitgetPublicQuoteFeed,
@@ -49,6 +54,15 @@ class _SlowPollResult:
     snapshot: Mapping[str, Mapping[str, LegMarketInfo]] | None
     error: str | None = None
     partial_errors: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class _AccountingPollResult:
+    poll_ts_s: int
+    equity_snapshots: tuple[VenueEquitySnapshot, ...] = ()
+    equity_errors: tuple[tuple[str, str], ...] = ()
+    funding_bills: tuple[VenueFundingBill, ...] = ()
+    funding_errors: tuple[tuple[str, str], ...] = ()
 
 
 def _resolve_quote_event_ts_ns(raw_ns: Any, now_s: float) -> float:
@@ -498,6 +512,25 @@ def _create_carry_strategy(
             self._order_fill_fees_usd: dict[str, Decimal] = {}
             self._order_fee_invalid: set[str] = set()
             self._seen_fill_keys: set[tuple[str, str]] = set()
+            self._acct_poll_lock = threading.Lock()
+            self._acct_poll_executor: ThreadPoolExecutor | None = None
+            self._acct_poll_inflight: bool = False
+            self._acct_poll_stopped: bool = False
+            self._pending_acct_result: _AccountingPollResult | None = None
+            self._last_equity_poll_ts: int = 0
+            self._last_funding_reconcile_ts: int = 0
+            self._last_equity_errors: dict[str, str] = {}
+            self._last_funding_reconcile_errors: dict[str, str] = {}
+
+        def close_accounting_poller(self, *, wait: bool = False) -> None:
+            with self._acct_poll_lock:
+                self._acct_poll_stopped = True
+                self._pending_acct_result = None
+                inflight = self._acct_poll_inflight
+                executor = self._acct_poll_executor
+                self._acct_poll_executor = None
+            if executor is not None:
+                executor.shutdown(wait=(wait or not inflight), cancel_futures=True)
 
         def close_slow_poller(self, *, wait: bool = False) -> None:
             with self._slow_poll_lock:
@@ -508,6 +541,7 @@ def _create_carry_strategy(
                 self._slow_poll_executor = None
             if executor is not None:
                 executor.shutdown(wait=(wait or not inflight), cancel_futures=True)
+            self.close_accounting_poller(wait=wait)
 
         def close_external_gateways(self, *, timeout: float = 2.0) -> None:
             for ext in (
@@ -583,10 +617,11 @@ def _create_carry_strategy(
 
         def on_stop(self) -> None:
             now_s = int(time.time())
-            try:
-                self.clock.cancel_timer("carry_external_drain")
-            except Exception:
-                pass
+            for timer_name in ("carry_external_drain", "carry_accounting_poll"):
+                try:
+                    self.clock.cancel_timer(timer_name)
+                except Exception:
+                    pass
             try:
                 self._drain_external_events()
             except Exception:
@@ -597,6 +632,7 @@ def _create_carry_strategy(
                 self.controller._stopping = True
                 canceled = []
             self.close_slow_poller(wait=False)
+            self.close_accounting_poller(wait=False)
             self.close_external_gateways(timeout=2.0)
             try:
                 self.log.info(
@@ -638,6 +674,14 @@ def _create_carry_strategy(
                 timedelta(seconds=self.plan.runtime.slow_poll_secs),
                 callback=self._on_slow_timer,
             )
+            if self.mode in ("readonly", "live"):
+                acct_iv = min(self.plan.runtime.equity_poll_secs, self.plan.runtime.funding_reconcile_poll_secs)
+                self.clock.set_timer(
+                    "carry_accounting_poll",
+                    timedelta(seconds=acct_iv),
+                    callback=self._on_accounting_timer,
+                )
+                self._trigger_accounting_poll(now_s=int(time.time()), force_equity=True, force_funding=True)
             # Run initial slow discovery immediately so dynamic subscriptions start right away
             self._on_slow_timer(None)
 
@@ -1013,6 +1057,7 @@ def _create_carry_strategy(
                         )
             if not self._shutdown_requested.is_set() and not self.controller.is_stopping:
                 self._consume_pending_slow_snapshot()
+                self._consume_pending_accounting_result()
             if self._can_trade():
                 halted_now, _ = self.ledger.is_halted()
                 if not halted_now and not self._shutdown_requested.is_set() and not self.controller.is_stopping:
@@ -1523,8 +1568,299 @@ def _create_carry_strategy(
                         if err:
                             self.log.debug(f"[carry] skip {cand.symbol}: {err}")
 
+        def _lighter_market_id_map(self) -> dict[int, str]:
+            mapping: dict[int, str] = {}
+            for sym, vmap in self.snapshot.items():
+                leg = vmap.get("LIGHTER")
+                if leg is not None and leg.market_id is not None:
+                    mapping[int(leg.market_id)] = sym
+            return mapping
+
+        def _poll_equity_and_funding_sync(
+            self,
+            *,
+            now_s: int,
+            do_equity: bool,
+            do_funding: bool,
+            unreconciled_rows: Sequence[Mapping[str, Any]],
+            market_id_to_symbol: Mapping[int, str],
+        ) -> _AccountingPollResult:
+            if self.mode not in ("readonly", "live"):
+                return _AccountingPollResult(poll_ts_s=now_s)
+            eq_snaps: list[VenueEquitySnapshot] = []
+            eq_errors: dict[str, str] = {}
+            if do_equity and callable(getattr(self.account_reader, "fetch_equity_snapshots", None)):
+                try:
+                    eq_snaps = self.account_reader.fetch_equity_snapshots(
+                        self.plan.venues,
+                        now_s=now_s,
+                        errors_out=eq_errors,
+                    )
+                except Exception as exc:
+                    eq_errors["ALL"] = f"equity read failed: {type(exc).__name__}"
+
+            bills: list[VenueFundingBill] = []
+            fund_errors: dict[str, str] = {}
+            if (
+                do_funding
+                and unreconciled_rows
+                and callable(getattr(self.account_reader, "fetch_funding_bills", None))
+            ):
+                venues_needed = sorted({str(r["venue"]).upper() for r in unreconciled_rows if r.get("venue")})
+                symbols_needed = sorted({str(r["symbol"]).upper() for r in unreconciled_rows if r.get("symbol")})
+                start_ts = min(int(r["settle_ts"]) for r in unreconciled_rows) - 300
+                end_ts = max(int(r["settle_ts"]) for r in unreconciled_rows) + 300
+                if venues_needed and symbols_needed:
+                    try:
+                        bills = self.account_reader.fetch_funding_bills(
+                            venues_needed,
+                            start_ts=start_ts,
+                            end_ts=end_ts,
+                            symbols=symbols_needed,
+                            market_id_to_symbol=market_id_to_symbol,
+                            errors_out=fund_errors,
+                        )
+                    except Exception as exc:
+                        fund_errors["ALL"] = f"funding bills read failed: {type(exc).__name__}"
+            return _AccountingPollResult(
+                poll_ts_s=now_s,
+                equity_snapshots=tuple(eq_snaps),
+                equity_errors=tuple(sorted(eq_errors.items())),
+                funding_bills=tuple(bills),
+                funding_errors=tuple(sorted(fund_errors.items())),
+            )
+
+        def _apply_accounting_result(self, res: _AccountingPollResult, *, now_s: int | None = None) -> dict[str, int]:
+            apply_ts = int(time.time()) if now_s is None else int(now_s)
+            eq_saved = 0
+            for snap in res.equity_snapshots:
+                try:
+                    self.ledger.record_equity_snapshot(
+                        ts_s=snap.fetched_ts or res.poll_ts_s,
+                        venue=snap.venue,
+                        wallet_balance_usd=snap.wallet_balance_usd,
+                        equity_usd=snap.equity_usd,
+                        available_margin_usd=snap.available_margin_usd,
+                        margin_ratio=snap.margin_ratio,
+                        source="rest_account",
+                    )
+                    eq_saved += 1
+                except Exception as exc:
+                    try:
+                        self.log.warning(
+                            f"[carry] failed recording equity snapshot for {snap.venue}: {type(exc).__name__}"
+                        )
+                    except Exception:
+                        pass
+            self._last_equity_errors = dict(res.equity_errors)
+            for venue, err in res.equity_errors:
+                try:
+                    self.log.warning(f"[carry] equity snapshot read failed ({venue}): {err}")
+                except Exception:
+                    pass
+
+            self._last_funding_reconcile_errors = dict(res.funding_errors)
+            for venue, err in res.funding_errors:
+                try:
+                    self.log.warning(f"[carry] funding bill read failed ({venue}): {err}")
+                except Exception:
+                    pass
+
+            reconciled_cnt = 0
+            deviation_cnt = 0
+            if res.funding_bills:
+                pending = self.ledger.unreconciled_funding_settlements(
+                    since_ts=apply_ts - 7 * 86400,
+                    before_ts=apply_ts,
+                )
+                used_bill_keys: set[tuple[str, str]] = set()
+                for row in pending:
+                    r_venue = str(row["venue"]).upper()
+                    r_sym = str(row["symbol"]).upper()
+                    r_ts = int(row["settle_ts"])
+                    matched: list[VenueFundingBill] = []
+                    for bill in res.funding_bills:
+                        b_key = (bill.venue, bill.bill_id)
+                        if b_key in used_bill_keys:
+                            continue
+                        if (
+                            bill.venue.upper() == r_venue
+                            and bill.symbol.upper() == r_sym
+                            and abs(bill.settle_ts - r_ts) <= 300
+                        ):
+                            matched.append(bill)
+                    if not matched:
+                        continue
+                    for bill in matched:
+                        used_bill_keys.add((bill.venue, bill.bill_id))
+                    total_actual = sum((b.funding_usd for b in matched), Decimal("0"))
+                    bill_ids = ",".join(b.bill_id for b in matched)
+                    rec = self.ledger.reconcile_funding_settlement(
+                        position_id=str(row["position_id"]),
+                        venue=r_venue,
+                        settle_ts=r_ts,
+                        actual_funding_usd=total_actual,
+                        bill_id=bill_ids,
+                        reconciled_ts=apply_ts,
+                        abs_threshold_usd=self.plan.runtime.funding_reconcile_abs_threshold_usd,
+                        rel_threshold_pct=self.plan.runtime.funding_reconcile_rel_threshold_pct,
+                    )
+                    if rec is not None:
+                        reconciled_cnt += 1
+                        if rec["deviation"]:
+                            deviation_cnt += 1
+                            try:
+                                self.log.warning(
+                                    f"[carry] funding reconcile deviation {rec['position_id']} {rec['venue']} {rec['symbol']} "
+                                    f"inferred={rec['inferred_funding_usd']} actual={rec['actual_funding_usd']} diff={rec['diff_usd']}"
+                                )
+                            except Exception:
+                                pass
+            return {
+                "equity_saved": eq_saved,
+                "equity_errors": len(res.equity_errors),
+                "funding_reconciled": reconciled_cnt,
+                "funding_deviations": deviation_cnt,
+                "funding_errors": len(res.funding_errors),
+            }
+
+        def _trigger_accounting_poll(
+            self,
+            *,
+            now_s: int,
+            force_equity: bool = False,
+            force_funding: bool = False,
+        ) -> bool:
+            if self.mode not in ("readonly", "live"):
+                return False
+            if self._shutdown_requested.is_set() or self.controller.is_stopping:
+                return False
+            with self._acct_poll_lock:
+                if self._acct_poll_stopped or self._acct_poll_inflight:
+                    return False
+                do_equity = (
+                    force_equity
+                    or self._last_equity_poll_ts <= 0
+                    or (now_s - self._last_equity_poll_ts) >= self.plan.runtime.equity_poll_secs
+                )
+                do_funding = (
+                    force_funding
+                    or self._last_funding_reconcile_ts <= 0
+                    or (now_s - self._last_funding_reconcile_ts) >= self.plan.runtime.funding_reconcile_poll_secs
+                )
+                if not do_equity and not do_funding:
+                    return False
+
+            unreconciled_rows = (
+                self.ledger.unreconciled_funding_settlements(since_ts=now_s - 7 * 86400, before_ts=now_s)
+                if do_funding
+                else []
+            )
+            if not do_equity and not unreconciled_rows:
+                with self._acct_poll_lock:
+                    self._last_funding_reconcile_ts = now_s
+                return False
+            market_id_map = self._lighter_market_id_map()
+
+            with self._acct_poll_lock:
+                if self._acct_poll_stopped or self._acct_poll_inflight:
+                    return False
+                if self._acct_poll_executor is None:
+                    self._acct_poll_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="carry-accounting-poll"
+                    )
+                self._acct_poll_inflight = True
+                if do_equity:
+                    self._last_equity_poll_ts = now_s
+                if do_funding:
+                    self._last_funding_reconcile_ts = now_s
+                executor = self._acct_poll_executor
+
+            def _worker() -> None:
+                res: _AccountingPollResult | None = None
+                try:
+                    res = self._poll_equity_and_funding_sync(
+                        now_s=now_s,
+                        do_equity=do_equity,
+                        do_funding=do_funding,
+                        unreconciled_rows=unreconciled_rows,
+                        market_id_to_symbol=market_id_map,
+                    )
+                finally:
+                    with self._acct_poll_lock:
+                        self._acct_poll_inflight = False
+                        if not self._acct_poll_stopped and res is not None:
+                            self._pending_acct_result = res
+
+            try:
+                executor.submit(_worker)
+            except Exception as exc:
+                with self._acct_poll_lock:
+                    self._acct_poll_inflight = False
+                try:
+                    self.log.warning(f"[carry] accounting poll dispatch failed: {type(exc).__name__}")
+                except Exception:
+                    pass
+                return False
+            return True
+
+        def _consume_pending_accounting_result(self) -> bool:
+            with self._acct_poll_lock:
+                res = self._pending_acct_result
+                self._pending_acct_result = None
+            if res is None:
+                return False
+            self._apply_accounting_result(res)
+            return True
+
+        def _on_accounting_timer(self, _event: Any) -> None:
+            self._consume_pending_accounting_result()
+            if self._shutdown_requested.is_set() or self.controller.is_stopping:
+                return
+            self._trigger_accounting_poll(now_s=int(time.time()))
+
+        def poll_accounting_once(self, *, now_s: int | None = None, force: bool = True) -> dict[str, int]:
+            """Synchronously poll equity/margin and reconcile funding bills in readonly/live modes."""
+            if self.mode not in ("readonly", "live"):
+                return {
+                    "equity_saved": 0,
+                    "equity_errors": 0,
+                    "funding_reconciled": 0,
+                    "funding_deviations": 0,
+                    "funding_errors": 0,
+                }
+            ts_now = int(time.time()) if now_s is None else int(now_s)
+            do_equity = (
+                force
+                or self._last_equity_poll_ts <= 0
+                or (ts_now - self._last_equity_poll_ts) >= self.plan.runtime.equity_poll_secs
+            )
+            do_funding = (
+                force
+                or self._last_funding_reconcile_ts <= 0
+                or (ts_now - self._last_funding_reconcile_ts) >= self.plan.runtime.funding_reconcile_poll_secs
+            )
+            unreconciled_rows = (
+                self.ledger.unreconciled_funding_settlements(since_ts=ts_now - 7 * 86400, before_ts=ts_now)
+                if do_funding
+                else []
+            )
+            if do_equity:
+                self._last_equity_poll_ts = ts_now
+            if do_funding:
+                self._last_funding_reconcile_ts = ts_now
+            res = self._poll_equity_and_funding_sync(
+                now_s=ts_now,
+                do_equity=do_equity,
+                do_funding=do_funding,
+                unreconciled_rows=unreconciled_rows,
+                market_id_to_symbol=self._lighter_market_id_map(),
+            )
+            return self._apply_accounting_result(res, now_s=ts_now)
+
         def _on_slow_timer(self, _event: Any) -> None:
             self._consume_pending_slow_snapshot()
+            self._consume_pending_accounting_result()
             if self._shutdown_requested.is_set() or self.controller.is_stopping:
                 return
             now_s = int(time.time())
@@ -1741,6 +2077,11 @@ def run_node(
         if hasattr(strategy, "close_slow_poller"):
             try:
                 strategy.close_slow_poller(wait=False)
+            except Exception:
+                pass
+        if hasattr(strategy, "close_accounting_poller"):
+            try:
+                strategy.close_accounting_poller(wait=False)
             except Exception:
                 pass
         if hasattr(strategy, "close_external_gateways"):

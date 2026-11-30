@@ -501,7 +501,7 @@ def test_daily_report_content_schedule_and_equity_rebalance_hints(tmp_path: Path
         rate_bps=5.0, base_qty=D("1.0"), mark_price=95.0, source="okx_public_history", recorded_ts=day0_noon + 7205,
     )
 
-    # First check placeholder when equity_snapshots table does NOT exist
+    # First check placeholder when equity_snapshots table has no rows
     rep_no_eq = build_daily_report_data(db_path, plan=plan_with_rec, now_s=day1_midnight_05)
     subj_0, body_0 = render_daily_report_email(rep_no_eq)
     assert "Daily Report 2026-11-29" in subj_0
@@ -509,17 +509,27 @@ def test_daily_report_content_schedule_and_equity_rebalance_hints(tmp_path: Path
     assert "Cum +0.5500 USD" in subj_0
     assert "Open 1" in subj_0
     assert "HL->OKX" in body_0 and "50.0%" in body_0  # 1 win / 2 non-aborted closed
-    assert "pending #182 equity_snapshots" in body_0
+    assert "no equity snapshots recorded" in body_0
     assert "[WARN] SOL (SOL-OPEN-RISK)" in body_0
     assert "soft_margin_guard" in body_0 and "carry_inversion" in body_0
 
-    # Add #182-style equity_snapshots table to test rebalance hint integration
-    with led.conn:
-        led.conn.execute(
-            "CREATE TABLE equity_snapshots (ts INTEGER NOT NULL, venue TEXT NOT NULL, equity_usd TEXT NOT NULL, available_margin_usd TEXT NOT NULL, margin_ratio REAL)"
-        )
-        led.conn.execute("INSERT INTO equity_snapshots VALUES (?, 'HL', '500.00', '420.00', 0.16)", (day1_midnight_05,))
-        led.conn.execute("INSERT INTO equity_snapshots VALUES (?, 'OKX', '500.00', '70.00', 0.86)", (day1_midnight_05,))
+    # Insert #182 equity_snapshots rows to test rebalance hint integration
+    led.record_equity_snapshot(
+        ts_s=day1_midnight_05,
+        venue="HL",
+        wallet_balance_usd=D("500.00"),
+        equity_usd=D("500.00"),
+        available_margin_usd=D("420.00"),
+        margin_ratio=0.16,
+    )
+    led.record_equity_snapshot(
+        ts_s=day1_midnight_05,
+        venue="OKX",
+        wallet_balance_usd=D("500.00"),
+        equity_usd=D("500.00"),
+        available_margin_usd=D("70.00"),
+        margin_ratio=0.86,
+    )
 
     # Scheduled trigger test: start before midnight, advance past 00:05 UTC -> fires once, never twice on restart
     cfg = load_email_config(_enabled_env(CARRY_DAILY_REPORT_HOUR_UTC="00:05"))
