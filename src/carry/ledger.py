@@ -166,6 +166,7 @@ class CarryLedger:
         self.fingerprint = fingerprint
         self.ledger_domain = ledger_domain
         self.legacy_fingerprint = legacy_fingerprint
+        self._eq_has_legacy_ts = False
         self.conn: sqlite3.Connection | None = None
         try:
             self.conn = sqlite3.connect(self.path)
@@ -312,7 +313,22 @@ class CarryLedger:
                     funding_usd TEXT NOT NULL,
                     source TEXT NOT NULL,
                     recorded_ts INTEGER NOT NULL,
+                    actual_funding_usd TEXT,
+                    reconcile_diff_usd TEXT,
+                    reconciled_bill_id TEXT,
+                    reconciled_ts INTEGER,
+                    reconcile_status TEXT,
                     PRIMARY KEY (position_id, venue, settle_ts)
+                );
+                CREATE TABLE IF NOT EXISTS equity_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_s INTEGER NOT NULL,
+                    venue TEXT NOT NULL,
+                    wallet_balance_usd TEXT NOT NULL,
+                    equity_usd TEXT NOT NULL,
+                    available_margin_usd TEXT NOT NULL,
+                    margin_ratio REAL,
+                    source TEXT NOT NULL DEFAULT 'rest_account'
                 );
                 CREATE TABLE IF NOT EXISTS events (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -344,6 +360,28 @@ class CarryLedger:
                 self.conn.execute("ALTER TABLE orders ADD COLUMN fee_usd TEXT")
             if "filled_ts" not in ord_cols:
                 self.conn.execute("ALTER TABLE orders ADD COLUMN filled_ts INTEGER")
+            fs_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(funding_settlements)").fetchall()}
+            for col_name, col_def in (
+                ("actual_funding_usd", "TEXT"),
+                ("reconcile_diff_usd", "TEXT"),
+                ("reconciled_bill_id", "TEXT"),
+                ("reconciled_ts", "INTEGER"),
+                ("reconcile_status", "TEXT"),
+            ):
+                if col_name not in fs_cols:
+                    self.conn.execute(f"ALTER TABLE funding_settlements ADD COLUMN {col_name} {col_def}")
+            eq_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(equity_snapshots)").fetchall()}
+            if "ts_s" not in eq_cols:
+                self.conn.execute("ALTER TABLE equity_snapshots ADD COLUMN ts_s INTEGER")
+            if "ts" in eq_cols:
+                self.conn.execute("UPDATE equity_snapshots SET ts_s = ts WHERE ts_s IS NULL")
+            if "wallet_balance_usd" not in eq_cols:
+                self.conn.execute("ALTER TABLE equity_snapshots ADD COLUMN wallet_balance_usd TEXT")
+            if "source" not in eq_cols:
+                self.conn.execute("ALTER TABLE equity_snapshots ADD COLUMN source TEXT NOT NULL DEFAULT 'rest_account'")
+            self._eq_has_legacy_ts = "ts" in eq_cols
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_equity_snapshots_venue_ts ON equity_snapshots(venue, ts_s DESC)")
+            self.conn.execute("CREATE INDEX IF NOT EXISTS idx_equity_snapshots_ts ON equity_snapshots(ts_s DESC)")
             cols_after = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(meta)").fetchall()}
             if "ledger_domain" not in cols_after:
                 self.conn.execute("ALTER TABLE meta ADD COLUMN ledger_domain TEXT")
@@ -1217,6 +1255,243 @@ class CarryLedger:
                     (str(total_funding), position_id),
                 )
             return True
+
+    def record_equity_snapshot(
+        self,
+        *,
+        ts_s: int,
+        venue: str,
+        wallet_balance_usd: Decimal,
+        equity_usd: Decimal,
+        available_margin_usd: Decimal,
+        margin_ratio: Decimal | float | None = None,
+        source: str = "rest_account",
+    ) -> int:
+        """Persist one per-venue account equity and margin watermark snapshot."""
+        ts_int = int(ts_s)
+        venue_norm = str(venue).strip().upper()
+        wb_str = str(Decimal(str(wallet_balance_usd)).quantize(_PNL_QUANT))
+        eq_str = str(Decimal(str(equity_usd)).quantize(_PNL_QUANT))
+        avail_str = str(Decimal(str(available_margin_usd)).quantize(_PNL_QUANT))
+        mr_val = float(margin_ratio) if margin_ratio is not None else None
+        with self.conn:
+            if self._eq_has_legacy_ts:
+                cur = self.conn.execute(
+                    """
+                    INSERT INTO equity_snapshots(
+                        ts, ts_s, venue, wallet_balance_usd, equity_usd, available_margin_usd, margin_ratio, source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (ts_int, ts_int, venue_norm, wb_str, eq_str, avail_str, mr_val, source),
+                )
+            else:
+                cur = self.conn.execute(
+                    """
+                    INSERT INTO equity_snapshots(
+                        ts_s, venue, wallet_balance_usd, equity_usd, available_margin_usd, margin_ratio, source
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (ts_int, venue_norm, wb_str, eq_str, avail_str, mr_val, source),
+                )
+            return int(cur.lastrowid or 0)
+
+    def latest_equity_snapshots(self) -> list[dict[str, Any]]:
+        """Return latest equity/margin snapshot row per venue, sorted by venue ASC."""
+        rows = self.conn.execute(
+            "SELECT * FROM equity_snapshots ORDER BY COALESCE(ts_s, 0) DESC, rowid DESC"
+        ).fetchall()
+        latest: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            venue = str(r["venue"]).upper()
+            if venue in latest:
+                continue
+            latest[venue] = dict(r)
+        return [latest[v] for v in sorted(latest)]
+
+    def equity_snapshots_history(
+        self,
+        *,
+        venue: str | None = None,
+        since_ts: int | None = None,
+        until_ts: int | None = None,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        """Return chronological equity snapshots filtered by venue and optional time window."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if venue is not None:
+            clauses.append("venue=?")
+            params.append(str(venue).strip().upper())
+        if since_ts is not None:
+            clauses.append("ts_s>=?")
+            params.append(int(since_ts))
+        if until_ts is not None:
+            clauses.append("ts_s<=?")
+            params.append(int(until_ts))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, int(limit)))
+        rows = self.conn.execute(
+            f"SELECT * FROM equity_snapshots {where_sql} ORDER BY ts_s ASC, rowid ASC LIMIT ?",
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def unreconciled_funding_settlements(
+        self,
+        *,
+        venue: str | None = None,
+        since_ts: int | None = None,
+        before_ts: int | None = None,
+        limit: int = 200,
+        per_venue_limit: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return locally inferred funding_settlements awaiting private bill reconciliation."""
+        clauses = ["reconciled_ts IS NULL"]
+        params: list[Any] = []
+        if venue is not None:
+            clauses.append("venue=?")
+            params.append(str(venue).strip().upper())
+        if since_ts is not None:
+            clauses.append("settle_ts>=?")
+            params.append(int(since_ts))
+        if before_ts is not None:
+            clauses.append("settle_ts<=?")
+            params.append(int(before_ts))
+        where_sql = " AND ".join(clauses)
+        eff_limit = max(1, int(limit))
+        if venue is not None:
+            params.append(eff_limit)
+            rows = self.conn.execute(
+                f"SELECT * FROM funding_settlements WHERE {where_sql} ORDER BY settle_ts DESC, position_id ASC LIMIT ?",
+                params,
+            ).fetchall()
+            out = [dict(r) for r in rows]
+            out.sort(key=lambda r: (int(r["settle_ts"]), str(r["position_id"])))
+            return out
+
+        cols = (
+            "position_id, symbol, venue, side, settle_ts, rate_bps, base_qty, "
+            "mark_price, funding_usd, source, recorded_ts, "
+            "actual_funding_usd, reconcile_diff_usd, reconciled_bill_id, "
+            "reconciled_ts, reconcile_status"
+        )
+        outer_where = ""
+        if per_venue_limit is not None:
+            outer_where = " WHERE _rn <= ?"
+            params.append(max(1, int(per_venue_limit)))
+        params.append(eff_limit)
+        rows = self.conn.execute(
+            f"""
+            SELECT {cols}
+            FROM (
+                SELECT {cols},
+                       ROW_NUMBER() OVER (
+                           PARTITION BY venue
+                           ORDER BY settle_ts DESC, position_id ASC
+                       ) AS _rn
+                FROM funding_settlements
+                WHERE {where_sql}
+            ){outer_where}
+            ORDER BY _rn ASC, settle_ts DESC, venue ASC, position_id ASC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        out = [dict(r) for r in rows]
+        out.sort(key=lambda r: (int(r["settle_ts"]), str(r["venue"]), str(r["position_id"])))
+        return out
+
+    def reconcile_funding_settlement(
+        self,
+        *,
+        position_id: str,
+        venue: str,
+        settle_ts: int,
+        actual_funding_usd: Decimal,
+        bill_id: str,
+        reconciled_ts: int,
+        abs_threshold_usd: Decimal = Decimal("0.05"),
+        rel_threshold_pct: Decimal = Decimal("15.0"),
+    ) -> dict[str, Any] | None:
+        """Idempotently reconcile one funding_settlements row against an actual private bill."""
+        venue_norm = str(venue).strip().upper()
+        with self.conn:
+            row = self.conn.execute(
+                """
+                SELECT position_id, symbol, venue, side, settle_ts, funding_usd, reconciled_ts
+                FROM funding_settlements
+                WHERE position_id=? AND venue=? AND settle_ts=?
+                """,
+                (position_id, venue_norm, int(settle_ts)),
+            ).fetchone()
+            if row is None or row["reconciled_ts"] is not None:
+                return None
+            inferred = Decimal(str(row["funding_usd"])).quantize(_PNL_QUANT)
+            actual = Decimal(str(actual_funding_usd)).quantize(_PNL_QUANT)
+            diff = (actual - inferred).quantize(_PNL_QUANT)
+            abs_diff = abs(diff)
+            denom = max(abs(inferred), abs(actual))
+            rel_diff_pct = (
+                ((abs_diff / denom) * Decimal("100")).quantize(Decimal("0.01"))
+                if denom > Decimal("0")
+                else Decimal("0.00")
+            )
+            tol = max(
+                Decimal(str(abs_threshold_usd)),
+                (Decimal(str(rel_threshold_pct)) / Decimal("100")) * denom,
+            )
+            is_deviation = abs_diff > tol
+            status = "DEVIATION" if is_deviation else "MATCHED"
+            clean_bill_id = str(bill_id or "")[:120]
+            self.conn.execute(
+                """
+                UPDATE funding_settlements
+                SET actual_funding_usd=?, reconcile_diff_usd=?, reconciled_bill_id=?,
+                    reconciled_ts=?, reconcile_status=?
+                WHERE position_id=? AND venue=? AND settle_ts=?
+                """,
+                (
+                    str(actual),
+                    str(diff),
+                    clean_bill_id,
+                    int(reconciled_ts),
+                    status,
+                    position_id,
+                    venue_norm,
+                    int(settle_ts),
+                ),
+            )
+            if is_deviation:
+                ev_payload = {
+                    "position_id": position_id,
+                    "symbol": str(row["symbol"]),
+                    "venue": venue_norm,
+                    "side": str(row["side"]),
+                    "settle_ts": int(settle_ts),
+                    "inferred_funding_usd": str(inferred),
+                    "actual_funding_usd": str(actual),
+                    "diff_usd": str(diff),
+                    "rel_diff_pct": float(rel_diff_pct),
+                    "bill_id": clean_bill_id,
+                }
+                self.conn.execute(
+                    "INSERT INTO events(ts, kind, payload) VALUES (?, 'funding_reconcile_deviation', ?)",
+                    (int(reconciled_ts), json.dumps(ev_payload)),
+                )
+            return {
+                "position_id": position_id,
+                "symbol": str(row["symbol"]),
+                "venue": venue_norm,
+                "settle_ts": int(settle_ts),
+                "inferred_funding_usd": str(inferred),
+                "actual_funding_usd": str(actual),
+                "diff_usd": str(diff),
+                "rel_diff_pct": float(rel_diff_pct),
+                "bill_id": clean_bill_id,
+                "reconciled_ts": int(reconciled_ts),
+                "status": status,
+                "deviation": is_deviation,
+            }
 
     def active_positions(self) -> dict[str, dict[str, Any]]:
         rows = self.conn.execute("SELECT * FROM positions WHERE status != 'CLOSED'").fetchall()

@@ -89,6 +89,9 @@ _ALERT_TYPE_LABELS: dict[str, str] = {
     "slow_poll_failed": "慢轮询连续失败",
     "stale_metadata": "交易所合约元数据过期",
     "graceful_shutdown_timeout": "优雅停机排空超时",
+    "funding_reconcile_deviation": "实盘资费对账偏差",
+    "margin_imbalance": "跨所保证金失衡",
+    "margin_watermark": "保证金水位告警",
 }
 _GUARD_LABELS: dict[str, str] = {
     "soft_margin_guard": "软保证金保护 (soft_margin_guard)",
@@ -1265,16 +1268,175 @@ def _read_equity_snapshots(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(equity_snapshots)").fetchall()}
     if "venue" not in cols:
         return []
-    order_col = "ts" if "ts" in cols else ("recorded_ts" if "recorded_ts" in cols else "rowid")
-    rows = conn.execute(f"SELECT * FROM equity_snapshots ORDER BY {order_col} DESC").fetchall()
+    if "ts_s" in cols and "ts" in cols:
+        ts_expr = "COALESCE(ts_s, ts)"
+    elif "ts_s" in cols:
+        ts_expr = "ts_s"
+    elif "ts" in cols:
+        ts_expr = "ts"
+    elif "recorded_ts" in cols:
+        ts_expr = "recorded_ts"
+    else:
+        ts_expr = "rowid"
+    rows = conn.execute(f"SELECT *, {ts_expr} AS _eff_ts FROM equity_snapshots ORDER BY {ts_expr} DESC, rowid DESC").fetchall()
     latest_by_venue: dict[str, dict[str, Any]] = {}
     for row in rows:
         venue = str(row["venue"]).upper()
         if venue in latest_by_venue:
             continue
-        rec = {k: row[k] for k in row.keys()}
+        rec = {k: row[k] for k in row.keys() if k != "_eff_ts"}
+        rec["venue"] = venue
+        if ts_expr != "rowid":
+            rec["ts_s"] = int(row["_eff_ts"] or 0)
+        wb_raw = rec.get("wallet_balance_usd")
+        if wb_raw is None or (isinstance(wb_raw, str) and wb_raw.strip() == ""):
+            rec["wallet_balance_usd"] = rec.get("equity_usd")
         latest_by_venue[venue] = rec
     return [latest_by_venue[v] for v in sorted(latest_by_venue)]
+
+
+def _read_equity_curve_summary(
+    conn: sqlite3.Connection | None,
+    *,
+    now_s: int,
+    latest_rows: Sequence[Mapping[str, Any]],
+    allow_db_history: bool = True,
+) -> dict[str, Any]:
+    empty: dict[str, Any] = {
+        "total_wallet_balance_usd": None,
+        "total_equity_usd": None,
+        "total_available_margin_usd": None,
+        "equity_delta_usd": None,
+        "equity_delta_pct": None,
+        "delta_kind": None,
+        "baseline_ts_s": None,
+        "venue_count": 0,
+        "delta_venue_count": 0,
+        "delta_venues": [],
+        "delta_partial": False,
+    }
+    if not latest_rows:
+        return empty
+    latest_by_venue: dict[str, Mapping[str, Any]] = {}
+    for row in latest_rows:
+        venue = str(row.get("venue") or "").upper()
+        if venue:
+            latest_by_venue[venue] = row
+    if not latest_by_venue:
+        return empty
+
+    tot_eq = Decimal("0")
+    tot_wb = Decimal("0")
+    tot_avail = Decimal("0")
+    latest_ts_by_venue: dict[str, int] = {}
+    for venue, row in latest_by_venue.items():
+        eq = _safe_dec(row.get("equity_usd"))
+        wb_raw = row.get("wallet_balance_usd")
+        wb = _safe_dec(wb_raw, default=eq) if (wb_raw is not None and str(wb_raw).strip() != "") else eq
+        avail = _safe_dec(row.get("available_margin_usd"))
+        tot_eq += eq
+        tot_wb += wb
+        tot_avail += avail
+        raw_ts = row.get("ts_s", row.get("ts"))
+        if raw_ts is not None and not isinstance(raw_ts, bool):
+            try:
+                latest_ts_by_venue[venue] = int(raw_ts)
+            except (TypeError, ValueError):
+                pass
+
+    equity_delta_usd: str | None = None
+    equity_delta_pct: float | None = None
+    delta_kind: str | None = None
+    baseline_ts_s: int | None = None
+    delta_venues: list[str] = []
+
+    if allow_db_history and conn is not None:
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "equity_snapshots" in tables:
+            cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(equity_snapshots)").fetchall()}
+            if "venue" in cols and "equity_usd" in cols:
+                if "ts_s" in cols and "ts" in cols:
+                    ts_expr = "COALESCE(ts_s, ts)"
+                elif "ts_s" in cols:
+                    ts_expr = "ts_s"
+                elif "ts" in cols:
+                    ts_expr = "ts"
+                elif "recorded_ts" in cols:
+                    ts_expr = "recorded_ts"
+                else:
+                    ts_expr = None
+                if ts_expr is not None:
+                    hist_rows = conn.execute(
+                        f"SELECT venue, equity_usd, {ts_expr} AS _eff_ts FROM equity_snapshots "
+                        f"ORDER BY {ts_expr} ASC, rowid ASC"
+                    ).fetchall()
+                    prev_day_cutoff = int(now_s) - 86400
+                    prev_day_by_v: dict[str, tuple[int, Decimal]] = {}
+                    earliest_by_v: dict[str, tuple[int, Decimal]] = {}
+                    for r in hist_rows:
+                        v = str(r["venue"]).upper()
+                        if v not in latest_ts_by_venue:
+                            continue
+                        ts_val = int(r["_eff_ts"] or 0)
+                        if ts_val <= 0 or ts_val >= latest_ts_by_venue[v]:
+                            continue
+                        eq_val = _safe_dec(r["equity_usd"])
+                        if v not in earliest_by_v:
+                            earliest_by_v[v] = (ts_val, eq_val)
+                        if ts_val <= prev_day_cutoff:
+                            prev_day_by_v[v] = (ts_val, eq_val)
+
+                    common_prev = [v for v in latest_by_venue if v in prev_day_by_v]
+                    common_base = [v for v in latest_by_venue if v in earliest_by_v]
+                    total_v = len(latest_by_venue)
+                    chosen_common: list[str] = []
+                    chosen_map: dict[str, tuple[int, Decimal]] = {}
+                    if len(common_prev) == total_v:
+                        delta_kind = "prev_day"
+                        chosen_common = common_prev
+                        chosen_map = prev_day_by_v
+                        baseline_ts_s = max(prev_day_by_v[v][0] for v in chosen_common)
+                    elif len(common_base) == total_v:
+                        delta_kind = "baseline"
+                        chosen_common = common_base
+                        chosen_map = earliest_by_v
+                        baseline_ts_s = min(earliest_by_v[v][0] for v in chosen_common)
+                    elif common_prev:
+                        delta_kind = "prev_day"
+                        chosen_common = common_prev
+                        chosen_map = prev_day_by_v
+                        baseline_ts_s = max(prev_day_by_v[v][0] for v in chosen_common)
+                    elif common_base:
+                        delta_kind = "baseline"
+                        chosen_common = common_base
+                        chosen_map = earliest_by_v
+                        baseline_ts_s = min(earliest_by_v[v][0] for v in chosen_common)
+
+                    if chosen_common:
+                        delta_venues = sorted(chosen_common)
+                        latest_common = sum(
+                            (_safe_dec(latest_by_venue[v].get("equity_usd")) for v in chosen_common),
+                            Decimal("0"),
+                        )
+                        base_common = sum((chosen_map[v][1] for v in chosen_common), Decimal("0"))
+                        delta_dec = (latest_common - base_common).quantize(_PNL_QUANT)
+                        equity_delta_usd = str(delta_dec)
+                        if base_common > Decimal("0"):
+                            equity_delta_pct = round(float((delta_dec / base_common) * Decimal("100")), 2)
+
+    return {
+        "total_wallet_balance_usd": str(tot_wb.quantize(_PNL_QUANT)),
+        "total_equity_usd": str(tot_eq.quantize(_PNL_QUANT)),
+        "total_available_margin_usd": str(tot_avail.quantize(_PNL_QUANT)),
+        "equity_delta_usd": equity_delta_usd,
+        "equity_delta_pct": equity_delta_pct,
+        "delta_kind": delta_kind,
+        "baseline_ts_s": baseline_ts_s,
+        "venue_count": len(latest_by_venue),
+        "delta_venue_count": len(delta_venues),
+        "delta_venues": delta_venues,
+        "delta_partial": bool(delta_venues) and len(delta_venues) < len(latest_by_venue),
+    }
 
 
 def _compute_rebalance_hints(
@@ -1282,16 +1444,21 @@ def _compute_rebalance_hints(
     *,
     leg_notional_usd: float,
 ) -> list[str]:
-    if len(venue_margins) < 2:
+    if not venue_margins:
         return []
     tight: list[tuple[str, float, float, float | None]] = []
     idle: list[tuple[str, float, float]] = []
+    has_depleted = False
     for vm in venue_margins:
         venue = str(vm.get("venue") or "").upper()
         eq = _safe_float(vm.get("equity_usd"))
         avail = _safe_float(vm.get("available_margin_usd"))
         mratio = _safe_float(vm.get("margin_ratio"))
-        if not venue or eq is None or eq <= 0 or avail is None:
+        if not venue or eq is None or avail is None:
+            continue
+        if eq <= 0 or avail <= 0:
+            has_depleted = True
+            tight.append((venue, avail, eq, mratio))
             continue
         avail_ratio = avail / eq
         if avail_ratio < 0.25 or avail < leg_notional_usd or (mratio is not None and mratio >= 0.70):
@@ -1299,12 +1466,30 @@ def _compute_rebalance_hints(
         elif avail_ratio >= 0.50 and avail >= max(2.0 * leg_notional_usd, 100.0):
             idle.append((venue, avail, eq))
 
+    if len(venue_margins) < 2 and not has_depleted:
+        return []
+
     hints: list[str] = []
     for t_venue, t_avail, t_eq, t_mr in tight:
+        mr_str = f"，保证金率={t_mr:.1%}" if t_mr is not None else ""
+        best_idle = max(idle, key=lambda item: item[1], default=None) if len(venue_margins) >= 2 else None
+        if t_eq <= 0 or t_avail <= 0:
+            need = max(0.0, (1.5 * leg_notional_usd) - max(0.0, t_avail))
+            if best_idle is not None:
+                i_venue, i_avail, _ = best_idle
+                transfer = min(need, max(0.0, i_avail - max(leg_notional_usd, 50.0)))
+                if transfer >= 10.0:
+                    hints.append(
+                        f"严重预警：{t_venue} 保证金已耗尽（权益=${t_eq:.2f}，可用=${t_avail:.2f}{mr_str}）；"
+                        f"建议立即核查或从闲置的 {i_venue}（可用=${i_avail:.2f}）划转约 ${transfer:.0f} USDT。"
+                    )
+                    continue
+            hints.append(
+                f"严重预警：{t_venue} 保证金已耗尽（权益=${t_eq:.2f}，可用=${t_avail:.2f}{mr_str}），请立即检查抵押品水位。"
+            )
+            continue
         target_avail = max(0.35 * t_eq, 1.5 * leg_notional_usd)
         need = max(0.0, target_avail - t_avail)
-        best_idle = max(idle, key=lambda item: item[1], default=None)
-        mr_str = f"，保证金率={t_mr:.1%}" if t_mr is not None else ""
         if best_idle is not None:
             i_venue, i_avail, _ = best_idle
             transfer = min(need, max(0.0, i_avail - max(leg_notional_usd, 50.0)))
@@ -1347,6 +1532,12 @@ def build_daily_report_data(
             for r in conn.execute("SELECT * FROM positions").fetchall():
                 pos_by_pid[str(r["position_id"])] = dict(r)
         equity_rows = list(venue_margins) if venue_margins is not None else _read_equity_snapshots(conn)
+        equity_summary = _read_equity_curve_summary(
+            conn,
+            now_s=ts_now,
+            latest_rows=equity_rows,
+            allow_db_history=(venue_margins is None),
+        )
     finally:
         conn.close()
 
@@ -1602,6 +1793,7 @@ def build_daily_report_data(
         "venue_used_notional_usd": {v: round(venue_used_notional.get(v, 0.0), 2) for v in venues},
         "max_venue_notional_usd": float(risk.max_venue_notional_usd),
         "venue_margins": equity_rows,
+        "equity_summary": equity_summary,
         "rebalance_hints": rebalance_hints,
     }
 
@@ -1681,17 +1873,52 @@ def render_daily_report_email(report: Mapping[str, Any]) -> tuple[str, str]:
         lines.append(f"  活跃名义敞口：{', '.join(usage_parts)}")
 
     margins = report.get("venue_margins") or []
+    eq_sum = report.get("equity_summary") or {}
     if not margins:
-        lines.append("  账户权益 / 可用保证金：待接入 #182 equity_snapshots 数据。")
+        lines.append("  账户权益 / 可用保证金：暂无权益快照记录（纸盘模式或等待首次采集）。")
     else:
+        tot_eq_f = _safe_float(eq_sum.get("total_equity_usd"))
+        tot_wb_f = _safe_float(eq_sum.get("total_wallet_balance_usd"))
+        tot_av_f = _safe_float(eq_sum.get("total_available_margin_usd"))
+        if tot_eq_f is None:
+            tot_eq_f = sum(_safe_float(vm.get("equity_usd")) or 0.0 for vm in margins)
+            tot_wb_f = sum(
+                (
+                    _wb_opt
+                    if (_wb_opt := _safe_float(vm.get("wallet_balance_usd"))) is not None
+                    else _safe_float(vm.get("equity_usd"))
+                )
+                or 0.0
+                for vm in margins
+            )
+            tot_av_f = sum(_safe_float(vm.get("available_margin_usd")) or 0.0 for vm in margins)
+        delta_s = ""
+        if eq_sum.get("equity_delta_usd") is not None:
+            d_usd = _safe_dec(eq_sum["equity_delta_usd"]).quantize(_PNL_QUANT)
+            d_kind = eq_sum.get("delta_kind") or "baseline"
+            kind_cn = "较前日" if d_kind == "prev_day" else "较基线"
+            d_pct = eq_sum.get("equity_delta_pct")
+            pct_part = f" ({d_pct:+.2f}%)" if d_pct is not None else ""
+            v_cnt = int(eq_sum.get("venue_count") or len(margins))
+            dv_raw = eq_sum.get("delta_venue_count")
+            dv_cnt = int(dv_raw) if dv_raw is not None else v_cnt
+            cov_part = f"（覆盖 {dv_cnt}/{v_cnt} 家交易所）" if v_cnt > 0 and dv_cnt < v_cnt else ""
+            delta_s = f" | {kind_cn}变动={d_usd:+} USD{pct_part}{cov_part}"
+        lines.append(
+            f"  总权益：${tot_eq_f:.2f}（钱包余额=${(tot_wb_f if tot_wb_f is not None else tot_eq_f):.2f}，"
+            f"可用保证金=${(tot_av_f if tot_av_f is not None else 0.0):.2f}{delta_s}）"
+        )
         for vm in margins:
             venue = str(vm.get("venue") or "?")
             eq = _safe_float(vm.get("equity_usd"))
+            wb_opt = _safe_float(vm.get("wallet_balance_usd"))
+            wb = wb_opt if wb_opt is not None else eq
             avail = _safe_float(vm.get("available_margin_usd"))
             mratio = _safe_float(vm.get("margin_ratio"))
             mr_s = f"{mratio:.1%}" if mratio is not None else "暂无"
+            wb_part = f"钱包={_fmt_opt_float(wb, '${:.2f}')} " if wb is not None else ""
             lines.append(
-                f"  {venue:<8} 权益={_fmt_opt_float(eq, '${:.2f}')} "
+                f"  {venue:<8} {wb_part}权益={_fmt_opt_float(eq, '${:.2f}')} "
                 f"可用保证金={_fmt_opt_float(avail, '${:.2f}')} 保证金率={mr_s}"
             )
     for hint in report.get("rebalance_hints") or []:
@@ -2119,6 +2346,33 @@ class CarryNotifier:
             )
             return "graceful_shutdown_timeout", subj, body
 
+        if kind == "funding_reconcile_deviation":
+            pid = str(payload.get("position_id") or "")
+            sym = str(payload.get("symbol") or "")
+            venue = str(payload.get("venue") or "")
+            settle_ts = payload.get("settle_ts")
+            inferred = payload.get("inferred_funding_usd")
+            actual = payload.get("actual_funding_usd")
+            diff = payload.get("diff_usd")
+            rel_pct = payload.get("rel_diff_pct")
+            bill_id = payload.get("bill_id")
+            subj, body = render_risk_alert_email(
+                severity="HIGH",
+                alert_type="funding_reconcile_deviation",
+                title=f"实盘资费对账偏差 ({venue} {sym} | {pid})",
+                ts_s=evt_ts,
+                details=(
+                    f"持仓 {pid}（{venue} {sym}，结算时间戳={settle_ts}）资费流水核对不一致："
+                    f"本地估算={inferred} USD，实盘账单={actual} USD"
+                    f"（差额={diff} USD，偏差={rel_pct}%，账单 ID={bill_id}）"
+                ),
+                halts=halts,
+                open_positions_count=open_cnt,
+                seq=seq,
+                action_hint="请核对交易所实盘资费流水与公开资金费率快照。",
+            )
+            return f"funding_reconcile_deviation:{pid}:{venue}:{settle_ts}", subj, body
+
         return None
 
     def _check_runtime_guards(
@@ -2255,6 +2509,129 @@ class CarryNotifier:
                     state.alert_last_sent[tkey] = now_s
                     _save_notifier_state(self.notifier_state_path, state)
                     sent += 1
+
+        raw_margins = self._get_venue_margins()
+        if raw_margins is None:
+            raw_margins = _read_equity_snapshots(conn)
+        if raw_margins:
+            eq_poll_s = int(self.plan.runtime.equity_poll_secs) if self.plan is not None else 300
+            max_eq_age_s = max(3600, 6 * eq_poll_s)
+            risk_pol = self.plan.risk if self.plan is not None else CarryRiskPolicy()
+            leg_notional = float(risk_pol.leg_notional_usd)
+
+            fresh_margins: list[tuple[str, float, float, float | None]] = []
+            for vm in raw_margins:
+                venue = str(vm.get("venue") or "").upper()
+                if not venue:
+                    continue
+                raw_ts = vm.get("ts_s", vm.get("ts"))
+                if raw_ts is not None and not isinstance(raw_ts, bool):
+                    try:
+                        ts_val = int(raw_ts)
+                        if ts_val > 0 and (now_s - ts_val) > max_eq_age_s:
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+                eq = _safe_float(vm.get("equity_usd"))
+                avail = _safe_float(vm.get("available_margin_usd"))
+                mratio = _safe_float(vm.get("margin_ratio"))
+                if eq is None or avail is None:
+                    continue
+                fresh_margins.append((venue, avail, eq, mratio))
+
+            tight: list[tuple[str, float, float, float | None]] = []
+            idle: list[tuple[str, float, float]] = []
+            for venue, avail, eq, mratio in fresh_margins:
+                if eq <= 0 or avail <= 0:
+                    tight.append((venue, avail, eq, mratio))
+                    continue
+                avail_ratio = avail / eq
+                if avail_ratio < 0.25 or avail < leg_notional or (mratio is not None and mratio >= 0.70):
+                    tight.append((venue, avail, eq, mratio))
+                elif avail_ratio >= 0.50 and avail >= max(2.0 * leg_notional, 100.0):
+                    idle.append((venue, avail, eq))
+
+            for t_venue, t_avail, t_eq, t_mr in tight:
+                mr_str = f"，保证金率={t_mr:.1%}" if t_mr is not None else ""
+                best_idle = max(idle, key=lambda item: item[1], default=None) if len(fresh_margins) >= 2 else None
+                transfer = 0.0
+                if t_eq <= 0:
+                    sev = "CRITICAL"
+                    if best_idle is not None:
+                        target_avail = 1.5 * leg_notional
+                        need = max(0.0, target_avail - max(0.0, t_avail))
+                        transfer = min(need, max(0.0, best_idle[1] - max(leg_notional, 50.0)))
+                    tkey = f"margin_watermark:{t_venue}"
+                    alert_type = "margin_watermark"
+                    title = f"{t_venue} 账户权益耗尽（权益=${t_eq:.2f}，可用=${t_avail:.2f}）"
+                    if best_idle is not None and transfer >= 10.0:
+                        details = (
+                            f"{t_venue} 账户权益已耗尽（权益=${t_eq:.2f}，可用=${t_avail:.2f}{mr_str}），"
+                            f"而 {best_idle[0]} 仍有闲置抵押品（可用=${best_idle[1]:.2f}）；"
+                            f"建议从 {best_idle[0]} 向 {t_venue} 划转约 ${transfer:.0f} USDT。"
+                        )
+                        action_hint = f"请立即核查 {t_venue} 风险，或从 {best_idle[0]} 划转约 ${transfer:.0f} USDT。"
+                    else:
+                        details = f"{t_venue} 账户权益已耗尽：可用=${t_avail:.2f}，权益=${t_eq:.2f}{mr_str}。"
+                        action_hint = f"请立即检查 {t_venue} 抵押品与在持敞口。"
+                else:
+                    avail_ratio = t_avail / t_eq
+                    sev = (
+                        "CRITICAL"
+                        if (t_avail <= 0 or avail_ratio < 0.10 or (t_mr is not None and t_mr >= 0.85))
+                        else "HIGH"
+                    )
+                    if best_idle is not None:
+                        target_avail = max(0.35 * t_eq, 1.5 * leg_notional)
+                        need = max(0.0, target_avail - t_avail)
+                        transfer = min(need, max(0.0, best_idle[1] - max(leg_notional, 50.0)))
+
+                    if best_idle is not None and transfer >= 10.0:
+                        tkey = f"margin_imbalance:{t_venue}"
+                        alert_type = "margin_imbalance"
+                        title = f"跨所保证金失衡（{t_venue} 偏紧 vs {best_idle[0]} 闲置）"
+                        details = (
+                            f"{t_venue} 可用保证金偏低（${t_avail:.2f}/${t_eq:.2f}{mr_str}），"
+                            f"而 {best_idle[0]} 仍有闲置抵押品（可用=${best_idle[1]:.2f}）；"
+                            f"建议从 {best_idle[0]} 向 {t_venue} 划转约 ${transfer:.0f} USDT。"
+                        )
+                        action_hint = f"建议从 {best_idle[0]} 向 {t_venue} 划转约 ${transfer:.0f} USDT。"
+                    else:
+                        tkey = f"margin_watermark:{t_venue}"
+                        alert_type = "margin_watermark"
+                        title = f"{t_venue} 可用保证金偏低（${t_avail:.2f}/${t_eq:.2f}）"
+                        details = (
+                            f"{t_venue} 触发保证金水位告警：可用=${t_avail:.2f}，"
+                            f"权益=${t_eq:.2f}（可用占比 {avail_ratio:.1%}{mr_str}）。"
+                        )
+                        action_hint = f"请检查 {t_venue} 抵押品水位与在持敞口。"
+
+                if _throttled(tkey):
+                    throttled += 1
+                    continue
+                subj, body = render_risk_alert_email(
+                    severity=sev,
+                    alert_type=alert_type,
+                    title=title,
+                    ts_s=now_s,
+                    details=details,
+                    halts=halts,
+                    open_positions_count=open_cnt,
+                    action_hint=action_hint,
+                )
+                ok, err = self._deliver_for_key(
+                    state=state,
+                    delivery_key=f"guard:{tkey}",
+                    subject=subj,
+                    body=body,
+                    now_s=now_s,
+                    deadline_mono=deadline_mono,
+                )
+                if not ok:
+                    return sent, throttled, err
+                state.alert_last_sent[tkey] = now_s
+                _save_notifier_state(self.notifier_state_path, state)
+                sent += 1
 
         return sent, throttled, None
 

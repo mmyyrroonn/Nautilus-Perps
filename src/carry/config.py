@@ -164,6 +164,10 @@ class CarryRuntimePolicy:
     watch_fill_min_carry_bps_h: Decimal = Decimal("0.35")
     max_close_cross_spread_bps: Decimal = Decimal("0")
     close_vacuum_defer_max_secs: int = 0
+    equity_poll_secs: int = 300
+    funding_reconcile_poll_secs: int = 300
+    funding_reconcile_abs_threshold_usd: Decimal = Decimal("0.05")
+    funding_reconcile_rel_threshold_pct: Decimal = Decimal("15.0")
 
 
 def ledger_domain_for_mode(mode: str) -> str:
@@ -208,6 +212,10 @@ class CarryPlan:
         doc["runtime"].pop("record_dir", None)
         doc["runtime"].pop("bbo_record_interval_secs", None)
         doc["runtime"].pop("watch_fill_min_carry_bps_h", None)
+        doc["runtime"].pop("equity_poll_secs", None)
+        doc["runtime"].pop("funding_reconcile_poll_secs", None)
+        doc["runtime"].pop("funding_reconcile_abs_threshold_usd", None)
+        doc["runtime"].pop("funding_reconcile_rel_threshold_pct", None)
         # Preserve legacy fingerprint hashes when PR2 remediation features remain at disabled defaults.
         if self.policy.min_oi_usd == Decimal("0"):
             doc["policy"].pop("min_oi_usd", None)
@@ -493,6 +501,8 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
             "hedge_ioc_slippage_bps", "update_instruments_interval_mins", "duration_secs",
             "record_dir", "bbo_record_interval_secs", "watch_fill_min_carry_bps_h",
             "max_close_cross_spread_bps", "close_vacuum_defer_max_secs",
+            "equity_poll_secs", "funding_reconcile_poll_secs",
+            "funding_reconcile_abs_threshold_usd", "funding_reconcile_rel_threshold_pct",
         },
         "runtime",
     )
@@ -544,6 +554,18 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         watch_fill_min_carry_bps_h=watch_fill_min,
         max_close_cross_spread_bps=max_close_sp,
         close_vacuum_defer_max_secs=vacuum_max_s,
+        equity_poll_secs=_int_val(rt_raw.get("equity_poll_secs", 300), "runtime.equity_poll_secs", 30, 86400),
+        funding_reconcile_poll_secs=_int_val(rt_raw.get("funding_reconcile_poll_secs", 300), "runtime.funding_reconcile_poll_secs", 30, 86400),
+        funding_reconcile_abs_threshold_usd=exact_decimal(
+            rt_raw.get("funding_reconcile_abs_threshold_usd", "0.05"),
+            "runtime.funding_reconcile_abs_threshold_usd",
+            nonnegative=True,
+        ),
+        funding_reconcile_rel_threshold_pct=exact_decimal(
+            rt_raw.get("funding_reconcile_rel_threshold_pct", "15.0"),
+            "runtime.funding_reconcile_rel_threshold_pct",
+            nonnegative=True,
+        ),
     )
 
     return CarryPlan(
