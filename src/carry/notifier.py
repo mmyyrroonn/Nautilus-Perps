@@ -1248,7 +1248,8 @@ def _read_equity_snapshots(conn: sqlite3.Connection) -> list[dict[str, Any]]:
         rec["venue"] = venue
         if ts_expr != "rowid":
             rec["ts_s"] = int(row["_eff_ts"] or 0)
-        if "wallet_balance_usd" not in rec or rec["wallet_balance_usd"] is None:
+        wb_raw = rec.get("wallet_balance_usd")
+        if wb_raw is None or (isinstance(wb_raw, str) and wb_raw.strip() == ""):
             rec["wallet_balance_usd"] = rec.get("equity_usd")
         latest_by_venue[venue] = rec
     return [latest_by_venue[v] for v in sorted(latest_by_venue)]
@@ -1270,6 +1271,9 @@ def _read_equity_curve_summary(
         "delta_kind": None,
         "baseline_ts_s": None,
         "venue_count": 0,
+        "delta_venue_count": 0,
+        "delta_venues": [],
+        "delta_partial": False,
     }
     if not latest_rows:
         return empty
@@ -1288,7 +1292,7 @@ def _read_equity_curve_summary(
     for venue, row in latest_by_venue.items():
         eq = _safe_dec(row.get("equity_usd"))
         wb_raw = row.get("wallet_balance_usd")
-        wb = _safe_dec(wb_raw) if wb_raw not in (None, "") else eq
+        wb = _safe_dec(wb_raw, default=eq) if (wb_raw is not None and str(wb_raw).strip() != "") else eq
         avail = _safe_dec(row.get("available_margin_usd"))
         tot_eq += eq
         tot_wb += wb
@@ -1304,6 +1308,7 @@ def _read_equity_curve_summary(
     equity_delta_pct: float | None = None
     delta_kind: str | None = None
     baseline_ts_s: int | None = None
+    delta_venues: list[str] = []
 
     if allow_db_history and conn is not None:
         tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -1343,9 +1348,20 @@ def _read_equity_curve_summary(
 
                     common_prev = [v for v in latest_by_venue if v in prev_day_by_v]
                     common_base = [v for v in latest_by_venue if v in earliest_by_v]
+                    total_v = len(latest_by_venue)
                     chosen_common: list[str] = []
                     chosen_map: dict[str, tuple[int, Decimal]] = {}
-                    if common_prev:
+                    if len(common_prev) == total_v:
+                        delta_kind = "prev_day"
+                        chosen_common = common_prev
+                        chosen_map = prev_day_by_v
+                        baseline_ts_s = max(prev_day_by_v[v][0] for v in chosen_common)
+                    elif len(common_base) == total_v:
+                        delta_kind = "baseline"
+                        chosen_common = common_base
+                        chosen_map = earliest_by_v
+                        baseline_ts_s = min(earliest_by_v[v][0] for v in chosen_common)
+                    elif common_prev:
                         delta_kind = "prev_day"
                         chosen_common = common_prev
                         chosen_map = prev_day_by_v
@@ -1357,6 +1373,7 @@ def _read_equity_curve_summary(
                         baseline_ts_s = min(earliest_by_v[v][0] for v in chosen_common)
 
                     if chosen_common:
+                        delta_venues = sorted(chosen_common)
                         latest_common = sum(
                             (_safe_dec(latest_by_venue[v].get("equity_usd")) for v in chosen_common),
                             Decimal("0"),
@@ -1376,6 +1393,9 @@ def _read_equity_curve_summary(
         "delta_kind": delta_kind,
         "baseline_ts_s": baseline_ts_s,
         "venue_count": len(latest_by_venue),
+        "delta_venue_count": len(delta_venues),
+        "delta_venues": delta_venues,
+        "delta_partial": bool(delta_venues) and len(delta_venues) < len(latest_by_venue),
     }
 
 
@@ -1384,16 +1404,21 @@ def _compute_rebalance_hints(
     *,
     leg_notional_usd: float,
 ) -> list[str]:
-    if len(venue_margins) < 2:
+    if not venue_margins:
         return []
     tight: list[tuple[str, float, float, float | None]] = []
     idle: list[tuple[str, float, float]] = []
+    has_depleted = False
     for vm in venue_margins:
         venue = str(vm.get("venue") or "").upper()
         eq = _safe_float(vm.get("equity_usd"))
         avail = _safe_float(vm.get("available_margin_usd"))
         mratio = _safe_float(vm.get("margin_ratio"))
-        if not venue or eq is None or eq <= 0 or avail is None:
+        if not venue or eq is None or avail is None:
+            continue
+        if eq <= 0 or avail <= 0:
+            has_depleted = True
+            tight.append((venue, avail, eq, mratio))
             continue
         avail_ratio = avail / eq
         if avail_ratio < 0.25 or avail < leg_notional_usd or (mratio is not None and mratio >= 0.70):
@@ -1401,12 +1426,30 @@ def _compute_rebalance_hints(
         elif avail_ratio >= 0.50 and avail >= max(2.0 * leg_notional_usd, 100.0):
             idle.append((venue, avail, eq))
 
+    if len(venue_margins) < 2 and not has_depleted:
+        return []
+
     hints: list[str] = []
     for t_venue, t_avail, t_eq, t_mr in tight:
+        mr_str = f", margin_ratio={t_mr:.1%}" if t_mr is not None else ""
+        best_idle = max(idle, key=lambda item: item[1], default=None) if len(venue_margins) >= 2 else None
+        if t_eq <= 0 or t_avail <= 0:
+            need = max(0.0, (1.5 * leg_notional_usd) - max(0.0, t_avail))
+            if best_idle is not None:
+                i_venue, i_avail, _ = best_idle
+                transfer = min(need, max(0.0, i_avail - max(leg_notional_usd, 50.0)))
+                if transfer >= 10.0:
+                    hints.append(
+                        f"CRITICAL: {t_venue} collateral depleted (equity=${t_eq:.2f}, avail=${t_avail:.2f}{mr_str}); "
+                        f"consider transferring ~${transfer:.0f} USDT from idle {i_venue} (avail=${i_avail:.2f})."
+                    )
+                    continue
+            hints.append(
+                f"CRITICAL: {t_venue} collateral depleted (equity=${t_eq:.2f}, avail=${t_avail:.2f}{mr_str}); review collateral immediately."
+            )
+            continue
         target_avail = max(0.35 * t_eq, 1.5 * leg_notional_usd)
         need = max(0.0, target_avail - t_avail)
-        best_idle = max(idle, key=lambda item: item[1], default=None)
-        mr_str = f", margin_ratio={t_mr:.1%}" if t_mr is not None else ""
         if best_idle is not None:
             i_venue, i_avail, _ = best_idle
             transfer = min(need, max(0.0, i_avail - max(leg_notional_usd, 50.0)))
@@ -1797,7 +1840,12 @@ def render_daily_report_email(report: Mapping[str, Any]) -> tuple[str, str]:
         if tot_eq_f is None:
             tot_eq_f = sum(_safe_float(vm.get("equity_usd")) or 0.0 for vm in margins)
             tot_wb_f = sum(
-                (_safe_float(vm.get("wallet_balance_usd")) if vm.get("wallet_balance_usd") is not None else _safe_float(vm.get("equity_usd"))) or 0.0
+                (
+                    _wb_opt
+                    if (_wb_opt := _safe_float(vm.get("wallet_balance_usd"))) is not None
+                    else _safe_float(vm.get("equity_usd"))
+                )
+                or 0.0
                 for vm in margins
             )
             tot_av_f = sum(_safe_float(vm.get("available_margin_usd")) or 0.0 for vm in margins)
@@ -1807,7 +1855,11 @@ def render_daily_report_email(report: Mapping[str, Any]) -> tuple[str, str]:
             d_kind = eq_sum.get("delta_kind") or "baseline"
             d_pct = eq_sum.get("equity_delta_pct")
             pct_part = f" ({d_pct:+.2f}%)" if d_pct is not None else ""
-            delta_s = f" | delta vs {d_kind}={d_usd:+} USD{pct_part}"
+            v_cnt = int(eq_sum.get("venue_count") or len(margins))
+            dv_raw = eq_sum.get("delta_venue_count")
+            dv_cnt = int(dv_raw) if dv_raw is not None else v_cnt
+            cov_part = f" ({dv_cnt}/{v_cnt} venues)" if v_cnt > 0 and dv_cnt < v_cnt else ""
+            delta_s = f" | delta vs {d_kind}={d_usd:+} USD{pct_part}{cov_part}"
         lines.append(
             f"  Total Equity: ${tot_eq_f:.2f} (wallet=${(tot_wb_f if tot_wb_f is not None else tot_eq_f):.2f}, "
             f"avail_margin=${(tot_av_f if tot_av_f is not None else 0.0):.2f}{delta_s})"
@@ -1815,7 +1867,8 @@ def render_daily_report_email(report: Mapping[str, Any]) -> tuple[str, str]:
         for vm in margins:
             venue = str(vm.get("venue") or "?")
             eq = _safe_float(vm.get("equity_usd"))
-            wb = _safe_float(vm.get("wallet_balance_usd"))
+            wb_opt = _safe_float(vm.get("wallet_balance_usd"))
+            wb = wb_opt if wb_opt is not None else eq
             avail = _safe_float(vm.get("available_margin_usd"))
             mratio = _safe_float(vm.get("margin_ratio"))
             mr_s = f"{mratio:.1%}" if mratio is not None else "N/A"
@@ -2434,13 +2487,16 @@ class CarryNotifier:
                 eq = _safe_float(vm.get("equity_usd"))
                 avail = _safe_float(vm.get("available_margin_usd"))
                 mratio = _safe_float(vm.get("margin_ratio"))
-                if eq is None or eq <= 0 or avail is None:
+                if eq is None or avail is None:
                     continue
                 fresh_margins.append((venue, avail, eq, mratio))
 
             tight: list[tuple[str, float, float, float | None]] = []
             idle: list[tuple[str, float, float]] = []
             for venue, avail, eq, mratio in fresh_margins:
+                if eq <= 0 or avail <= 0:
+                    tight.append((venue, avail, eq, mratio))
+                    continue
                 avail_ratio = avail / eq
                 if avail_ratio < 0.25 or avail < leg_notional or (mratio is not None and mratio >= 0.70):
                     tight.append((venue, avail, eq, mratio))
@@ -2448,35 +2504,61 @@ class CarryNotifier:
                     idle.append((venue, avail, eq))
 
             for t_venue, t_avail, t_eq, t_mr in tight:
-                avail_ratio = t_avail / t_eq
-                sev = "CRITICAL" if (avail_ratio < 0.10 or (t_mr is not None and t_mr >= 0.85)) else "HIGH"
                 mr_str = f", margin_ratio={t_mr:.1%}" if t_mr is not None else ""
                 best_idle = max(idle, key=lambda item: item[1], default=None) if len(fresh_margins) >= 2 else None
                 transfer = 0.0
-                if best_idle is not None:
-                    target_avail = max(0.35 * t_eq, 1.5 * leg_notional)
-                    need = max(0.0, target_avail - t_avail)
-                    transfer = min(need, max(0.0, best_idle[1] - max(leg_notional, 50.0)))
-
-                if best_idle is not None and transfer >= 10.0:
-                    tkey = f"margin_imbalance:{t_venue}"
-                    alert_type = "margin_imbalance"
-                    title = f"Cross-Venue Margin Imbalance ({t_venue} tight vs {best_idle[0]} idle)"
-                    details = (
-                        f"{t_venue} available margin low (${t_avail:.2f}/${t_eq:.2f}{mr_str}) while "
-                        f"{best_idle[0]} holds idle collateral (avail=${best_idle[1]:.2f}); "
-                        f"consider transferring ~${transfer:.0f} USDT from {best_idle[0]} to {t_venue}."
-                    )
-                    action_hint = f"Rebalance ~${transfer:.0f} USDT from {best_idle[0]} to {t_venue}."
-                else:
+                if t_eq <= 0:
+                    sev = "CRITICAL"
+                    if best_idle is not None:
+                        target_avail = 1.5 * leg_notional
+                        need = max(0.0, target_avail - max(0.0, t_avail))
+                        transfer = min(need, max(0.0, best_idle[1] - max(leg_notional, 50.0)))
                     tkey = f"margin_watermark:{t_venue}"
                     alert_type = "margin_watermark"
-                    title = f"{t_venue} Low Available Margin (${t_avail:.2f}/${t_eq:.2f})"
-                    details = (
-                        f"{t_venue} margin watermark breached: avail=${t_avail:.2f}, "
-                        f"equity=${t_eq:.2f} ({avail_ratio:.1%} free{mr_str})."
+                    title = f"{t_venue} Equity Depleted (equity=${t_eq:.2f}, avail=${t_avail:.2f})"
+                    if best_idle is not None and transfer >= 10.0:
+                        details = (
+                            f"{t_venue} equity depleted (equity=${t_eq:.2f}, avail=${t_avail:.2f}{mr_str}) while "
+                            f"{best_idle[0]} holds idle collateral (avail=${best_idle[1]:.2f}); "
+                            f"consider transferring ~${transfer:.0f} USDT from {best_idle[0]} to {t_venue}."
+                        )
+                        action_hint = (
+                            f"Inspect {t_venue} immediately or rebalance ~${transfer:.0f} USDT from {best_idle[0]}."
+                        )
+                    else:
+                        details = f"{t_venue} equity depleted: avail=${t_avail:.2f}, equity=${t_eq:.2f}{mr_str}."
+                        action_hint = f"Inspect {t_venue} collateral and open exposure immediately."
+                else:
+                    avail_ratio = t_avail / t_eq
+                    sev = (
+                        "CRITICAL"
+                        if (t_avail <= 0 or avail_ratio < 0.10 or (t_mr is not None and t_mr >= 0.85))
+                        else "HIGH"
                     )
-                    action_hint = f"Inspect {t_venue} collateral and open exposure."
+                    if best_idle is not None:
+                        target_avail = max(0.35 * t_eq, 1.5 * leg_notional)
+                        need = max(0.0, target_avail - t_avail)
+                        transfer = min(need, max(0.0, best_idle[1] - max(leg_notional, 50.0)))
+
+                    if best_idle is not None and transfer >= 10.0:
+                        tkey = f"margin_imbalance:{t_venue}"
+                        alert_type = "margin_imbalance"
+                        title = f"Cross-Venue Margin Imbalance ({t_venue} tight vs {best_idle[0]} idle)"
+                        details = (
+                            f"{t_venue} available margin low (${t_avail:.2f}/${t_eq:.2f}{mr_str}) while "
+                            f"{best_idle[0]} holds idle collateral (avail=${best_idle[1]:.2f}); "
+                            f"consider transferring ~${transfer:.0f} USDT from {best_idle[0]} to {t_venue}."
+                        )
+                        action_hint = f"Rebalance ~${transfer:.0f} USDT from {best_idle[0]} to {t_venue}."
+                    else:
+                        tkey = f"margin_watermark:{t_venue}"
+                        alert_type = "margin_watermark"
+                        title = f"{t_venue} Low Available Margin (${t_avail:.2f}/${t_eq:.2f})"
+                        details = (
+                            f"{t_venue} margin watermark breached: avail=${t_avail:.2f}, "
+                            f"equity=${t_eq:.2f} ({avail_ratio:.1%} free{mr_str})."
+                        )
+                        action_hint = f"Inspect {t_venue} collateral and open exposure."
 
                 if _throttled(tkey):
                     throttled += 1

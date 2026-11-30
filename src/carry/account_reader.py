@@ -36,6 +36,7 @@ ACCOUNT_READABLE_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET"})
 PAPER_ONLY_ACCOUNT_VENUES = frozenset({"GATE", "BINANCE"})
 
 _MAX_PAGES = 20
+_HL_USER_FUNDING_PAGE_LIMIT = 500
 _RATIO_QUANT = Decimal("0.000001")
 _STABLECOIN_CCYS = frozenset({"USD", "USDT", "USDC"})
 _KEY_SECRET_ENV_SUFFIXES = ("API_KEY", "API_SECRET")
@@ -47,6 +48,23 @@ _BITGET_PENDING_STATUSES = ("live", "partially_filled")
 _SENSITIVE_ENV_KEY_RE = re.compile(r"(?:key|secret|pass|token|pk|auth|vault|address)", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _BEARER_RE = re.compile(r"\bBearer\s+\S+", re.IGNORECASE)
+_PROVIDER_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{1,24}$")
+_SAFE_TRANSPORT_ERROR_RE = re.compile(
+    r"^(?:"
+    r"BITGET UTA account not supported \(code=[A-Za-z0-9_-]{1,24}\); Classic v2 account required"
+    r"|HTTP \d{3} during startup account read"
+    r"|startup account read returned invalid JSON"
+    r"|startup account read failed: [A-Za-z_][A-Za-z0-9_]{0,63}"
+    r"|unsupported HTTP method (?:GET|POST)"
+    r")$"
+)
+
+
+def _sanitize_provider_code(raw: Any) -> str:
+    if raw is None or isinstance(raw, bool):
+        return "unknown"
+    text = str(raw).strip()
+    return text if _PROVIDER_CODE_RE.match(text) else "unknown"
 
 
 class StartupSnapshotError(RuntimeError):
@@ -167,7 +185,7 @@ def default_signed_http_json(
         except Exception:
             err_obj = None
         if isinstance(err_obj, dict) and is_bitget_uta_error(err_obj.get("code"), err_obj.get("msg")):
-            code_s = str(err_obj.get("code") or "uta")
+            code_s = _sanitize_provider_code(err_obj.get("code") or "uta")
             raise StartupSnapshotError(
                 f"BITGET UTA account not supported (code={code_s}); Classic v2 account required"
             ) from None
@@ -249,8 +267,10 @@ class CarryStartupAccountReader:
     ) -> Any:
         try:
             return self._http(method, url, headers=headers, body=body, timeout=self.timeout_secs)
-        except StartupSnapshotError:
-            raise
+        except StartupSnapshotError as exc:
+            if _SAFE_TRANSPORT_ERROR_RE.match(str(exc)):
+                raise
+            raise StartupSnapshotError("startup account read failed: transport error") from None
         except Exception as exc:
             raise StartupSnapshotError(f"startup account read failed: {type(exc).__name__}") from None
 
@@ -456,7 +476,7 @@ class CarryStartupAccountReader:
         )
         resp = self._request_json("GET", f"{base}{path_and_query}", headers=headers)
         if not isinstance(resp, dict) or resp.get("code") != "0" or not isinstance(resp.get("data"), list):
-            code = resp.get("code") if isinstance(resp, dict) else "invalid"
+            code = _sanitize_provider_code(resp.get("code")) if isinstance(resp, dict) else "invalid"
             raise StartupSnapshotError(f"OKX API error code={code}")
         return resp["data"]
 
@@ -473,7 +493,7 @@ class CarryStartupAccountReader:
         )
         resp = self._request_json("GET", f"{base}{path}?{qs}", headers=headers)
         if not isinstance(resp, dict) or resp.get("retCode") != 0 or not isinstance(resp.get("result"), dict):
-            code = resp.get("retCode") if isinstance(resp, dict) else "invalid"
+            code = _sanitize_provider_code(resp.get("retCode")) if isinstance(resp, dict) else "invalid"
             raise StartupSnapshotError(f"BYBIT API error retCode={code}")
         result = resp["result"]
         if not isinstance(result.get("list"), list):
@@ -495,14 +515,15 @@ class CarryStartupAccountReader:
         resp = self._request_json("GET", f"{BITGET_REST_BASE}{path_and_query}", headers=headers)
         if not isinstance(resp, dict):
             raise StartupSnapshotError("BITGET invalid response payload")
-        code = str(resp.get("code") or "")
+        raw_code = str(resp.get("code") or "")
         msg = resp.get("msg")
-        if is_bitget_uta_error(code, msg):
+        safe_code = _sanitize_provider_code(raw_code)
+        if is_bitget_uta_error(raw_code, msg):
             raise StartupSnapshotError(
-                f"BITGET UTA account not supported (code={code}); Classic v2 account required"
+                f"BITGET UTA account not supported (code={safe_code}); Classic v2 account required"
             )
-        if code != "00000":
-            raise StartupSnapshotError(f"BITGET API error code={code}")
+        if raw_code != "00000":
+            raise StartupSnapshotError(f"BITGET API error code={safe_code}")
         if "data" not in resp:
             raise StartupSnapshotError("BITGET response missing data")
         return resp["data"]
@@ -704,7 +725,7 @@ class CarryStartupAccountReader:
             )
             resp = self._request_json("GET", f"{base}{path_and_query}", headers=headers)
             if not isinstance(resp, dict) or resp.get("code") != "0" or not isinstance(resp.get("data"), list):
-                code = resp.get("code") if isinstance(resp, dict) else "invalid"
+                code = _sanitize_provider_code(resp.get("code")) if isinstance(resp, dict) else "invalid"
                 raise StartupSnapshotError(f"OKX API error code={code}")
             return resp["data"]
 
@@ -865,7 +886,7 @@ class CarryStartupAccountReader:
             )
             resp = self._request_json("GET", f"{base}{path}?{qs}", headers=headers)
             if not isinstance(resp, dict) or resp.get("retCode") != 0 or not isinstance(resp.get("result"), dict):
-                code = resp.get("retCode") if isinstance(resp, dict) else "invalid"
+                code = _sanitize_provider_code(resp.get("retCode")) if isinstance(resp, dict) else "invalid"
                 raise StartupSnapshotError(f"BYBIT API error retCode={code}")
             result = resp["result"]
             if not isinstance(result.get("list"), list):
@@ -985,14 +1006,15 @@ class CarryStartupAccountReader:
             resp = self._request_json("GET", f"{base}{path_and_query}", headers=headers)
             if not isinstance(resp, dict):
                 raise StartupSnapshotError("BITGET invalid response payload")
-            code = str(resp.get("code") or "")
+            raw_code = str(resp.get("code") or "")
             msg = resp.get("msg")
-            if is_bitget_uta_error(code, msg):
+            safe_code = _sanitize_provider_code(raw_code)
+            if is_bitget_uta_error(raw_code, msg):
                 raise StartupSnapshotError(
-                    f"BITGET UTA account not supported (code={code}); Classic v2 account required"
+                    f"BITGET UTA account not supported (code={safe_code}); Classic v2 account required"
                 )
-            if code != "00000":
-                raise StartupSnapshotError(f"BITGET API error code={code}")
+            if raw_code != "00000":
+                raise StartupSnapshotError(f"BITGET API error code={safe_code}")
             if "data" not in resp:
                 raise StartupSnapshotError("BITGET response missing data")
             return resp["data"]
@@ -1189,49 +1211,117 @@ class CarryStartupAccountReader:
             raise StartupSnapshotError("BITGET positions changed during startup snapshot read")
         positions.update(pos_after)
 
+    def _hl_abstraction_mode(self, addr: str, url: str) -> str:
+        try:
+            resp = self._request_json("POST", url, body={"type": "userAbstraction", "user": addr})
+        except StartupSnapshotError:
+            return "default"
+        if isinstance(resp, str):
+            return resp.strip().lower() or "default"
+        if isinstance(resp, dict):
+            raw = resp.get("userAbstraction") or resp.get("abstraction") or resp.get("mode")
+            if isinstance(raw, str):
+                return raw.strip().lower() or "default"
+        return "default"
+
     def _read_hl_equity(self, fetched_ts: int) -> VenueEquitySnapshot:
         addr, url = self._hl_address_and_url()
-        state = self._request_json("POST", url, body={"type": "clearinghouseState", "user": addr})
-        if not isinstance(state, dict):
-            raise StartupSnapshotError("HL clearinghouseState invalid payload")
-        ms = state.get("marginSummary")
-        if ms is None:
-            ms = state.get("crossMarginSummary")
-        if not isinstance(ms, dict):
-            raise StartupSnapshotError("HL clearinghouseState missing marginSummary")
-        equity_usd = _exact_decimal(ms.get("accountValue"), "HL accountValue")
-        total_margin_used = _opt_decimal(ms.get("totalMarginUsed"), "HL totalMarginUsed")
-        withdrawable = _opt_decimal(state.get("withdrawable"), "HL withdrawable")
-        if withdrawable is not None:
-            available_margin_usd = withdrawable
-        elif total_margin_used is not None:
-            available_margin_usd = max(Decimal("0"), equity_usd - total_margin_used)
-        else:
-            available_margin_usd = equity_usd
+        dexes: tuple[str | None, ...] = (None, "xyz") if self.environment == "mainnet" else (None,)
+        mode = self._hl_abstraction_mode(addr, url)
+        is_unified = mode in ("unifiedaccount", "portfoliomargin")
 
-        asset_positions = state.get("assetPositions")
-        has_upl = False
-        total_upl = Decimal("0")
-        if isinstance(asset_positions, list):
-            for row in asset_positions:
-                if isinstance(row, dict) and isinstance(row.get("position"), dict):
-                    pos_item = row["position"]
-                    if pos_item.get("unrealizedPnl") not in (None, ""):
-                        total_upl += _exact_decimal(pos_item.get("unrealizedPnl"), "HL unrealizedPnl")
-                        has_upl = True
-        total_raw_usd = _opt_decimal(ms.get("totalRawUsd"), "HL totalRawUsd")
-        if has_upl:
-            wallet_balance_usd = equity_usd - total_upl
-        elif total_raw_usd is not None and total_raw_usd >= 0:
-            wallet_balance_usd = total_raw_usd
-        else:
-            wallet_balance_usd = equity_usd
+        sum_equity = Decimal("0")
+        sum_wallet = Decimal("0")
+        sum_margin_used = Decimal("0")
+        has_margin_used = False
+        sum_withdrawable = Decimal("0")
+        all_have_withdrawable = True
+        sum_upl = Decimal("0")
 
-        margin_ratio = _calc_margin_ratio(
-            equity_usd=equity_usd,
-            available_margin_usd=available_margin_usd,
-            used_margin_usd=total_margin_used,
-        )
+        for dex in dexes:
+            req_body: dict[str, Any] = {"type": "clearinghouseState", "user": addr}
+            if dex:
+                req_body["dex"] = dex
+            state = self._request_json("POST", url, body=req_body)
+            if not isinstance(state, dict):
+                raise StartupSnapshotError("HL clearinghouseState invalid payload")
+            ms = state.get("marginSummary")
+            if ms is None:
+                ms = state.get("crossMarginSummary")
+            if not isinstance(ms, dict):
+                raise StartupSnapshotError("HL clearinghouseState missing marginSummary")
+            dex_equity = _exact_decimal(ms.get("accountValue"), "HL accountValue")
+            dex_margin_used = _opt_decimal(ms.get("totalMarginUsed"), "HL totalMarginUsed")
+            dex_withdrawable = _opt_decimal(state.get("withdrawable"), "HL withdrawable")
+            dex_raw_usd = _opt_decimal(ms.get("totalRawUsd"), "HL totalRawUsd")
+
+            dex_has_upl = False
+            dex_upl = Decimal("0")
+            asset_positions = state.get("assetPositions")
+            if isinstance(asset_positions, list):
+                for row in asset_positions:
+                    if isinstance(row, dict) and isinstance(row.get("position"), dict):
+                        pos_item = row["position"]
+                        if pos_item.get("unrealizedPnl") not in (None, ""):
+                            dex_upl += _exact_decimal(pos_item.get("unrealizedPnl"), "HL unrealizedPnl")
+                            dex_has_upl = True
+
+            sum_equity += dex_equity
+            if dex_margin_used is not None:
+                sum_margin_used += dex_margin_used
+                has_margin_used = True
+            if dex_withdrawable is None:
+                all_have_withdrawable = False
+            else:
+                sum_withdrawable += dex_withdrawable
+            sum_upl += dex_upl
+
+            if dex_has_upl:
+                dex_wallet = dex_equity - dex_upl
+            elif dex_raw_usd is not None and dex_raw_usd >= 0:
+                dex_wallet = dex_raw_usd
+            else:
+                dex_wallet = dex_equity
+            sum_wallet += dex_wallet
+
+        if is_unified:
+            spot = self._request_json("POST", url, body={"type": "spotClearinghouseState", "user": addr})
+            if not isinstance(spot, dict) or not isinstance(spot.get("balances"), list):
+                raise StartupSnapshotError("HL spotClearinghouseState invalid payload")
+            spot_total = Decimal("0")
+            spot_hold = Decimal("0")
+            for row in spot["balances"]:
+                if not isinstance(row, dict):
+                    continue
+                if str(row.get("coin") or "").strip().upper() == "USDC":
+                    spot_total += _exact_decimal(row.get("total"), "HL spot USDC total")
+                    hold_val = _opt_decimal(row.get("hold"), "HL spot USDC hold")
+                    if hold_val is not None:
+                        spot_hold += hold_val
+            wallet_balance_usd = spot_total
+            equity_usd = spot_total + sum_upl
+            used_margin_usd = max(sum_margin_used, spot_hold)
+            available_margin_usd = max(Decimal("0"), equity_usd - used_margin_usd)
+            margin_ratio = _calc_margin_ratio(
+                equity_usd=equity_usd,
+                available_margin_usd=available_margin_usd,
+                used_margin_usd=used_margin_usd,
+            )
+        else:
+            equity_usd = sum_equity
+            wallet_balance_usd = sum_wallet
+            if all_have_withdrawable:
+                available_margin_usd = sum_withdrawable
+            elif has_margin_used:
+                available_margin_usd = max(Decimal("0"), equity_usd - sum_margin_used)
+            else:
+                available_margin_usd = equity_usd
+            margin_ratio = _calc_margin_ratio(
+                equity_usd=equity_usd,
+                available_margin_usd=available_margin_usd,
+                used_margin_usd=(sum_margin_used if has_margin_used else None),
+            )
+
         return VenueEquitySnapshot(
             venue="HL",
             wallet_balance_usd=wallet_balance_usd,
@@ -1292,37 +1382,56 @@ class CarryStartupAccountReader:
         acct = data[0]
         details = acct.get("details") if isinstance(acct.get("details"), list) else []
 
-        stable_wallet = Decimal("0")
-        has_stable_wallet = False
-        stable_avail = Decimal("0")
-        has_stable_avail = False
+        details_wallet_usd = Decimal("0")
+        has_details_wallet = False
+        details_avail_usd = Decimal("0")
+        has_details_avail = False
         fallback_eq = Decimal("0")
         has_fallback_eq = False
         for item in details:
             if not isinstance(item, dict):
                 continue
-            eq_item = _opt_decimal(item.get("eqUsd"), "OKX detail eqUsd")
-            if eq_item is None:
-                eq_item = _opt_decimal(item.get("eq"), "OKX detail eq")
-            if eq_item is not None:
-                fallback_eq += eq_item
-                has_fallback_eq = True
             ccy = str(item.get("ccy") or "").strip().upper()
-            if ccy in _STABLECOIN_CCYS:
-                cash_bal = _opt_decimal(item.get("cashBal"), "OKX cashBal")
-                if cash_bal is not None:
-                    stable_wallet += cash_bal
-                    has_stable_wallet = True
-                elif eq_item is not None:
-                    upl_item = _opt_decimal(item.get("upl"), "OKX detail upl")
-                    stable_wallet += eq_item - (upl_item if upl_item is not None else Decimal("0"))
-                    has_stable_wallet = True
-                d_avail = _opt_decimal(item.get("availEq"), "OKX detail availEq")
-                if d_avail is None:
-                    d_avail = _opt_decimal(item.get("availBal"), "OKX detail availBal")
-                if d_avail is not None:
-                    stable_avail += d_avail
-                    has_stable_avail = True
+            is_stable = ccy in _STABLECOIN_CCYS
+            eq_usd = _opt_decimal(item.get("eqUsd"), "OKX detail eqUsd")
+            eq_coin = _opt_decimal(item.get("eq"), "OKX detail eq")
+            cash_bal = _opt_decimal(item.get("cashBal"), "OKX cashBal")
+            upl_coin = _opt_decimal(item.get("upl"), "OKX detail upl")
+            upl_usd = _opt_decimal(item.get("uplUsd"), "OKX detail uplUsd")
+
+            unit_usd: Decimal | None = None
+            if eq_usd is not None and eq_coin is not None and eq_coin != Decimal("0"):
+                ratio = eq_usd / eq_coin
+                if ratio > Decimal("0"):
+                    unit_usd = ratio
+            elif is_stable:
+                unit_usd = Decimal("1")
+
+            item_eq_usd = eq_usd if eq_usd is not None else (eq_coin if is_stable else None)
+            if item_eq_usd is not None:
+                fallback_eq += item_eq_usd
+                has_fallback_eq = True
+
+            item_wallet_usd: Decimal | None = None
+            if cash_bal is not None and unit_usd is not None:
+                item_wallet_usd = cash_bal * unit_usd
+            elif item_eq_usd is not None:
+                if upl_usd is not None:
+                    item_wallet_usd = item_eq_usd - upl_usd
+                elif upl_coin is not None and unit_usd is not None:
+                    item_wallet_usd = item_eq_usd - (upl_coin * unit_usd)
+                else:
+                    item_wallet_usd = item_eq_usd
+            if item_wallet_usd is not None:
+                details_wallet_usd += item_wallet_usd
+                has_details_wallet = True
+
+            d_avail = _opt_decimal(item.get("availEq"), "OKX detail availEq")
+            if d_avail is None:
+                d_avail = _opt_decimal(item.get("availBal"), "OKX detail availBal")
+            if d_avail is not None and unit_usd is not None:
+                details_avail_usd += d_avail * unit_usd
+                has_details_avail = True
 
         equity_usd = _opt_decimal(acct.get("totalEq"), "OKX totalEq")
         if equity_usd is None:
@@ -1336,14 +1445,14 @@ class CarryStartupAccountReader:
         avail_top = _opt_decimal(acct.get("availEq"), "OKX availEq")
         if avail_top is not None:
             available_margin_usd = avail_top
-        elif has_stable_avail:
-            available_margin_usd = stable_avail
+        elif has_details_avail:
+            available_margin_usd = details_avail_usd
         elif imr is not None:
             available_margin_usd = max(Decimal("0"), equity_usd - imr)
         else:
             available_margin_usd = equity_usd
 
-        wallet_balance_usd = stable_wallet if has_stable_wallet else equity_usd
+        wallet_balance_usd = details_wallet_usd if has_details_wallet else equity_usd
         margin_ratio = _calc_margin_ratio(
             equity_usd=equity_usd,
             available_margin_usd=available_margin_usd,
@@ -1430,11 +1539,9 @@ class CarryStartupAccountReader:
             available_margin_usd = _opt_decimal(target_row.get("available"), "BITGET available")
         if available_margin_usd is None:
             raise StartupSnapshotError("BITGET account missing available margin")
-        risk_rate = _opt_decimal(target_row.get("crossedRiskRate"), "BITGET crossedRiskRate")
         margin_ratio = _calc_margin_ratio(
             equity_usd=equity_usd,
             available_margin_usd=available_margin_usd,
-            explicit_ratio=risk_rate,
         )
         return VenueEquitySnapshot(
             venue="BITGET",
@@ -1447,52 +1554,76 @@ class CarryStartupAccountReader:
 
     def _read_hl_funding_bills(self, start_ts: int, end_ts: int) -> list[VenueFundingBill]:
         addr, url = self._hl_address_and_url()
-        rows = self._request_json(
-            "POST",
-            url,
-            body={
-                "type": "userFunding",
-                "user": addr,
-                "startTime": int(start_ts) * 1000,
-                "endTime": int(end_ts) * 1000,
-            },
-        )
-        if not isinstance(rows, list):
-            raise StartupSnapshotError("HL userFunding invalid payload")
+        cur_start_ms = int(start_ts) * 1000
+        end_ms = int(end_ts) * 1000
         out: list[VenueFundingBill] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                raise StartupSnapshotError("HL userFunding invalid row")
-            delta = row.get("delta")
-            if not isinstance(delta, dict):
-                raise StartupSnapshotError("HL userFunding missing delta")
-            dtype = delta.get("type")
-            if dtype is not None and str(dtype).strip().lower() != "funding":
-                continue
-            coin = delta.get("coin")
-            if not isinstance(coin, str) or not coin.strip():
-                raise StartupSnapshotError("HL userFunding missing coin")
-            coin_s = coin.strip()
-            sym = coin_s.split(":", 1)[1].upper() if ":" in coin_s else coin_s.upper()
-            iid = f"{coin_s}-USD-PERP.HYPERLIQUID"
-            ts_s = _parse_ts_secs(row.get("time"), "HL funding time")
-            funding_usd = _exact_decimal(delta.get("usdc"), "HL funding usdc")
-            funding_rate = _opt_decimal(delta.get("fundingRate"), "HL fundingRate")
-            pos_qty = _opt_decimal(delta.get("szi"), "HL funding szi")
-            bill_id = f"{row.get('hash') or 'hl'}:{coin_s}:{row.get('time')}"
-            out.append(
-                VenueFundingBill(
-                    venue="HL",
-                    symbol=sym,
-                    instrument_id=iid,
-                    bill_id=bill_id,
-                    settle_ts=ts_s,
-                    funding_usd=funding_usd,
-                    funding_rate=funding_rate,
-                    position_qty=pos_qty,
-                    asset="USDC",
-                )
+        seen_bill_ids: set[str] = set()
+        for _ in range(_MAX_PAGES):
+            rows = self._request_json(
+                "POST",
+                url,
+                body={
+                    "type": "userFunding",
+                    "user": addr,
+                    "startTime": cur_start_ms,
+                    "endTime": end_ms,
+                },
             )
+            if not isinstance(rows, list):
+                raise StartupSnapshotError("HL userFunding invalid payload")
+            max_row_ms: int | None = None
+            new_bills = 0
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise StartupSnapshotError("HL userFunding invalid row")
+                delta = row.get("delta")
+                if not isinstance(delta, dict):
+                    raise StartupSnapshotError("HL userFunding missing delta")
+                ts_s = _parse_ts_secs(row.get("time"), "HL funding time")
+                raw_time_int = int(Decimal(str(row.get("time")).strip()))
+                row_ms = raw_time_int if raw_time_int > 10_000_000_000 else ts_s * 1000
+                if max_row_ms is None or row_ms > max_row_ms:
+                    max_row_ms = row_ms
+                dtype = delta.get("type")
+                if dtype is not None and str(dtype).strip().lower() != "funding":
+                    continue
+                coin = delta.get("coin")
+                if not isinstance(coin, str) or not coin.strip():
+                    raise StartupSnapshotError("HL userFunding missing coin")
+                coin_s = coin.strip()
+                sym = coin_s.split(":", 1)[1].upper() if ":" in coin_s else coin_s.upper()
+                iid = f"{coin_s}-USD-PERP.HYPERLIQUID"
+                funding_usd = _exact_decimal(delta.get("usdc"), "HL funding usdc")
+                funding_rate = _opt_decimal(delta.get("fundingRate"), "HL fundingRate")
+                pos_qty = _opt_decimal(delta.get("szi"), "HL funding szi")
+                bill_id = f"{row.get('hash') or 'hl'}:{coin_s}:{row.get('time')}"
+                if bill_id in seen_bill_ids:
+                    continue
+                seen_bill_ids.add(bill_id)
+                new_bills += 1
+                out.append(
+                    VenueFundingBill(
+                        venue="HL",
+                        symbol=sym,
+                        instrument_id=iid,
+                        bill_id=bill_id,
+                        settle_ts=ts_s,
+                        funding_usd=funding_usd,
+                        funding_rate=funding_rate,
+                        position_qty=pos_qty,
+                        asset="USDC",
+                    )
+                )
+            if len(rows) < _HL_USER_FUNDING_PAGE_LIMIT or max_row_ms is None or max_row_ms >= end_ms:
+                break
+            if new_bills == 0 and max_row_ms <= cur_start_ms:
+                break
+            next_start_ms = max_row_ms if max_row_ms > cur_start_ms else (max_row_ms + 1)
+            if next_start_ms > end_ms:
+                break
+            cur_start_ms = next_start_ms
+        else:
+            raise StartupSnapshotError("HL userFunding pagination exceeded max pages")
         return out
 
     def _read_lighter_funding_bills(
@@ -1520,11 +1651,14 @@ class CarryStartupAccountReader:
         out: list[VenueFundingBill] = []
         cursor: str | None = None
         seen_cursors: set[str] = set()
+        prev_page_first_ts: int | None = None
         for _ in range(_MAX_PAGES):
             params: list[tuple[str, str]] = [
                 ("account_index", expected_idx),
                 ("limit", "100"),
                 ("side", "all"),
+                ("start_timestamp", str(int(start_ts))),
+                ("end_timestamp", str(int(end_ts))),
             ]
             if cursor:
                 params.append(("cursor", cursor))
@@ -1537,6 +1671,7 @@ class CarryStartupAccountReader:
                 rows = []
             if not isinstance(rows, list):
                 raise StartupSnapshotError("LIGHTER invalid position_fundings payload")
+            page_timestamps: list[int] = []
             for row in rows:
                 if not isinstance(row, dict):
                     raise StartupSnapshotError("LIGHTER invalid position_fundings row")
@@ -1563,6 +1698,7 @@ class CarryStartupAccountReader:
                     raise StartupSnapshotError("LIGHTER funding row missing symbol and market_id")
 
                 ts_s = _parse_ts_secs(row.get("timestamp"), "LIGHTER funding timestamp")
+                page_timestamps.append(ts_s)
                 raw_change = row.get("change")
                 if raw_change in (None, ""):
                     raw_change = row.get("funding_amount")
@@ -1587,6 +1723,17 @@ class CarryStartupAccountReader:
                         asset="USDC",
                     )
                 )
+            newest_first = (
+                (len(page_timestamps) >= 2 and page_timestamps[0] >= page_timestamps[-1])
+                or (
+                    len(page_timestamps) == 1
+                    and (prev_page_first_ts is None or page_timestamps[0] <= prev_page_first_ts)
+                )
+            )
+            if page_timestamps and newest_first and min(page_timestamps) < int(start_ts):
+                break
+            if page_timestamps:
+                prev_page_first_ts = page_timestamps[0]
             next_cursor = str(payload.get("next_cursor") or "")
             if not rows or not next_cursor:
                 break

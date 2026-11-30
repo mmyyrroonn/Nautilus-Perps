@@ -19,8 +19,20 @@ _MAKER_ROLES = frozenset({"MAKER_OPEN", "MAKER_CLOSE"})
 _OPENING_ROLES = frozenset(
     {"MAKER_OPEN", "HEDGE_OPEN", "HEDGE_OPEN_MARKET_FALLBACK", "TAKER_OPEN", "TAKER_OPEN_MARKET_FALLBACK"}
 )
+_CLOSING_ROLES = frozenset(
+    {
+        "MAKER_CLOSE",
+        "HEDGE_CLOSE",
+        "HEDGE_CLOSE_MARKET_FALLBACK",
+        "TAKER_CLOSE",
+        "TAKER_CLOSE_MARKET_FALLBACK",
+        "EMERGENCY_CLOSE_LONG",
+        "EMERGENCY_CLOSE_SHORT",
+    }
+)
 _ZERO_FILL_ABORT_PREFIXES = ("entry_aborted", "entry_maker_timeout", "shutdown_aborted")
 _PNL_QUANT = Decimal("0.0001")
+_DEFAULT_RECORDED_QUOTE_MAX_AGE_SECS = 300
 
 
 def _q4(val: Decimal) -> Decimal:
@@ -99,13 +111,50 @@ def load_latest_recorded_quotes(
     by_key: dict[str, dict[str, Any]] = {}
 
     def _consider(key: str, *, bid: float | None, ask: float | None, ts_f: float, source: str) -> None:
-        if bid is None or ask is None or bid <= 0.0 or ask < bid or ts_f <= 0.0:
+        if bid is None or ask is None or bid <= 0.0 or ts_f <= 0.0:
+            return
+        # Slow snapshots often populate b == a from REST mark/mid fallback after WS eviction; require genuine spread.
+        if source == "slow_snapshot":
+            if ask <= bid:
+                return
+        elif ask < bid:
             return
         if max_age_secs is not None and now_s is not None and (float(now_s) - ts_f) > float(max_age_secs):
             return
         prev = by_key.get(key)
-        if prev is None or ts_f >= float(prev["ts"]):
-            by_key[key] = {"bid": bid, "ask": ask, "ts": ts_f, "source": source}
+        if prev is not None:
+            prev_src = prev.get("source")
+            if prev_src == "fast_bbo" and source == "slow_snapshot":
+                return
+            if prev_src == source and ts_f < float(prev["ts"]):
+                return
+        by_key[key] = {"bid": bid, "ask": ask, "ts": ts_f, "source": source}
+
+    def _ingest_slow_record(rec: Any) -> None:
+        if not isinstance(rec, dict) or not isinstance(rec.get("legs"), list):
+            return
+        ts_f = _safe_pos_float(rec.get("ts"))
+        if ts_f is None:
+            return
+        for leg in rec["legs"]:
+            if not isinstance(leg, Mapping):
+                continue
+            bid = _safe_pos_float(leg.get("b"))
+            ask = _safe_pos_float(leg.get("a"))
+            iid = str(leg.get("iid") or "").strip()
+            if iid:
+                _consider(iid, bid=bid, ask=ask, ts_f=ts_f, source="slow_snapshot")
+            sym = str(leg.get("s") or "").strip().upper()
+            venue = str(leg.get("v") or "").strip().upper()
+            if sym and venue:
+                _consider(f"pair:{sym}:{venue}", bid=bid, ask=ask, ts_f=ts_f, source="slow_snapshot")
+
+    latest_ptr = base / "latest_slow_snapshot.json"
+    if latest_ptr.is_file():
+        try:
+            _ingest_slow_record(json.loads(latest_ptr.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError):
+            pass
 
     for fpath in sorted(base.glob("slow_snapshots_*.jsonl.gz"), reverse=True)[:2]:
         try:
@@ -118,23 +167,7 @@ def load_latest_recorded_quotes(
                         rec = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    if not isinstance(rec, dict) or not isinstance(rec.get("legs"), list):
-                        continue
-                    ts_f = _safe_pos_float(rec.get("ts"))
-                    if ts_f is None:
-                        continue
-                    for leg in rec["legs"]:
-                        if not isinstance(leg, Mapping):
-                            continue
-                        bid = _safe_pos_float(leg.get("b"))
-                        ask = _safe_pos_float(leg.get("a"))
-                        iid = str(leg.get("iid") or "").strip()
-                        if iid:
-                            _consider(iid, bid=bid, ask=ask, ts_f=ts_f, source="slow_snapshot")
-                        sym = str(leg.get("s") or "").strip().upper()
-                        venue = str(leg.get("v") or "").strip().upper()
-                        if sym and venue:
-                            _consider(f"pair:{sym}:{venue}", bid=bid, ask=ask, ts_f=ts_f, source="slow_snapshot")
+                    _ingest_slow_record(rec)
         except (OSError, EOFError, zlib.error):
             pass
 
@@ -240,6 +273,35 @@ def _calc_open_vwaps(
     return cost_l, cost_s
 
 
+def _calc_partial_realized_price_pnl(
+    orders: list[sqlite3.Row],
+    *,
+    iid_long: str,
+    iid_short: str,
+    cost_l: Decimal,
+    cost_s: Decimal,
+) -> tuple[Decimal, bool]:
+    pnl = Decimal("0")
+    has_close_fills = False
+    for row in orders:
+        role = str(row["role"] or "")
+        if role not in _CLOSING_ROLES or row["price"] is None:
+            continue
+        filled = Decimal(str(row["filled_base_qty"]))
+        px = Decimal(str(row["price"]))
+        if filled <= 0 or px <= 0:
+            continue
+        iid = str(row["instrument_id"])
+        side = str(row["side"])
+        if iid == iid_long and side == "SELL" and cost_l > 0:
+            pnl += filled * (px - cost_l)
+            has_close_fills = True
+        elif iid == iid_short and side == "BUY" and cost_s > 0:
+            pnl += filled * (cost_s - px)
+            has_close_fills = True
+    return _q4(pnl), has_close_fills
+
+
 def _is_zero_fill_abort(pos: sqlite3.Row, orders: list[sqlite3.Row], persisted_realized: Decimal) -> bool:
     if str(pos["status"]) != "CLOSED":
         return False
@@ -309,7 +371,8 @@ def _read_equity_summary(conn: sqlite3.Connection, tables: set[str]) -> dict[str
         if venue in latest:
             continue
         eq = _safe_dec(row["equity_usd"])
-        wb = _safe_dec(row["wallet_balance_usd"], default=eq) if "wallet_balance_usd" in cols else eq
+        raw_wb = row["wallet_balance_usd"] if "wallet_balance_usd" in cols else None
+        wb = _safe_dec(raw_wb, default=eq) if (raw_wb is not None and str(raw_wb).strip() != "") else eq
         avail = _safe_dec(row["available_margin_usd"])
         mr_raw = row["margin_ratio"] if "margin_ratio" in cols else None
         mr_val = float(mr_raw) if (mr_raw is not None and math.isfinite(float(mr_raw))) else None
@@ -355,11 +418,23 @@ def load_review_report(
 
     ref_ts = int(datetime.now(timezone.utc).timestamp()) if now_s is None else int(now_s)
     effective_record_dir = record_dir if record_dir is not None else (resolved_plan.runtime.record_dir if resolved_plan is not None else None)
+    if market_quotes is None:
+        effective_max_quote_age: int | None = (
+            int(max_quote_age_secs)
+            if max_quote_age_secs is not None
+            else (
+                max(300, 3 * int(resolved_plan.runtime.slow_poll_secs))
+                if resolved_plan is not None
+                else _DEFAULT_RECORDED_QUOTE_MAX_AGE_SECS
+            )
+        )
+    else:
+        effective_max_quote_age = max_quote_age_secs
     quotes = _build_quote_lookup(
         market_quotes=market_quotes,
         record_dir=effective_record_dir,
         ref_ts=ref_ts,
-        max_quote_age_secs=max_quote_age_secs,
+        max_quote_age_secs=effective_max_quote_age,
     )
 
     conn = _open_readonly_sqlite(state_path)
@@ -454,6 +529,7 @@ def load_review_report(
         tot_net = Decimal("0")
         open_mtm_quoted_count = 0
         tot_mtm_price = Decimal("0")
+        tot_unrealized_mtm_price = Decimal("0")
         route_groups: dict[str, dict[str, Any]] = {}
         reason_groups: dict[str, dict[str, Any]] = {}
 
@@ -500,6 +576,24 @@ def load_review_report(
                 and persisted_realized != Decimal("0")
             )
 
+            qty_l = Decimal(str(pos["long_base_qty"]))
+            qty_s = Decimal(str(pos["short_base_qty"]))
+            cost_l = Decimal("0")
+            cost_s = Decimal("0")
+            partial_realized_price = Decimal("0")
+            has_close_fills = False
+            if status != "CLOSED":
+                vwap_l, vwap_s = _calc_open_vwaps(pos_orders, iid_long=iid_long, iid_short=iid_short)
+                cost_l = vwap_l if vwap_l is not None else _safe_dec(pos["entry_l"])
+                cost_s = vwap_s if vwap_s is not None else _safe_dec(pos["entry_s"])
+                partial_realized_price, has_close_fills = _calc_partial_realized_price_pnl(
+                    pos_orders,
+                    iid_long=iid_long,
+                    iid_short=iid_short,
+                    cost_l=cost_l,
+                    cost_s=cost_s,
+                )
+
             if status == "CLOSED":
                 if is_legacy_row:
                     price_pnl = persisted_realized
@@ -512,7 +606,7 @@ def load_review_report(
                     fee_usd = persisted_fee
                     net_pnl = price_pnl + funding_pnl - fee_usd
             else:
-                price_pnl = Decimal("0")
+                price_pnl = partial_realized_price
                 funding_pnl = table_funding if has_funding_table else persisted_funding
                 fee_usd = est_order_fee if est_order_fee is not None else persisted_fee
                 net_pnl = price_pnl + funding_pnl - fee_usd
@@ -532,26 +626,23 @@ def load_review_report(
             mtm_long_bid: float | None = None
             mtm_short_ask: float | None = None
             if status != "CLOSED":
-                qty_l = Decimal(str(pos["long_base_qty"]))
-                qty_s = Decimal(str(pos["short_base_qty"]))
-                vwap_l, vwap_s = _calc_open_vwaps(pos_orders, iid_long=iid_long, iid_short=iid_short)
-                cost_l = vwap_l if vwap_l is not None else _safe_dec(pos["entry_l"])
-                cost_s = vwap_s if vwap_s is not None else _safe_dec(pos["entry_s"])
                 q_l = quotes.get(iid_long) or quotes.get(f"pair:{sym.upper()}:{lv.upper()}")
                 q_s = quotes.get(iid_short) or quotes.get(f"pair:{sym.upper()}:{sv.upper()}")
                 bid_l = q_l[0] if q_l is not None else None
                 ask_s = q_s[1] if q_s is not None else None
                 long_ok = qty_l == 0 or (bid_l is not None and bid_l > 0 and cost_l > 0)
                 short_ok = qty_s == 0 or (ask_s is not None and ask_s > 0 and cost_s > 0)
-                if (qty_l > 0 or qty_s > 0) and long_ok and short_ok:
-                    pnl_l = (qty_l * (Decimal(str(bid_l)) - cost_l)) if qty_l > 0 else Decimal("0")
-                    pnl_s = (qty_s * (cost_s - Decimal(str(ask_s)))) if qty_s > 0 else Decimal("0")
-                    mtm_price_q = _q4(pnl_l + pnl_s)
+                if ((qty_l > 0 or qty_s > 0) or has_close_fills) and long_ok and short_ok:
+                    unrealized_l = (qty_l * (Decimal(str(bid_l)) - cost_l)) if qty_l > 0 else Decimal("0")
+                    unrealized_s = (qty_s * (cost_s - Decimal(str(ask_s)))) if qty_s > 0 else Decimal("0")
+                    unrealized_q = _q4(unrealized_l + unrealized_s)
+                    mtm_price_q = _q4(partial_realized_price + unrealized_q)
                     mtm_net_q = _q4(mtm_price_q + funding_q - fee_q)
                     mtm_long_bid = bid_l if qty_l > 0 else None
                     mtm_short_ask = ask_s if qty_s > 0 else None
                     open_mtm_quoted_count += 1
                     tot_mtm_price += mtm_price_q
+                    tot_unrealized_mtm_price += unrealized_q
             elif not _is_zero_fill_abort(pos, pos_orders, persisted_realized):
                 route_key = f"{lv}->{sv}"
                 reason_key = str(pos["close_reason"] or "(unknown)").strip() or "(unknown)"
@@ -599,6 +690,7 @@ def load_review_report(
                     "fee_usd": str(fee_q),
                     "net_pnl_usd": str(net_q),
                     "realized_pnl_usd": str(_q4(persisted_realized)),
+                    "partial_realized_price_pnl_usd": str(_q4(partial_realized_price)) if status != "CLOSED" else "0.0000",
                     "mtm_price_pnl_usd": str(mtm_price_q) if mtm_price_q is not None else None,
                     "mtm_net_pnl_usd": str(mtm_net_q) if mtm_net_q is not None else None,
                     "mtm_long_bid": mtm_long_bid,
@@ -616,7 +708,7 @@ def load_review_report(
         equity_summary = _read_equity_summary(conn, tables)
         by_route = _build_attribution_rows(route_groups, key_name="route")
         by_close_reason = _build_attribution_rows(reason_groups, key_name="close_reason")
-        tot_floating_net = _q4(tot_net + tot_mtm_price)
+        tot_floating_net = _q4(tot_net + tot_unrealized_mtm_price)
 
         return {
             "state_path": str(Path(state_path).resolve()),

@@ -7,6 +7,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 import sqlite3
+import time
 from typing import Any
 
 import pytest
@@ -106,6 +107,12 @@ def test_account_reader_five_venue_equity_paper_skip_and_sanitization() -> None:
     def ok_http(method: str, url: str, *, headers=None, body=None, timeout=10.0) -> Any:
         if "hyperliquid.xyz" in url:
             assert body["type"] == "clearinghouseState"
+            if body.get("dex") == "xyz":
+                return {
+                    "marginSummary": {"accountValue": "0", "totalMarginUsed": "0", "totalRawUsd": "0"},
+                    "withdrawable": "0",
+                    "assetPositions": [],
+                }
             # HL with open long position: totalRawUsd is negative while equity_usd - total_upl gives wallet balance
             return {
                 "marginSummary": {
@@ -201,17 +208,23 @@ def test_account_reader_five_venue_equity_paper_skip_and_sanitization() -> None:
     partial_snaps = err_reader.fetch_equity_snapshots(("HL", "BYBIT", "BITGET"), now_s=now_s, errors_out=errors_out)
     assert [s.venue for s in partial_snaps] == ["HL"]
     assert set(errors_out.keys()) == {"BYBIT", "BITGET"}
+    assert errors_out["BYBIT"] == "startup account read failed: transport error"
     assert "placeholder-bybit-key-1" not in errors_out["BYBIT"]
     assert "placeholder-bybit-sec-1" not in errors_out["BYBIT"]
     assert "private.example.invalid" not in errors_out["BYBIT"]
     assert "placeholder-bearer-99" not in errors_out["BYBIT"]
-    assert "[redacted]" in errors_out["BYBIT"]
-    assert "[redacted-url]" in errors_out["BYBIT"]
     assert "UTA" in errors_out["BITGET"]
+    direct_sanitized = err_reader._sanitize_error_message(
+        f"fail https://private.example.invalid/x key={env['BYBIT_API_SECRET']} Bearer placeholder-bearer-99"
+    )
+    assert "[redacted]" in direct_sanitized
+    assert "[redacted-url]" in direct_sanitized
+    assert "placeholder-bearer-99" not in direct_sanitized
 
     # Without errors_out, sanitized error propagates
     with pytest.raises(StartupSnapshotError) as exc_info:
         err_reader.fetch_equity_snapshots(("BYBIT",), now_s=now_s)
+    assert str(exc_info.value) == "startup account read failed: transport error"
     assert "placeholder-bybit-sec-1" not in str(exc_info.value)
     assert "private.example.invalid" not in str(exc_info.value)
 
@@ -429,6 +442,8 @@ def test_ledger_migration_equity_history_and_funding_reconciliation(tmp_path: Pa
     assert len(latest) == 1 and latest[0]["equity_usd"] == "512.0000"
     hist = led_migrated.equity_snapshots_history(venue="HL")
     assert len(hist) == 2 and hist[0]["ts_s"] == 1_800_000_000 and hist[1]["ts_s"] == 1_800_000_300
+    assert hist[0]["wallet_balance_usd"] is None
+    assert hist[1]["wallet_balance_usd"] == "510.0000"
     led_migrated.close()
 
 
@@ -449,6 +464,10 @@ def test_config_fingerprint_and_legacy_fingerprint_invariance(tmp_path: Path) ->
         "carry-paper-gate.toml": (
             "/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper-gate.sqlite3",
             "df25a458172843194323fc36fd47c419499af385837d8c4bc0b401fd92b244e8",
+        ),
+        "carry-paper-7v.toml": (
+            "/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper-7v.sqlite3",
+            "cef74cd6680bc3730aed2ca1e1667b7d18ecdfacf9bb40edc06770985c34143a",
         ),
     }
     for name, (canon_sp, fp) in expected.items():
@@ -485,6 +504,9 @@ def test_config_fingerprint_and_legacy_fingerprint_invariance(tmp_path: Path) ->
         replace(loaded, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/live.sqlite3")).fingerprint()
         == expected["carry-live.toml"][1]
     )
+    plan_7v = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
+    canon_7v = replace(plan_7v, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper-7v.sqlite3"))
+    assert canon_7v.legacy_fingerprint() == "e9cb229d64c59a4526d94e97ac7076f574859b9d5137796522ae75514235c219"
 
 
 def test_runtime_accounting_paper_skip_flat_readonly_and_live_reconcile(tmp_path: Path) -> None:
@@ -595,7 +617,7 @@ def test_review_open_mtm_close_bbo_fallback_and_attribution_tables(
     plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
     rec_dir = tmp_path / "tape"
     rec = CarryRecorder(rec_dir)
-    t0 = 1_800_000_000
+    t0 = int(time.time()) - 250
     # Record older slow_snapshot, superseded by fresher fast_bbo L1 bid/ask quotes
     rec.record_slow_snapshot(
         ts_s=t0 + 100,
@@ -797,4 +819,613 @@ def test_notifier_equity_delta_margin_imbalance_and_funding_deviation_alerts(tmp
     assert res_single.error is None
     assert any("BYBIT Low Available Margin" in s for s, _ in sender_single.sent)
     led_single.close()
+    led.close()
+
+
+
+def test_r2_f1_hl_multi_dex_and_unified_account_equity() -> None:
+    env = _placeholder_env() | {"HYPERLIQUID_TESTNET_ACCOUNT_ADDRESS": "0x" + "22" * 20}
+    now_s = 1_800_000_500
+
+    # 1. Mainnet standard / dexAbstraction aggregates main dex + xyz without double-counting
+    def dex_abs_http(_m: str, url: str, *, body=None, **_kw):
+        assert "hyperliquid.xyz" in url
+        if body.get("type") == "userAbstraction":
+            return "dexAbstraction"
+        if body.get("type") == "clearinghouseState":
+            if body.get("dex") == "xyz":
+                return {
+                    "marginSummary": {"accountValue": "200.00", "totalMarginUsed": "40.00"},
+                    "withdrawable": "160.00",
+                    "assetPositions": [{"position": {"coin": "xyz:NVDA", "szi": "2.0", "unrealizedPnl": "5.00"}}],
+                }
+            return {
+                "marginSummary": {"accountValue": "300.00", "totalMarginUsed": "60.00"},
+                "withdrawable": "240.00",
+                "assetPositions": [{"position": {"coin": "SOL", "szi": "1.0", "unrealizedPnl": "10.00"}}],
+            }
+        raise AssertionError(body)
+
+    snap_dex = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=dex_abs_http).fetch_venue_equity(
+        "HL", now_s=now_s
+    )
+    assert snap_dex == VenueEquitySnapshot("HL", D("485.00"), D("500.00"), D("400.00"), D("0.200000"), now_s)
+
+    # 2. Mainnet unifiedAccount uses spot USDC collateral + perp unrealized PnL without double-counting dexes
+    def unified_http(mode_payload: Any):
+        def _http(_m: str, _u: str, *, body=None, **_kw):
+            rtype = body.get("type")
+            if rtype == "userAbstraction":
+                return mode_payload
+            if rtype == "clearinghouseState":
+                if body.get("dex") == "xyz":
+                    return {
+                        "marginSummary": {"accountValue": "615.00", "totalMarginUsed": "40.00"},
+                        "withdrawable": "515.00",
+                        "assetPositions": [{"position": {"coin": "xyz:NVDA", "szi": "2.0", "unrealizedPnl": "5.00"}}],
+                    }
+                return {
+                    "marginSummary": {"accountValue": "615.00", "totalMarginUsed": "60.00"},
+                    "withdrawable": "515.00",
+                    "assetPositions": [{"position": {"coin": "SOL", "szi": "1.0", "unrealizedPnl": "10.00"}}],
+                }
+            if rtype == "spotClearinghouseState":
+                return {
+                    "balances": [
+                        {"coin": "USDC", "total": "600.00", "hold": "20.00"},
+                        {"coin": "PURR", "total": "500.00", "hold": "0.00"},
+                    ]
+                }
+            raise AssertionError(body)
+
+        return _http
+
+    snap_uni = CarryStartupAccountReader(
+        environment="mainnet", environ=env, http_request=unified_http("unifiedAccount")
+    ).fetch_venue_equity("HL", now_s=now_s)
+    assert snap_uni == VenueEquitySnapshot("HL", D("600.00"), D("615.00"), D("515.00"), D("0.162602"), now_s)
+
+    # 3. Mainnet portfolioMargin with higher spot hold uses max(perp_margin, spot_hold)
+    def pm_http(_m: str, _u: str, *, body=None, **_kw):
+        rtype = body.get("type")
+        if rtype == "spotClearinghouseState":
+            return {"balances": [{"coin": "USDC", "total": "600.00", "hold": "150.00"}]}
+        return unified_http({"userAbstraction": "portfolioMargin"})(_m, _u, body=body)
+
+    snap_pm = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=pm_http).fetch_venue_equity(
+        "HL", now_s=now_s
+    )
+    assert snap_pm == VenueEquitySnapshot("HL", D("600.00"), D("615.00"), D("465.00"), D("0.243902"), now_s)
+
+    # 4. Testnet only queries primary dex (no dex="xyz")
+    seen_bodies: list[dict[str, Any]] = []
+
+    def testnet_http(_m: str, url: str, *, body=None, **_kw):
+        assert "hyperliquid-testnet.xyz" in url
+        seen_bodies.append(dict(body or {}))
+        if body.get("type") == "clearinghouseState":
+            assert "dex" not in body
+            return {
+                "marginSummary": {"accountValue": "100.00", "totalMarginUsed": "10.00"},
+                "withdrawable": "90.00",
+                "assetPositions": [],
+            }
+        raise StartupSnapshotError("HTTP 404 during startup account read")
+
+    snap_tn = CarryStartupAccountReader(environment="testnet", environ=env, http_request=testnet_http).fetch_venue_equity(
+        "HL", now_s=now_s
+    )
+    assert snap_tn == VenueEquitySnapshot("HL", D("100.00"), D("100.00"), D("90.00"), D("0.100000"), now_s)
+    assert [b["type"] for b in seen_bodies] == ["userAbstraction", "clearinghouseState"]
+
+
+def test_r2_f2_review_genuine_fresh_bbo_requirement(tmp_path: Path) -> None:
+    from src.carry.review import load_latest_recorded_quotes
+
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    db_path = tmp_path / "f2_mtm.sqlite3"
+    led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
+    t0 = 1_800_000_000
+    led.create_position(
+        position_id="SOL-F2", symbol="SOL", long_venue="HL", short_venue="OKX",
+        iid_long="SOL-USD-PERP.HYPERLIQUID", iid_short="SOL-USDT-SWAP.OKX",
+        opened_ts=t0, entry_l=100.0, entry_s=102.0, entry_basis_bps=198.0, target_base_qty=D("1.0"),
+    )
+    led.update_position_status("SOL-F2", status="OPEN", ts_s=t0 + 5, long_base_qty=D("1.0"), short_base_qty=D("1.0"))
+
+    # 1. Synthetic slow_snapshot / latest_slow_snapshot rows (b == a) must NOT satisfy executable BBO
+    rec_syn = tmp_path / "tape_syn"
+    rec = CarryRecorder(rec_syn)
+    rec.record_slow_snapshot(
+        ts_s=t0 + 50,
+        snapshot={
+            "SOL": {
+                "HL": _make_leg("HL", "SOL", bid=105.0, ask=105.0),
+                "OKX": _make_leg("OKX", "SOL", bid=100.0, ask=100.0),
+            }
+        },
+        candidates=[],
+        active_count=1,
+        subscribed_count=2,
+    )
+    rec.close()
+    assert load_latest_recorded_quotes(rec_syn, now_s=t0 + 60, max_age_secs=300) == {}
+    rep_syn = load_review_report(db_path, record_dir=rec_syn, now_s=t0 + 60)
+    assert rep_syn["positions"][0]["mtm_price_pnl_usd"] is None
+
+    # 2. Newer synthetic slow_snapshot (or even genuine slow_snapshot) must NOT overwrite existing fast_bbo
+    rec_mix = tmp_path / "tape_mix"
+    rec2 = CarryRecorder(rec_mix)
+    rec2.record_bbo(instrument_id="SOL-USD-PERP.HYPERLIQUID", bid=104.0, ask=106.0, mid=105.0, now_s=float(t0 + 100))
+    rec2.record_bbo(instrument_id="SOL-USDT-SWAP.OKX", bid=99.0, ask=100.0, mid=99.5, now_s=float(t0 + 100))
+    rec2.record_slow_snapshot(
+        ts_s=t0 + 200,
+        snapshot={
+            "SOL": {
+                "HL": _make_leg("HL", "SOL", bid=120.0, ask=120.0),
+                "OKX": _make_leg("OKX", "SOL", bid=90.0, ask=91.0),
+            }
+        },
+        candidates=[],
+        active_count=1,
+        subscribed_count=2,
+    )
+    rec2.close()
+    rep_mix = load_review_report(db_path, record_dir=rec_mix, now_s=t0 + 220)
+    assert rep_mix["positions"][0]["mtm_long_bid"] == 104.0
+    assert rep_mix["positions"][0]["mtm_short_ask"] == 100.0
+    assert rep_mix["positions"][0]["mtm_price_pnl_usd"] == "6.0000"
+
+    # 3. Default max_quote_age_secs (300s) rejects stale quotes; explicit override & market_quotes work
+    rep_stale = load_review_report(db_path, record_dir=rec_mix, now_s=t0 + 500)
+    assert rep_stale["positions"][0]["mtm_price_pnl_usd"] is None
+    rep_override = load_review_report(db_path, record_dir=rec_mix, now_s=t0 + 500, max_quote_age_secs=600)
+    assert rep_override["positions"][0]["mtm_price_pnl_usd"] == "6.0000"
+    rep_explicit = load_review_report(
+        db_path,
+        now_s=t0 + 99999,
+        market_quotes={
+            "SOL-USD-PERP.HYPERLIQUID": (103.0, 105.0),
+            "SOL-USDT-SWAP.OKX": (99.0, 101.0),
+        },
+    )
+    assert rep_explicit["positions"][0]["mtm_price_pnl_usd"] == "4.0000"
+    led.close()
+
+
+def test_r2_f3_lighter_position_funding_window_and_newest_first_stop() -> None:
+    env = _placeholder_env()
+    t0 = 1_800_000_000
+    seen_urls: list[str] = []
+
+    def lighter_http(_m: str, url: str, **_kw):
+        seen_urls.append(url)
+        assert f"start_timestamp={t0}" in url
+        assert f"end_timestamp={t0 + 3600}" in url
+        if "cursor=" not in url:
+            return {
+                "code": 200,
+                "position_fundings": [
+                    {"symbol": "SOL", "timestamp": t0 + 3600, "change": "0.25", "funding_id": "lf-1"},
+                    {"symbol": "SOL", "timestamp": t0 + 1800, "change": "0.15", "funding_id": "lf-2"},
+                ],
+                "next_cursor": "p2",
+            }
+        if "cursor=p2" in url:
+            return {
+                "code": 200,
+                "position_fundings": [
+                    {"symbol": "SOL", "timestamp": t0 - 60, "change": "0.10", "funding_id": "lf-old-1"},
+                    {"symbol": "SOL", "timestamp": t0 - 3600, "change": "0.10", "funding_id": "lf-old-2"},
+                ],
+                "next_cursor": "p3",
+            }
+        raise AssertionError("newest-first termination should prevent fetching page 3+")
+
+    bills = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=lighter_http).fetch_venue_funding_bills(
+        "LIGHTER", start_ts=t0, end_ts=t0 + 3600
+    )
+    assert len(seen_urls) == 2
+    assert [b.bill_id for b in bills] == ["lf-2", "lf-1"]
+
+
+def test_r2_f4_transport_and_provider_error_sanitization() -> None:
+    env = _placeholder_env()
+    t0 = 1_800_000_000
+
+    # 1. Free-form transport StartupSnapshotError cannot smuggle headers/tokens/URLs/payloads
+    def leaky_transport(_m: str, _u: str, **_kw):
+        raise StartupSnapshotError(
+            "secret leak https://internal.example.invalid/x?sig=abc Bearer placeholder-bearer-tok {\"k\":\"v\"}"
+        )
+
+    r_leaky = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=leaky_transport)
+    with pytest.raises(StartupSnapshotError) as exc1:
+        r_leaky.fetch_venue_equity("OKX", now_s=t0)
+    assert str(exc1.value) == "startup account read failed: transport error"
+
+    # 2. Safe transport messages (HTTP NNN, Bitget UTA) and internal validation messages still pass through
+    r_http = CarryStartupAccountReader(
+        environment="mainnet",
+        environ=env,
+        http_request=lambda *_a, **_kw: (_ for _ in ()).throw(StartupSnapshotError("HTTP 503 during startup account read")),
+    )
+    with pytest.raises(StartupSnapshotError, match="^HTTP 503 during startup account read$"):
+        r_http.fetch_venue_equity("BYBIT", now_s=t0)
+
+    r_no_env = CarryStartupAccountReader(environment="mainnet", environ={}, http_request=leaky_transport)
+    with pytest.raises(StartupSnapshotError, match="OKX credentials missing from environment"):
+        r_no_env.fetch_venue_equity("OKX", now_s=t0)
+
+    # 3. Malformed provider error codes are normalized to "unknown"
+    def bad_code_http(_m: str, url: str, **_kw):
+        if "okx.com" in url:
+            return {"code": "500 https://evil.invalid/leak", "data": []}
+        if "bybit.com" in url:
+            return {"retCode": {"nested": "bad-payload"}, "result": {"list": []}}
+        if "api.bitget.com" in url:
+            return {"code": "40085 secret/payload", "msg": "Unified account is not supported"}
+        raise AssertionError(url)
+
+    r_codes = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=bad_code_http)
+    errs: dict[str, str] = {}
+    assert r_codes.fetch_equity_snapshots(("OKX", "BYBIT", "BITGET"), now_s=t0, errors_out=errs) == []
+    assert errs["OKX"] == "OKX API error code=unknown"
+    assert errs["BYBIT"] == "BYBIT API error retCode=unknown"
+    assert errs["BITGET"] == "BITGET UTA account not supported (code=unknown); Classic v2 account required"
+
+
+def test_r2_f5_review_closing_partial_realized_mtm(tmp_path: Path) -> None:
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    db_path = tmp_path / "f5_closing.sqlite3"
+    led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
+    t0 = 1_800_000_000
+    led.create_position(
+        position_id="SOL-CLOSING", symbol="SOL", long_venue="HL", short_venue="OKX",
+        iid_long="SOL-USD-PERP.HYPERLIQUID", iid_short="SOL-USDT-SWAP.OKX",
+        opened_ts=t0, entry_l=100.0, entry_s=102.0, entry_basis_bps=198.0, target_base_qty=D("2.0"),
+    )
+    for cid, iid, side, role, px, qty, ts_o in (
+        ("o-l", "SOL-USD-PERP.HYPERLIQUID", "BUY", "MAKER_OPEN", D("100.0"), D("2.0"), t0 + 1),
+        ("o-s", "SOL-USDT-SWAP.OKX", "SELL", "HEDGE_OPEN", D("102.0"), D("2.0"), t0 + 2),
+        ("c-l", "SOL-USD-PERP.HYPERLIQUID", "SELL", "MAKER_CLOSE", D("103.0"), D("1.0"), t0 + 100),
+        ("c-s", "SOL-USDT-SWAP.OKX", "BUY", "HEDGE_CLOSE", D("101.0"), D("1.0"), t0 + 101),
+    ):
+        led.register_order_intent(
+            client_order_id=cid, position_id="SOL-CLOSING", venue=("HL" if "HYPERLIQUID" in iid else "OKX"),
+            instrument_id=iid, side=side, role=role, order_type="MARKET",
+            qty_contracts=qty, base_qty=qty, price=px, ts_s=ts_o,
+        )
+        led.update_order_state(
+            cid, status="FILLED", filled_base_qty=qty, fill_price=px, venue_order_id=f"v-{cid}",
+            fee_usd=D("0.0500"), ts_s=ts_o + 1,
+        )
+    led.update_position_status(
+        "SOL-CLOSING", status="CLOSING", ts_s=t0 + 105, long_base_qty=D("1.0"), short_base_qty=D("1.0"),
+        close_reason="carry_decay",
+    )
+    led.record_funding_settlement(
+        position_id="SOL-CLOSING", symbol="SOL", venue="OKX", side="SHORT", settle_ts=t0 + 60,
+        rate_bps=25.0, base_qty=D("2.0"), mark_price=100.0, source="okx_public_history", recorded_ts=t0 + 65,
+    )  # +0.5000 USD
+
+    # With executable close BBO: realized=+4.0000, unrealized=(104-100)+(102-100)=+6.0000 -> mtm_price=10.0000, floating_net=10.3000 (no double count!)
+    rep_q = load_review_report(
+        db_path,
+        now_s=t0 + 120,
+        market_quotes={"SOL-USD-PERP.HYPERLIQUID": (104.0, 105.0), "SOL-USDT-SWAP.OKX": (99.0, 100.0)},
+    )
+    row_q = rep_q["positions"][0]
+    assert row_q["price_pnl_usd"] == "4.0000"
+    assert row_q["partial_realized_price_pnl_usd"] == "4.0000"
+    assert row_q["mtm_price_pnl_usd"] == "10.0000"
+    assert row_q["mtm_net_pnl_usd"] == "10.3000"
+    assert rep_q["summary"]["total_floating_net_pnl_usd"] == "10.3000"
+
+    # Without quotes: realized slice (+4.0000) still reflected without MTM double count
+    rep_nq = load_review_report(db_path, now_s=t0 + 120)
+    row_nq = rep_nq["positions"][0]
+    assert row_nq["price_pnl_usd"] == "4.0000"
+    assert row_nq["mtm_price_pnl_usd"] is None
+    assert rep_nq["summary"]["total_floating_net_pnl_usd"] == "4.3000"
+
+    # One remaining leg (short only) needs only short ask quote
+    led.update_position_status("SOL-CLOSING", status="CLOSING", ts_s=t0 + 130, long_base_qty=D("0"), short_base_qty=D("1.0"))
+    rep_one_leg = load_review_report(db_path, now_s=t0 + 140, market_quotes={"SOL-USDT-SWAP.OKX": (99.0, 100.0)})
+    row_1l = rep_one_leg["positions"][0]
+    assert row_1l["mtm_long_bid"] is None
+    assert row_1l["mtm_short_ask"] == 100.0
+    assert row_1l["mtm_price_pnl_usd"] == "6.0000"  # 4.0 realized + 2.0 unrealized short
+
+    # Zero remaining qty on both legs before CLOSED status still reports partial realized MTM without quotes
+    led.update_position_status("SOL-CLOSING", status="CLOSING", ts_s=t0 + 150, long_base_qty=D("0"), short_base_qty=D("0"))
+    rep_zero = load_review_report(db_path, now_s=t0 + 160, market_quotes={})
+    assert rep_zero["positions"][0]["mtm_price_pnl_usd"] == "4.0000"
+    assert rep_zero["summary"]["total_floating_net_pnl_usd"] == "4.3000"
+    led.close()
+
+
+def test_r2_f6_per_venue_fair_paging_no_starvation(tmp_path: Path) -> None:
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
+    led = CarryLedger(tmp_path / "f6_fair.sqlite3", plan.fingerprint(), ledger_domain="live")
+    now_s = 1_800_500_000
+    led.create_position(
+        position_id="POS-STARVE", symbol="SOL", long_venue="HL", short_venue="OKX",
+        iid_long="SOL-USD-PERP.HYPERLIQUID", iid_short="SOL-USDT-SWAP.OKX",
+        opened_ts=now_s - 6 * 86400, entry_l=100.0, entry_s=100.2, entry_basis_bps=20.0, target_base_qty=D("1.0"),
+    )
+    # Seed 250 old unmatchable settlements on OKX
+    for i in range(250):
+        led.record_funding_settlement(
+            position_id="POS-STARVE", symbol="SOL", venue="OKX", side="SHORT",
+            settle_ts=now_s - 5 * 86400 + i * 600, rate_bps=5.0, base_qty=D("1.0"),
+            mark_price=100.0, source="okx_public_history", recorded_ts=now_s - 5 * 86400 + i * 600,
+        )
+    # Plus 2 fresh settlements on HL
+    for ts_off in (-3600, -120):
+        led.record_funding_settlement(
+            position_id="POS-STARVE", symbol="SOL", venue="HL", side="LONG",
+            settle_ts=now_s + ts_off, rate_bps=10.0, base_qty=D("1.0"),
+            mark_price=100.0, source="hl_public_history", recorded_ts=now_s + ts_off,
+        )
+
+    fair = led.unreconciled_funding_settlements(since_ts=now_s - 7 * 86400, before_ts=now_s, per_venue_limit=50)
+    hl_fair = [r for r in fair if r["venue"] == "HL"]
+    okx_fair = [r for r in fair if r["venue"] == "OKX"]
+    assert len(hl_fair) == 2
+    assert len(okx_fair) == 50
+
+    seen_calls: list[tuple[tuple[str, ...], int, int]] = []
+
+    class _FairReader:
+        def fetch_equity_snapshots(self, *_a, **_kw):
+            return []
+
+        def fetch_funding_bills(self, venues, *, start_ts, end_ts, symbols=None, market_id_to_symbol=None, errors_out=None):
+            seen_calls.append((tuple(venues), start_ts, end_ts))
+            if "HL" in venues:
+                return [
+                    VenueFundingBill("HL", "SOL", "SOL-USD-PERP.HYPERLIQUID", "hl-f1", now_s - 3600, D("-0.1000")),
+                    VenueFundingBill("HL", "SOL", "SOL-USD-PERP.HYPERLIQUID", "hl-f2", now_s - 120, D("-0.1000")),
+                ]
+            return []
+
+    strat = _create_carry_strategy(plan, led, mode="readonly", account_reader=_FairReader())  # type: ignore[arg-type]
+    strat.reconciled = True
+    res = strat.poll_accounting_once(now_s=now_s)
+    assert res["funding_reconciled"] == 2
+    assert any(v == ("HL",) and (e - s) <= 4200 for v, s, e in seen_calls)
+    hl_status = led.conn.execute(
+        "SELECT reconcile_status FROM funding_settlements WHERE venue='HL' ORDER BY settle_ts ASC"
+    ).fetchall()
+    assert [r["reconcile_status"] for r in hl_status] == ["MATCHED", "MATCHED"]
+    led.close()
+
+
+def test_r2_f7_hl_user_funding_pagination() -> None:
+    env = _placeholder_env()
+    t0 = 1_800_000_000
+    seen_starts: list[int] = []
+
+    def paged_hl_http(_m: str, _u: str, *, body=None, **_kw):
+        assert body["type"] == "userFunding"
+        st = int(body["startTime"])
+        seen_starts.append(st)
+        if len(seen_starts) == 1:
+            return [
+                {
+                    "time": (t0 + i) * 1000,
+                    "hash": f"0x{i:04x}",
+                    "delta": {"type": "funding", "coin": "SOL", "usdc": "0.01"},
+                }
+                for i in range(500)
+            ]
+        assert st == (t0 + 499) * 1000
+        return [
+            # Overlap row (must deduplicate) + 2 new rows (< 500 -> terminate)
+            {"time": (t0 + 499) * 1000, "hash": "0x01f3", "delta": {"type": "funding", "coin": "SOL", "usdc": "0.01"}},
+            {"time": (t0 + 500) * 1000, "hash": "0x01f4", "delta": {"type": "funding", "coin": "SOL", "usdc": "0.02"}},
+            {"time": (t0 + 501) * 1000, "hash": "0x01f5", "delta": {"type": "funding", "coin": "SOL", "usdc": "0.03"}},
+        ]
+
+    bills = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=paged_hl_http).fetch_venue_funding_bills(
+        "HL", start_ts=t0, end_ts=t0 + 1000
+    )
+    assert len(seen_starts) == 2
+    assert len(bills) == 502
+    assert bills[-1].funding_usd == D("0.03")
+
+
+def test_r2_f8_bitget_margin_ratio_utilization() -> None:
+    env = _placeholder_env()
+
+    def bitget_http(_m: str, _u: str, **_kw):
+        return {
+            "code": "00000",
+            "data": [
+                {
+                    "marginCoin": "USDT",
+                    "accountEquity": "500.00",
+                    "unrealizedPL": "0.00",
+                    "crossedMaxAvailable": "100.00",
+                    "crossedRiskRate": "0.05",
+                }
+            ],
+        }
+
+    snap = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=bitget_http).fetch_venue_equity(
+        "BITGET", now_s=1_800_000_000
+    )
+    assert snap is not None
+    # Utilization = (500 - 100) / 500 = 0.800000 (ignores crossedRiskRate=0.05)
+    assert snap.margin_ratio == D("0.800000")
+
+
+def test_r2_f9_okx_multi_currency_wallet_balance() -> None:
+    env = _placeholder_env()
+
+    def okx_http(_m: str, _u: str, **_kw):
+        return {
+            "code": "0",
+            "data": [
+                {
+                    "totalEq": "3205.00",
+                    "availEq": "2500.00",
+                    "imr": "705.00",
+                    "details": [
+                        {"ccy": "USDT", "cashBal": "200.00", "eq": "205.00", "eqUsd": "205.00"},
+                        {"ccy": "BTC", "cashBal": "0.01", "eq": "0.01", "eqUsd": "900.00"},
+                        {"ccy": "ETH", "cashBal": "0.50", "eq": "0.60", "eqUsd": "1800.00"},
+                    ],
+                }
+            ],
+        }
+
+    snap = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=okx_http).fetch_venue_equity(
+        "OKX", now_s=1_800_000_000
+    )
+    assert snap is not None
+    # USDT=200 + BTC=900 + ETH=(0.50 * 3000 = 1500) -> 2600.00 USD
+    assert snap.wallet_balance_usd == D("2600.00")
+    assert snap.equity_usd == D("3205.00")
+
+
+def test_r2_f10_legacy_equity_snapshots_null_wallet_balance_fallback(tmp_path: Path) -> None:
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
+    db_path = tmp_path / "f10_null_wb.sqlite3"
+    t0 = 1_800_000_000
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE meta (id INTEGER PRIMARY KEY CHECK (id=1), fingerprint TEXT NOT NULL, created_ts INTEGER NOT NULL, ledger_domain TEXT);
+            CREATE TABLE positions (
+                position_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, long_venue TEXT NOT NULL, short_venue TEXT NOT NULL,
+                iid_long TEXT NOT NULL, iid_short TEXT NOT NULL, status TEXT NOT NULL, opened_ts INTEGER NOT NULL,
+                closed_ts INTEGER, entry_l REAL NOT NULL, entry_s REAL NOT NULL, entry_basis_bps REAL NOT NULL,
+                target_base_qty TEXT NOT NULL, long_base_qty TEXT NOT NULL, short_base_qty TEXT NOT NULL,
+                realized_pnl_usd TEXT NOT NULL DEFAULT '0', close_reason TEXT
+            );
+            CREATE TABLE orders (
+                client_order_id TEXT PRIMARY KEY, position_id TEXT NOT NULL, venue TEXT NOT NULL, instrument_id TEXT NOT NULL,
+                side TEXT NOT NULL, role TEXT NOT NULL, order_type TEXT NOT NULL, qty_contracts TEXT NOT NULL,
+                base_qty TEXT NOT NULL, price TEXT, status TEXT NOT NULL, filled_base_qty TEXT NOT NULL DEFAULT '0',
+                venue_order_id TEXT, created_ts INTEGER NOT NULL, updated_ts INTEGER NOT NULL
+            );
+            CREATE TABLE equity_snapshots (
+                ts INTEGER NOT NULL, venue TEXT NOT NULL, equity_usd TEXT NOT NULL, available_margin_usd TEXT NOT NULL, margin_ratio REAL
+            );
+            CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL);
+            CREATE TABLE daily_stats (utc_day TEXT PRIMARY KEY, realized_pnl_usd TEXT NOT NULL, consecutive_unhedged INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE runtime_flags (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO equity_snapshots VALUES (1800000000, 'HL', '500.00', '450.00', 0.10);
+            """
+        )
+        conn.execute("INSERT INTO meta VALUES (1, ?, 1800000000, 'live')", (plan.fingerprint(),))
+
+    led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="live")
+    raw_row = led.conn.execute("SELECT wallet_balance_usd FROM equity_snapshots WHERE venue='HL'").fetchone()
+    assert raw_row["wallet_balance_usd"] is None
+    led.close()
+
+    rev = load_review_report(db_path, now_s=t0 + 60)
+    assert rev["equity_summary"]["total_wallet_balance_usd"] == "500.0000"
+    assert rev["equity_summary"]["latest_by_venue"][0]["wallet_balance_usd"] == "500.0000"
+
+    daily = build_daily_report_data(db_path, plan=plan, now_s=t0 + 60)
+    assert daily["equity_summary"]["total_wallet_balance_usd"] == "500.0000"
+    _, daily_body = render_daily_report_email(daily)
+    assert "wallet=$500.00" in daily_body
+    assert "wallet=$0.00" not in daily_body
+
+
+def test_r2_f11_daily_report_equity_delta_coverage(tmp_path: Path) -> None:
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
+    db_path = tmp_path / "f11_cov.sqlite3"
+    led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="live")
+    t_day0 = int(datetime(2026, 11, 29, 0, 5, 0, tzinfo=timezone.utc).timestamp())
+    t_day1 = int(datetime(2026, 11, 30, 0, 5, 0, tzinfo=timezone.utc).timestamp())
+
+    # Only HL has prev_day snapshot, while Day 1 has 5 venues
+    led.record_equity_snapshot(
+        ts_s=t_day0, venue="HL", wallet_balance_usd=D("500.00"), equity_usd=D("500.00"), available_margin_usd=D("450.00")
+    )
+    for venue, eq in (("HL", "505.00"), ("LIGHTER", "500.00"), ("OKX", "500.00"), ("BYBIT", "500.00"), ("BITGET", "500.00")):
+        led.record_equity_snapshot(
+            ts_s=t_day1 - 60, venue=venue, wallet_balance_usd=D(eq), equity_usd=D(eq), available_margin_usd=D("400.00")
+        )
+
+    rep_partial = build_daily_report_data(db_path, plan=plan, now_s=t_day1)
+    es_p = rep_partial["equity_summary"]
+    assert es_p["venue_count"] == 5
+    assert es_p["delta_venue_count"] == 1
+    assert es_p["delta_venues"] == ["HL"]
+    assert es_p["delta_partial"] is True
+    assert es_p["equity_delta_usd"] == "5.0000"
+    _, body_partial = render_daily_report_email(rep_partial)
+    assert "delta vs prev_day=+5.0000 USD (+1.00%) (1/5 venues)" in body_partial
+
+    # Adding baseline history for remaining 4 venues switches delta to full 5/5 coverage baseline
+    for venue in ("LIGHTER", "OKX", "BYBIT", "BITGET"):
+        led.record_equity_snapshot(
+            ts_s=t_day0 + 3600, venue=venue, wallet_balance_usd=D("490.00"), equity_usd=D("490.00"), available_margin_usd=D("400.00")
+        )
+    rep_full = build_daily_report_data(db_path, plan=plan, now_s=t_day1)
+    es_f = rep_full["equity_summary"]
+    assert es_f["delta_kind"] == "baseline"
+    assert es_f["delta_venue_count"] == 5
+    assert es_f["delta_partial"] is False
+    assert es_f["equity_delta_usd"] == "45.0000"
+    _, body_full = render_daily_report_email(rep_full)
+    assert "5/5 venues" not in body_full
+    assert "delta vs baseline=+45.0000 USD" in body_full
+    led.close()
+
+
+def test_r2_f12_depleted_zero_negative_equity_alerts(tmp_path: Path) -> None:
+    from src.carry.notifier import _compute_rebalance_hints
+
+    # Single depleted venue produces CRITICAL hint without ZeroDivisionError
+    hints_single = _compute_rebalance_hints(
+        [{"venue": "HL", "equity_usd": "0", "available_margin_usd": "0", "margin_ratio": None}],
+        leg_notional_usd=100.0,
+    )
+    assert len(hints_single) == 1
+    assert hints_single[0].startswith("CRITICAL: HL collateral depleted")
+
+    # Negative equity + zero available + idle counterpart
+    hints_multi = _compute_rebalance_hints(
+        [
+            {"venue": "OKX", "equity_usd": "-25.00", "available_margin_usd": "0.00", "margin_ratio": None},
+            {"venue": "BYBIT", "equity_usd": "1000.00", "available_margin_usd": "800.00", "margin_ratio": 0.20},
+        ],
+        leg_notional_usd=100.0,
+    )
+    assert len(hints_multi) == 1
+    assert hints_multi[0].startswith("CRITICAL: OKX collateral depleted")
+    assert "from idle BYBIT" in hints_multi[0]
+
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
+    db_path = tmp_path / "f12_depleted.sqlite3"
+    led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="live")
+    now_s = int(datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+    led.record_equity_snapshot(
+        ts_s=now_s - 30, venue="HL", wallet_balance_usd=D("0"), equity_usd=D("0"), available_margin_usd=D("0"), margin_ratio=None
+    )
+    led.record_equity_snapshot(
+        ts_s=now_s - 30, venue="OKX", wallet_balance_usd=D("-25"), equity_usd=D("-25"), available_margin_usd=D("0"), margin_ratio=None
+    )
+    led.record_equity_snapshot(
+        ts_s=now_s - 30, venue="BYBIT", wallet_balance_usd=D("500"), equity_usd=D("500"), available_margin_usd=D("0"), margin_ratio=1.0
+    )
+
+    cfg = load_email_config(_enabled_env(CARRY_DAILY_REPORT_HOUR_UTC="00:05", CARRY_EMAIL_ALERT_COOLDOWN_SECS="1800"))
+    sender = RecordingSender(cfg)
+    notifier = CarryNotifier(state_path=db_path, config=cfg, plan=plan, sender=sender, skip_existing_on_first_run=True)
+    res = notifier.poll_once(now_s=now_s)
+    assert res.error is None
+    assert res.emails_sent == 3
+    subjects = [s for s, _ in sender.sent]
+    assert any("[ALERT][CRITICAL] HL Equity Depleted" in s for s in subjects)
+    assert any("[ALERT][CRITICAL] OKX Equity Depleted" in s for s in subjects)
+    assert any("[ALERT][CRITICAL] BYBIT Low Available Margin" in s for s in subjects)
     led.close()

@@ -345,7 +345,7 @@ class CarryLedger:
             if "ts" in eq_cols:
                 self.conn.execute("UPDATE equity_snapshots SET ts_s = ts WHERE ts_s IS NULL")
             if "wallet_balance_usd" not in eq_cols:
-                self.conn.execute("ALTER TABLE equity_snapshots ADD COLUMN wallet_balance_usd TEXT NOT NULL DEFAULT '0'")
+                self.conn.execute("ALTER TABLE equity_snapshots ADD COLUMN wallet_balance_usd TEXT")
             if "source" not in eq_cols:
                 self.conn.execute("ALTER TABLE equity_snapshots ADD COLUMN source TEXT NOT NULL DEFAULT 'rest_account'")
             self._eq_has_legacy_ts = "ts" in eq_cols
@@ -1227,6 +1227,7 @@ class CarryLedger:
         since_ts: int | None = None,
         before_ts: int | None = None,
         limit: int = 200,
+        per_venue_limit: int | None = None,
     ) -> list[dict[str, Any]]:
         """Return locally inferred funding_settlements awaiting private bill reconciliation."""
         clauses = ["reconciled_ts IS NULL"]
@@ -1240,12 +1241,49 @@ class CarryLedger:
         if before_ts is not None:
             clauses.append("settle_ts<=?")
             params.append(int(before_ts))
-        params.append(max(1, int(limit)))
+        where_sql = " AND ".join(clauses)
+        eff_limit = max(1, int(limit))
+        if venue is not None:
+            params.append(eff_limit)
+            rows = self.conn.execute(
+                f"SELECT * FROM funding_settlements WHERE {where_sql} ORDER BY settle_ts DESC, position_id ASC LIMIT ?",
+                params,
+            ).fetchall()
+            out = [dict(r) for r in rows]
+            out.sort(key=lambda r: (int(r["settle_ts"]), str(r["position_id"])))
+            return out
+
+        cols = (
+            "position_id, symbol, venue, side, settle_ts, rate_bps, base_qty, "
+            "mark_price, funding_usd, source, recorded_ts, "
+            "actual_funding_usd, reconcile_diff_usd, reconciled_bill_id, "
+            "reconciled_ts, reconcile_status"
+        )
+        outer_where = ""
+        if per_venue_limit is not None:
+            outer_where = " WHERE _rn <= ?"
+            params.append(max(1, int(per_venue_limit)))
+        params.append(eff_limit)
         rows = self.conn.execute(
-            f"SELECT * FROM funding_settlements WHERE {' AND '.join(clauses)} ORDER BY settle_ts ASC, position_id ASC LIMIT ?",
+            f"""
+            SELECT {cols}
+            FROM (
+                SELECT {cols},
+                       ROW_NUMBER() OVER (
+                           PARTITION BY venue
+                           ORDER BY settle_ts DESC, position_id ASC
+                       ) AS _rn
+                FROM funding_settlements
+                WHERE {where_sql}
+            ){outer_where}
+            ORDER BY _rn ASC, settle_ts DESC, venue ASC, position_id ASC
+            LIMIT ?
+            """,
             params,
         ).fetchall()
-        return [dict(r) for r in rows]
+        out = [dict(r) for r in rows]
+        out.sort(key=lambda r: (int(r["settle_ts"]), str(r["venue"]), str(r["position_id"])))
+        return out
 
     def reconcile_funding_settlement(
         self,

@@ -1645,22 +1645,40 @@ def _create_carry_strategy(
                 and unreconciled_rows
                 and callable(getattr(self.account_reader, "fetch_funding_bills", None))
             ):
-                venues_needed = sorted({str(r["venue"]).upper() for r in unreconciled_rows if r.get("venue")})
-                symbols_needed = sorted({str(r["symbol"]).upper() for r in unreconciled_rows if r.get("symbol")})
-                start_ts = min(int(r["settle_ts"]) for r in unreconciled_rows) - 300
-                end_ts = max(int(r["settle_ts"]) for r in unreconciled_rows) + 300
-                if venues_needed and symbols_needed:
+                rows_by_venue: dict[str, list[Mapping[str, Any]]] = {}
+                for row in unreconciled_rows:
+                    rv = str(row.get("venue") or "").strip().upper()
+                    if rv:
+                        rows_by_venue.setdefault(rv, []).append(row)
+                batches: dict[tuple[int, int], list[str]] = {}
+                for rv, vrows in sorted(rows_by_venue.items()):
+                    v_start = min(int(r["settle_ts"]) for r in vrows) - 300
+                    v_end = max(int(r["settle_ts"]) for r in vrows) + 300
+                    batches.setdefault((v_start, v_end), []).append(rv)
+                for (b_start, b_end), b_venues in sorted(batches.items()):
+                    b_syms = sorted(
+                        {
+                            str(r["symbol"]).upper()
+                            for rv in b_venues
+                            for r in rows_by_venue[rv]
+                            if r.get("symbol")
+                        }
+                    )
+                    if not b_syms:
+                        continue
                     try:
-                        bills = self.account_reader.fetch_funding_bills(
-                            venues_needed,
-                            start_ts=start_ts,
-                            end_ts=end_ts,
-                            symbols=symbols_needed,
+                        b_bills = self.account_reader.fetch_funding_bills(
+                            b_venues,
+                            start_ts=b_start,
+                            end_ts=b_end,
+                            symbols=b_syms,
                             market_id_to_symbol=market_id_to_symbol,
                             errors_out=fund_errors,
                         )
+                        bills.extend(b_bills)
                     except Exception as exc:
-                        fund_errors["ALL"] = f"funding bills read failed: {type(exc).__name__}"
+                        for rv in b_venues:
+                            fund_errors[rv] = f"funding bills read failed: {type(exc).__name__}"
             return _AccountingPollResult(
                 poll_ts_s=now_s,
                 equity_snapshots=tuple(eq_snaps),
@@ -1708,10 +1726,17 @@ def _create_carry_strategy(
             reconciled_cnt = 0
             deviation_cnt = 0
             if res.funding_bills:
-                pending = self.ledger.unreconciled_funding_settlements(
-                    since_ts=apply_ts - 7 * 86400,
-                    before_ts=apply_ts,
-                )
+                pending: list[dict[str, Any]] = []
+                for b_venue in sorted({b.venue.upper() for b in res.funding_bills}):
+                    pending.extend(
+                        self.ledger.unreconciled_funding_settlements(
+                            venue=b_venue,
+                            since_ts=apply_ts - 7 * 86400,
+                            before_ts=apply_ts,
+                            limit=200,
+                        )
+                    )
+                pending.sort(key=lambda r: (int(r["settle_ts"]), str(r["venue"]), str(r["position_id"])))
                 used_bill_keys: set[tuple[str, str]] = set()
                 for row in pending:
                     r_venue = str(row["venue"]).upper()
@@ -1791,7 +1816,11 @@ def _create_carry_strategy(
                     return False
 
             unreconciled_rows = (
-                self.ledger.unreconciled_funding_settlements(since_ts=now_s - 7 * 86400, before_ts=now_s)
+                self.ledger.unreconciled_funding_settlements(
+                    since_ts=now_s - 7 * 86400,
+                    before_ts=now_s,
+                    per_venue_limit=50,
+                )
                 if do_funding
                 else []
             )
@@ -1880,7 +1909,11 @@ def _create_carry_strategy(
                 or (ts_now - self._last_funding_reconcile_ts) >= self.plan.runtime.funding_reconcile_poll_secs
             )
             unreconciled_rows = (
-                self.ledger.unreconciled_funding_settlements(since_ts=ts_now - 7 * 86400, before_ts=ts_now)
+                self.ledger.unreconciled_funding_settlements(
+                    since_ts=ts_now - 7 * 86400,
+                    before_ts=ts_now,
+                    per_venue_limit=50,
+                )
                 if do_funding
                 else []
             )
