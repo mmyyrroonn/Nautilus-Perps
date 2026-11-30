@@ -200,6 +200,14 @@ def test_four_venue_fingerprint_invariance_and_bitget_config(tmp_path: Path) -> 
     assert bg_plan.runtime.record_dir is not None and bg_plan.runtime.record_dir.name == "tape-paper-bitget"
     assert dict(bg_plan.policy.maker_fee_bps_by_venue)["BITGET"] == D("2.0")
     assert dict(bg_plan.policy.taker_fee_bps_by_venue)["BITGET"] == D("6.0")
+    assert bg_plan.policy.cex_exit_defer_dual_leg_net is True
+    assert bg_plan.risk.basis_stop_via_closing is True
+    assert bg_plan.risk.soft_margin_guard_pct == paper_plan.risk.soft_margin_guard_pct == D("20")
+    assert bg_plan.risk.carry_inversion_stop_bps_h == paper_plan.risk.carry_inversion_stop_bps_h == D("3.0")
+    assert bg_plan.risk.carry_inversion_persist_mins == paper_plan.risk.carry_inversion_persist_mins == 30
+    assert bg_plan.risk.margin_guard_cooldown_hours == paper_plan.risk.margin_guard_cooldown_hours == 2
+    assert bg_plan.runtime.max_close_cross_spread_bps == paper_plan.runtime.max_close_cross_spread_bps == D("150")
+    assert bg_plan.runtime.close_vacuum_defer_max_secs == paper_plan.runtime.close_vacuum_defer_max_secs == 180
 
     # Default CarryPolicy() resolves BITGET without KeyError via fallback maps
     default_pol = CarryPolicy()
