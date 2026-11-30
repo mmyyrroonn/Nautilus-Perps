@@ -12,6 +12,20 @@ from typing import Any, Mapping, Sequence
 
 
 _MAKER_ORDER_ROLES = frozenset({"MAKER_OPEN", "MAKER_CLOSE"})
+_OPENING_ORDER_ROLES = frozenset(
+    {"MAKER_OPEN", "HEDGE_OPEN", "HEDGE_OPEN_MARKET_FALLBACK", "TAKER_OPEN", "TAKER_OPEN_MARKET_FALLBACK"}
+)
+_CLOSING_ORDER_ROLES = frozenset(
+    {
+        "MAKER_CLOSE",
+        "HEDGE_CLOSE",
+        "HEDGE_CLOSE_MARKET_FALLBACK",
+        "TAKER_CLOSE",
+        "TAKER_CLOSE_MARKET_FALLBACK",
+        "EMERGENCY_CLOSE_LONG",
+        "EMERGENCY_CLOSE_SHORT",
+    }
+)
 _PNL_QUANT = Decimal("0.0001")
 RISK_CLOSE_REASON_PREFIXES = (
     "carry_inversion",
@@ -33,6 +47,8 @@ def close_reason_priority(reason: str | None) -> int:
     r = (reason or "").strip().lower()
     if not r:
         return 0
+    if r.startswith("basis_harvest"):
+        return 5
     if r.startswith("carry_decay"):
         return 10
     if r.startswith("carry_inversion"):
@@ -268,9 +284,22 @@ class CarryLedger:
                     filled_base_qty TEXT NOT NULL DEFAULT '0',
                     venue_order_id TEXT,
                     fee_usd TEXT,
+                    filled_ts INTEGER,
                     created_ts INTEGER NOT NULL,
                     updated_ts INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS order_fills (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    position_id TEXT NOT NULL,
+                    client_order_id TEXT NOT NULL,
+                    instrument_id TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    fill_delta_qty TEXT NOT NULL,
+                    ts_s INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_order_fills_pos_iid_ts ON order_fills(position_id, instrument_id, ts_s);
+                CREATE INDEX IF NOT EXISTS idx_order_fills_coid ON order_fills(client_order_id);
                 CREATE TABLE IF NOT EXISTS funding_settlements (
                     position_id TEXT NOT NULL,
                     symbol TEXT NOT NULL,
@@ -313,6 +342,8 @@ class CarryLedger:
             ord_cols = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(orders)").fetchall()}
             if "fee_usd" not in ord_cols:
                 self.conn.execute("ALTER TABLE orders ADD COLUMN fee_usd TEXT")
+            if "filled_ts" not in ord_cols:
+                self.conn.execute("ALTER TABLE orders ADD COLUMN filled_ts INTEGER")
             cols_after = {str(r["name"]) for r in self.conn.execute("PRAGMA table_info(meta)").fetchall()}
             if "ledger_domain" not in cols_after:
                 self.conn.execute("ALTER TABLE meta ADD COLUMN ledger_domain TEXT")
@@ -624,19 +655,46 @@ class CarryLedger:
     ) -> None:
         with self.conn:
             row = self.conn.execute(
-                "SELECT filled_base_qty, price, venue_order_id, fee_usd FROM orders WHERE client_order_id=?",
+                """
+                SELECT position_id, instrument_id, side, role, filled_base_qty, price, venue_order_id, fee_usd, filled_ts
+                FROM orders WHERE client_order_id=?
+                """,
                 (client_order_id,),
             ).fetchone()
             if row is None:
                 raise KeyError(f"unknown order {client_order_id}")
+            old_filled_dec = Decimal(str(row["filled_base_qty"]))
+            fill_delta = (
+                Decimal(str(filled_base_qty)) - old_filled_dec
+                if filled_base_qty is not None
+                else Decimal("0")
+            )
             new_filled = str(filled_base_qty) if filled_base_qty is not None else row["filled_base_qty"]
+            new_filled_ts = int(ts_s) if fill_delta > Decimal("0") else row["filled_ts"]
             new_price = str(fill_price) if fill_price is not None else row["price"]
             new_vid = venue_order_id if venue_order_id is not None else row["venue_order_id"]
             new_fee = str(max(Decimal("0"), fee_usd)) if fee_usd is not None else row["fee_usd"]
             self.conn.execute(
-                "UPDATE orders SET status=?, filled_base_qty=?, price=?, venue_order_id=?, fee_usd=?, updated_ts=? WHERE client_order_id=?",
-                (status, new_filled, new_price, new_vid, new_fee, ts_s, client_order_id),
+                "UPDATE orders SET status=?, filled_base_qty=?, price=?, venue_order_id=?, fee_usd=?, filled_ts=?, updated_ts=? WHERE client_order_id=?",
+                (status, new_filled, new_price, new_vid, new_fee, new_filled_ts, ts_s, client_order_id),
             )
+            if fill_delta > Decimal("0"):
+                self.conn.execute(
+                    """
+                    INSERT INTO order_fills(
+                        position_id, client_order_id, instrument_id, side, role, fill_delta_qty, ts_s
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(row["position_id"]),
+                        client_order_id,
+                        str(row["instrument_id"]),
+                        str(row["side"]),
+                        str(row["role"]),
+                        str(fill_delta),
+                        int(ts_s),
+                    ),
+                )
 
     def set_order_fee_usd(
         self,
@@ -814,16 +872,19 @@ class CarryLedger:
             out.update(str(r["symbol"]).upper() for r in rows)
         return out
 
-    def revert_closing_to_open(self, position_id: str, *, ts_s: int) -> None:
+    def revert_closing_to_open(self, position_id: str, *, ts_s: int, reason: str | None = None) -> None:
         """Atomically revert non-risk CLOSING to OPEN and clear prior vacuum-defer/exit-defer episode in one commit."""
         with self.conn:
             row = self.conn.execute("SELECT status FROM positions WHERE position_id=?", (position_id,)).fetchone()
             if row is None:
                 raise KeyError(f"unknown position_id {position_id}")
-            self.conn.execute("UPDATE positions SET status='OPEN' WHERE position_id=?", (position_id,))
+            self.conn.execute("UPDATE positions SET status='OPEN', close_reason=NULL WHERE position_id=?", (position_id,))
+            payload: dict[str, Any] = {"position_id": position_id}
+            if reason is not None:
+                payload["reason"] = reason
             self.conn.execute(
                 "INSERT INTO events(ts, kind, payload) VALUES (?, 'closing_reverted_to_open', ?)",
-                (int(ts_s), json.dumps({"position_id": position_id})),
+                (int(ts_s), json.dumps(payload)),
             )
             self._clear_exit_defer_in_tx(position_id, ts_s=ts_s)
 
@@ -933,19 +994,13 @@ class CarryLedger:
             )
             return int(ts_s)
 
-    def compute_position_price_pnl(self, position_id: str) -> Decimal:
-        """Compute realized price PnL in USD from persisted closing fills against actual opening fill VWAP."""
-        pos = self.conn.execute(
-            "SELECT entry_l, entry_s, iid_long, iid_short FROM positions WHERE position_id=?",
-            (position_id,),
-        ).fetchone()
-        if pos is None:
-            return Decimal("0")
-        entry_l = Decimal(str(pos["entry_l"]))
-        entry_s = Decimal(str(pos["entry_s"]))
-        iid_long = str(pos["iid_long"])
-        iid_short = str(pos["iid_short"])
-
+    def _opening_leg_vwaps(
+        self,
+        position_id: str,
+        *,
+        iid_long: str,
+        iid_short: str,
+    ) -> tuple[Decimal | None, Decimal | None]:
         open_rows = self.conn.execute(
             """
             SELECT instrument_id, side, filled_base_qty, price FROM orders
@@ -972,9 +1027,44 @@ class CarryLedger:
             elif str(row["instrument_id"]) == iid_short and str(row["side"]) == "SELL":
                 open_s_qty += filled
                 open_s_notional += filled * px
+        cost_l = (open_l_notional / open_l_qty) if open_l_qty > 0 else None
+        cost_s = (open_s_notional / open_s_qty) if open_s_qty > 0 else None
+        return cost_l, cost_s
 
-        cost_l = (open_l_notional / open_l_qty) if open_l_qty > 0 else entry_l
-        cost_s = (open_s_notional / open_s_qty) if open_s_qty > 0 else entry_s
+    def compute_position_entry_exec_basis_bps(self, position_id: str) -> float | None:
+        """Compute realized entry executable basis in bps from opening fill VWAPs, else entry_basis_bps."""
+        pos = self.conn.execute(
+            "SELECT entry_basis_bps, iid_long, iid_short FROM positions WHERE position_id=?",
+            (position_id,),
+        ).fetchone()
+        if pos is None:
+            return None
+        vwap_l, vwap_s = self._opening_leg_vwaps(
+            position_id,
+            iid_long=str(pos["iid_long"]),
+            iid_short=str(pos["iid_short"]),
+        )
+        if vwap_l is not None and vwap_s is not None and vwap_l > 0 and vwap_s > 0:
+            mid = Decimal("0.5") * (vwap_l + vwap_s)
+            if mid > 0:
+                return float((vwap_s - vwap_l) / mid * Decimal("10000"))
+        return float(pos["entry_basis_bps"])
+
+    def compute_position_price_pnl(self, position_id: str) -> Decimal:
+        """Compute realized price PnL in USD from persisted closing fills against actual opening fill VWAP."""
+        pos = self.conn.execute(
+            "SELECT entry_l, entry_s, iid_long, iid_short FROM positions WHERE position_id=?",
+            (position_id,),
+        ).fetchone()
+        if pos is None:
+            return Decimal("0")
+        entry_l = Decimal(str(pos["entry_l"]))
+        entry_s = Decimal(str(pos["entry_s"]))
+        iid_long = str(pos["iid_long"])
+        iid_short = str(pos["iid_short"])
+        vwap_l, vwap_s = self._opening_leg_vwaps(position_id, iid_long=iid_long, iid_short=iid_short)
+        cost_l = vwap_l if vwap_l is not None else entry_l
+        cost_s = vwap_s if vwap_s is not None else entry_s
 
         rows = self.conn.execute(
             """
@@ -1096,15 +1186,126 @@ class CarryLedger:
             if cur.rowcount <= 0:
                 return False
             total_funding = self.compute_position_funding_pnl(position_id)
-            self.conn.execute(
-                "UPDATE positions SET funding_pnl_usd=? WHERE position_id=?",
-                (str(total_funding), position_id),
-            )
+            pos = self.conn.execute(
+                "SELECT status, closed_ts, realized_pnl_usd FROM positions WHERE position_id=?",
+                (position_id,),
+            ).fetchone()
+            if pos is not None and str(pos["status"]) == "CLOSED" and pos["closed_ts"] is not None:
+                closed_ts = int(pos["closed_ts"])
+                old_net = Decimal(str(pos["realized_pnl_usd"])).quantize(_PNL_QUANT)
+                new_net = (old_net + funding_usd).quantize(_PNL_QUANT)
+                self.conn.execute(
+                    "UPDATE positions SET funding_pnl_usd=?, realized_pnl_usd=? WHERE position_id=?",
+                    (str(total_funding), str(new_net), position_id),
+                )
+                if funding_usd != Decimal("0"):
+                    day = _utc_day(closed_ts)
+                    day_row = self.conn.execute(
+                        "SELECT realized_pnl_usd, consecutive_unhedged FROM daily_stats WHERE utc_day=?",
+                        (day,),
+                    ).fetchone()
+                    prev_pnl = Decimal(str(day_row["realized_pnl_usd"])) if day_row else Decimal("0")
+                    prev_unhedged = int(day_row["consecutive_unhedged"]) if day_row else 0
+                    new_day_pnl = (prev_pnl + funding_usd).quantize(_PNL_QUANT)
+                    self.conn.execute(
+                        "INSERT OR REPLACE INTO daily_stats(utc_day, realized_pnl_usd, consecutive_unhedged) VALUES (?, ?, ?)",
+                        (day, str(new_day_pnl), prev_unhedged),
+                    )
+            else:
+                self.conn.execute(
+                    "UPDATE positions SET funding_pnl_usd=? WHERE position_id=?",
+                    (str(total_funding), position_id),
+                )
             return True
 
     def active_positions(self) -> dict[str, dict[str, Any]]:
         rows = self.conn.execute("SELECT * FROM positions WHERE status != 'CLOSED'").fetchall()
         return {str(r["position_id"]): dict(r) for r in rows}
+
+    def recently_closed_positions(self, *, since_ts: int) -> dict[str, dict[str, Any]]:
+        """Return CLOSED positions finished at or after since_ts for late funding reconciliation."""
+        rows = self.conn.execute(
+            "SELECT * FROM positions WHERE status='CLOSED' AND closed_ts IS NOT NULL AND closed_ts >= ?",
+            (int(since_ts),),
+        ).fetchall()
+        return {str(r["position_id"]): dict(r) for r in rows}
+
+    def leg_base_qty_at_ts(self, position_id: str, *, side: str, at_ts: int) -> Decimal:
+        """Reconstruct leg base quantity held at at_ts by undoing subsequent order fills."""
+        side_norm = side.upper()
+        if side_norm not in ("LONG", "SHORT"):
+            raise ValueError(f"invalid leg side: {side!r}")
+        pos = self.conn.execute(
+            """
+            SELECT status, opened_ts, closed_ts, iid_long, iid_short, long_base_qty, short_base_qty
+            FROM positions WHERE position_id=?
+            """,
+            (position_id,),
+        ).fetchone()
+        if pos is None or int(at_ts) <= int(pos["opened_ts"]):
+            return Decimal("0")
+        if str(pos["status"]) == "CLOSED" and (pos["closed_ts"] is None or int(at_ts) > int(pos["closed_ts"])):
+            return Decimal("0")
+        if side_norm == "LONG":
+            iid = str(pos["iid_long"])
+            open_side, close_side = "BUY", "SELL"
+            qty = Decimal(str(pos["long_base_qty"]))
+        else:
+            iid = str(pos["iid_short"])
+            open_side, close_side = "SELL", "BUY"
+            qty = Decimal(str(pos["short_base_qty"]))
+        rows = self.conn.execute(
+            """
+            SELECT client_order_id, side, role, filled_base_qty, filled_ts, updated_ts
+            FROM orders WHERE position_id=? AND instrument_id=?
+            """,
+            (position_id, iid),
+        ).fetchall()
+        fills_by_coid: dict[str, list[sqlite3.Row]] = {}
+        has_order_fills = (
+            self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_fills'"
+            ).fetchone()
+            is not None
+        )
+        if has_order_fills:
+            fill_rows = self.conn.execute(
+                """
+                SELECT client_order_id, side, role, fill_delta_qty, ts_s
+                FROM order_fills WHERE position_id=? AND instrument_id=?
+                """,
+                (position_id, iid),
+            ).fetchall()
+            for f_row in fill_rows:
+                fills_by_coid.setdefault(str(f_row["client_order_id"]), []).append(f_row)
+        cutoff = int(at_ts)
+        for row in rows:
+            filled = Decimal(str(row["filled_base_qty"]))
+            if filled <= Decimal("0"):
+                continue
+            coid_fills = fills_by_coid.get(str(row["client_order_id"]))
+            if coid_fills:
+                for f_row in coid_fills:
+                    delta = Decimal(str(f_row["fill_delta_qty"]))
+                    if delta <= Decimal("0") or int(f_row["ts_s"]) < cutoff:
+                        continue
+                    f_role = str(f_row["role"])
+                    f_side = str(f_row["side"])
+                    if f_role in _CLOSING_ORDER_ROLES and f_side == close_side:
+                        qty += delta
+                    elif f_role in _OPENING_ORDER_ROLES and f_side == open_side:
+                        qty -= delta
+                continue
+            fill_ts = int(row["filled_ts"]) if row["filled_ts"] is not None else int(row["updated_ts"])
+            if fill_ts < cutoff:
+                continue
+            role = str(row["role"])
+            ord_side = str(row["side"])
+            if role in _CLOSING_ORDER_ROLES and ord_side == close_side:
+                qty += filled
+            elif role in _OPENING_ORDER_ROLES and ord_side == open_side:
+                qty -= filled
+        return max(Decimal("0"), qty)
 
     def open_orders(self) -> list[dict[str, Any]]:
         rows = self.conn.execute(
