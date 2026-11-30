@@ -240,8 +240,7 @@ def check_entry_predicted_carry_gate(
     policy: CarryPolicy,
 ) -> str | None:
     """Return skip reason if opt-in min_predicted_carry_bps_h fails or predicted rates are missing."""
-    min_pred = float(policy.min_predicted_carry_bps_h)
-    if min_pred <= 0.0:
+    if policy.min_predicted_carry_bps_h <= Decimal("0"):
         return None
     if (
         leg_l is None
@@ -252,7 +251,8 @@ def check_entry_predicted_carry_gate(
         or not math.isfinite(leg_s.predicted_rate_bps_h)
     ):
         return "predicted_rate_missing"
-    if (float(leg_s.predicted_rate_bps_h) - float(leg_l.predicted_rate_bps_h)) < min_pred:
+    pred_carry = Decimal(str(leg_s.predicted_rate_bps_h)) - Decimal(str(leg_l.predicted_rate_bps_h))
+    if pred_carry < policy.min_predicted_carry_bps_h:
         return "low_predicted_carry"
     return None
 

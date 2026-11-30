@@ -141,8 +141,11 @@ def _parse_okx_funding_row(row: Any) -> tuple[float | None, float | None, int | 
     if not isinstance(row, dict):
         return None, None, None, None
     raw_fr = _opt_finite_float(row.get("fundingRate"))
-    # Read nextFundingRate independently without falling back to locked fundingRate.
+    method = str(row.get("method") or "").strip().lower()
     raw_next_fr = _opt_finite_float(row.get("nextFundingRate"))
+    # OKX current_period swaps publish the floating upcoming rate in fundingRate while leaving nextFundingRate blank.
+    if raw_next_fr is None and method == "current_period":
+        raw_next_fr = raw_fr
     try:
         funding_ms = int(row.get("fundingTime") or 0)
     except (TypeError, ValueError):
@@ -1339,7 +1342,7 @@ class PublicCarryFeed:
         cached_nxt = int(cached.get("next_settle_ts") or 0)
         nxt = cached_nxt or leg.next_settle_ts
         cur_rate = leg.current_rate_bps_h if leg.current_rate_bps_h is not None else cached.get("current_rate_bps_h")
-        pred_rate = leg.predicted_rate_bps_h if leg.predicted_rate_bps_h is not None else cached.get("predicted_rate_bps_h")
+        pred_rate = leg.predicted_rate_bps_h
         if leg.venue in ("HL", "LIGHTER"):
             iv = 1
             if leg.next_settle_ts > 0 and (leg.fetched_ts <= 0 or leg.next_settle_ts > leg.fetched_ts):
@@ -1360,11 +1363,8 @@ class PublicCarryFeed:
             )
             if has_explicit_iv:
                 iv = max(1, int(leg.interval_h))
-                if cached_iv != iv:
-                    if leg.current_rate_bps_h is None:
-                        cur_rate = None
-                    if leg.predicted_rate_bps_h is None:
-                        pred_rate = None
+                if cached_iv != iv and leg.current_rate_bps_h is None:
+                    cur_rate = None
             elif cached_iv != leg.interval_h:
                 if leg.current_rate_bps_h is not None:
                     cur_rate = _norm_zero(leg.current_rate_bps_h * float(leg.interval_h) / float(cached_iv))
@@ -1392,6 +1392,14 @@ class PublicCarryFeed:
                     cur_rate = _norm_zero(b_raw_fr * 1e4 / max(1, iv))
                 # Do not retain stale cached predicted_rate_bps_h when fresh OKX funding omits nextFundingRate.
                 pred_rate = _norm_zero(b_raw_next_fr * 1e4 / max(1, iv)) if b_raw_next_fr is not None else None
+            elif (
+                pred_rate is None
+                and cached_nxt > 0
+                and leg.fetched_ts > 0
+                and cached_nxt > leg.fetched_ts
+                and cached_iv == max(1, int(iv))
+            ):
+                pred_rate = cached.get("predicted_rate_bps_h")
             if b_nxt is None and leg.fetched_ts > 0 and (nxt <= leg.fetched_ts or cached_iv != max(1, int(iv))):
                 if cached_nxt > 0 and cached_iv == max(1, int(iv)):
                     nxt = self._advance_cached_settle_ts(cached_nxt, leg.fetched_ts, max(1, int(iv)))
@@ -1401,11 +1409,8 @@ class PublicCarryFeed:
             cached_iv = max(1, int(iv))
             if leg.interval_h > 0:
                 iv = leg.interval_h
-                if cached_iv != iv:
-                    if leg.current_rate_bps_h is None:
-                        cur_rate = None
-                    if leg.predicted_rate_bps_h is None:
-                        pred_rate = None
+                if cached_iv != iv and leg.current_rate_bps_h is None:
+                    cur_rate = None
             if leg.next_settle_ts > 0:
                 nxt = leg.next_settle_ts
         return LegMarketInfo(

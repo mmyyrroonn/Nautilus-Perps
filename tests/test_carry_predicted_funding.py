@@ -35,6 +35,7 @@ from src.carry.signal import (
     InstrumentSpec,
     _cex_entry_blackout_hit,
     _dual_leg_window_net_funding_bps,
+    check_entry_predicted_carry_gate,
     estimate_first_settle_entry_tax_bps,
     estimate_min_hold_window_net_funding_bps,
     evaluate_entry_candidates,
@@ -1350,3 +1351,271 @@ def test_replay_carry_tape_predicted_funding_parity_and_gains(tmp_path: Path) ->
         "--min-predicted-carry-bps-h", "-0.5",
     ])
     assert rc_bad == 2
+
+
+def test_okx_current_period_method_prediction_and_single_symbol_fallback() -> None:
+    now_s = 1_800_000_000
+    inst = {
+        "data": [
+            {"instId": "BTC-USDT-SWAP", "state": "live", "settleCcy": "USDT", "uly": "BTC-USDT"},
+            {"instId": "ETH-USDT-SWAP", "state": "live", "settleCcy": "USDT", "uly": "ETH-USDT"},
+            {"instId": "SOL-USDT-SWAP", "state": "live", "settleCcy": "USDT", "uly": "SOL-USDT"},
+            {"instId": "XRP-USDT-SWAP", "state": "live", "settleCcy": "USDT", "uly": "XRP-USDT"},
+        ]
+    }
+    tickers = {
+        "data": [
+            {"instId": "BTC-USDT-SWAP", "last": "60000", "bidPx": "59999", "askPx": "60001", "volCcy24h": "100"},
+            {"instId": "ETH-USDT-SWAP", "last": "3000", "bidPx": "2999", "askPx": "3001", "volCcy24h": "100"},
+            {"instId": "SOL-USDT-SWAP", "last": "150", "bidPx": "149.9", "askPx": "150.1", "volCcy24h": "100"},
+            {"instId": "XRP-USDT-SWAP", "last": "2.0", "bidPx": "1.999", "askPx": "2.001", "volCcy24h": "100"},
+        ]
+    }
+    funding = {
+        "data": [
+            {
+                "instId": "BTC-USDT-SWAP",
+                "method": " CURRENT_PERIOD ",
+                "fundingRate": "0.0008",
+                "nextFundingRate": "",
+                "fundingTime": str((now_s + 2 * HOUR) * 1000),
+                "nextFundingTime": str((now_s + 10 * HOUR) * 1000),
+            },
+            {
+                "instId": "ETH-USDT-SWAP",
+                "method": "current_period",
+                "fundingRate": "0.0004",
+                "nextFundingRate": "-0.0008",
+                "fundingTime": str((now_s + HOUR) * 1000),
+                "nextFundingTime": str((now_s + 5 * HOUR) * 1000),
+            },
+            {
+                "instId": "SOL-USDT-SWAP",
+                "method": "next_period",
+                "fundingRate": "0.0008",
+                "nextFundingRate": "",
+                "fundingTime": str((now_s + 2 * HOUR) * 1000),
+                "nextFundingTime": str((now_s + 10 * HOUR) * 1000),
+            },
+            {
+                "instId": "XRP-USDT-SWAP",
+                "fundingRate": "0.0008",
+                "nextFundingRate": "",
+                "fundingTime": str((now_s + 2 * HOUR) * 1000),
+                "nextFundingTime": str((now_s + 10 * HOUR) * 1000),
+            },
+        ]
+    }
+    legs = parse_okx_tickers(inst, tickers, funding, now_s=now_s)
+    assert legs["BTC"].predicted_rate_bps_h == pytest.approx(1.0)
+    assert legs["ETH"].predicted_rate_bps_h == pytest.approx(-2.0)  # explicit nextFundingRate wins
+    assert legs["SOL"].predicted_rate_bps_h is None  # next_period stays strict
+    assert legs["XRP"].predicted_rate_bps_h is None  # absent method stays strict
+
+    # Single-symbol funding-rate fallback in _fetch_leg_detail_uncached respects method == current_period vs next_period.
+    sol_method = ["current_period"]
+
+    def fake_http(url: str, body: dict | None = None, *, headers: dict[str, str] | None = None):
+        if "okx.com" in url:
+            if "public/instruments" in url:
+                return {"data": [{"instId": "SOL-USDT-SWAP", "state": "live", "settleCcy": "USDT", "uly": "SOL-USDT"}]}
+            if "market/tickers" in url:
+                return {"data": [{"instId": "SOL-USDT-SWAP", "last": "150", "bidPx": "149.9", "askPx": "150.1", "volCcy24h": "10000"}]}
+            if "instId=ANY" in url:
+                return {"data": []}  # force per-symbol fallback in _fetch_leg_detail_uncached
+            if "public/funding-rate?" in url:
+                return {
+                    "data": [
+                        {
+                            "instId": "SOL-USDT-SWAP",
+                            "method": sol_method[0],
+                            "fundingRate": "0.0008",
+                            "nextFundingRate": "",
+                            "fundingTime": str((now_s + 2 * HOUR) * 1000),
+                            "nextFundingTime": str((now_s + 10 * HOUR) * 1000),
+                        }
+                    ]
+                }
+            if "funding-rate-history" in url:
+                return {"data": [{"fundingTime": str((now_s - k * 8 * HOUR) * 1000), "realizedRate": "0.0008"} for k in range(1, 5)]}
+            if "market/candles" in url:
+                return {"data": [[str((now_s - 7200) * 1000), "150", "150", "150", "150", "100", "0", "15000"], [str((now_s - 3600) * 1000), "150", "150", "150", "150", "100", "0", "15000"]]}
+        if "bybit.com" in url:
+            if "instruments-info" in url:
+                return {"result": {"list": [{"symbol": "SOLUSDT", "fundingInterval": 480}]}}
+            if "market/tickers" in url:
+                return {"result": {"list": [{"symbol": "SOLUSDT", "markPrice": "150", "indexPrice": "150", "bid1Price": "149.9", "ask1Price": "150.1", "fundingRate": "0.0000", "turnover24h": "5000000"}]}}
+            if "funding/history" in url:
+                return {"result": {"list": [{"fundingRateTimestamp": str((now_s - k * 8 * HOUR) * 1000), "fundingRate": "0.0000"} for k in range(1, 5)]}}
+            if "market/kline" in url:
+                return {"result": {"list": [[str((now_s - 7200) * 1000), "150", "150", "150", "150", "100", "15000"], [str((now_s - 3600) * 1000), "150", "150", "150", "150", "100", "15000"]]}}
+        return {}
+
+    feed_cp = PublicCarryFeed(venues=("OKX", "BYBIT"), http_get=fake_http)
+    snap_cp = feed_cp.poll_snapshot(now_s=now_s)
+    assert snap_cp["SOL"]["OKX"].current_rate_bps_h == pytest.approx(1.0)
+    assert snap_cp["SOL"]["OKX"].predicted_rate_bps_h == pytest.approx(1.0)
+
+    sol_method[0] = "next_period"
+    feed_np = PublicCarryFeed(venues=("OKX", "BYBIT"), http_get=fake_http)
+    snap_np = feed_np.poll_snapshot(now_s=now_s)
+    assert snap_np["SOL"]["OKX"].current_rate_bps_h == pytest.approx(1.0)
+    assert snap_np["SOL"]["OKX"].predicted_rate_bps_h is None
+
+
+def test_cached_detail_does_not_resurrect_missing_fresh_predictions() -> None:
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    pol_gate = replace(plan.policy, min_predicted_carry_bps_h=D("1.0"))
+
+    # 1_800_003_600 is an exact 1h settlement boundary.
+    settle_ts = 1_800_003_600
+    t_before = settle_ts - 100
+    t_after = settle_ts + 60  # 160s later (< 300s detail cache TTL), across settlement boundary
+    lt_rates = [0.00096]  # 0.00096 * 1e2 / 8 = 1.2 bps/h
+    byb_rates = ["0.0"]
+
+    def fake_http(url: str, body: dict | None = None, *, headers: dict[str, str] | None = None):
+        if "zklighter.elliot.ai" in url:
+            if "orderBookDetails" in url:
+                return {
+                    "order_book_details": [
+                        {
+                            "symbol": "SOL",
+                            "market_id": 2,
+                            "market_type": "perp",
+                            "status": "active",
+                            "is_frozen": False,
+                            "mark_price": "150.0",
+                            "index_price": "150.0",
+                            "daily_quote_token_volume": "5000000",
+                        }
+                    ]
+                }
+            if "funding-rates" in url:
+                rows = (
+                    [{"exchange": "lighter", "symbol": "SOL", "rate": lt_rates[0]}]
+                    if lt_rates[0] is not None
+                    else []
+                )
+                return {"funding_rates": rows}
+            if "orderBooks" in url:
+                return {"order_books": [{"symbol": "SOL", "market_id": 2}]}
+            if "orderBookOrders" in url:
+                return {"bids": [{"price": "149.99", "remaining_base_amount": "100"}], "asks": [{"price": "150.01", "remaining_base_amount": "100"}]}
+            if "/api/v1/fundings" in url:
+                return {"fundings": [{"timestamp": t_before - k * HOUR, "rate": "0.012", "direction": "long"} for k in range(1, 26)]}
+            if "/api/v1/candles" in url:
+                return {"c": [{"t": (t_before - 7200) * 1000, "c": "150", "v": "100", "V": "15000"}, {"t": (t_before - 3600) * 1000, "c": "150", "v": "100", "V": "15000"}]}
+        if "bybit.com" in url:
+            if "instruments-info" in url:
+                return {"result": {"list": [{"symbol": "SOLUSDT", "fundingInterval": 480}]}}
+            if "market/tickers" in url:
+                return {
+                    "result": {
+                        "list": [
+                            {
+                                "symbol": "SOLUSDT",
+                                "markPrice": "150.0",
+                                "indexPrice": "150.0",
+                                "bid1Price": "150.10",
+                                "ask1Price": "150.14",
+                                "fundingRate": byb_rates[0],
+                                "turnover24h": "5000000",
+                            }
+                        ]
+                    }
+                }
+            if "funding/history" in url:
+                return {"result": {"list": [{"fundingRateTimestamp": str((t_before - HOUR - k * 8 * HOUR) * 1000), "fundingRate": "0.0"} for k in range(4)]}}
+            if "market/kline" in url:
+                return {"result": {"list": [[str((t_before - 7200) * 1000), "150", "150", "150", "150", "100", "15000"], [str((t_before - 3600) * 1000), "150", "150", "150", "150", "100", "15000"]]}}
+        return {}
+
+    feed = PublicCarryFeed(venues=("LIGHTER", "BYBIT"), http_get=fake_http)
+
+    # Poll 1: Lighter predicts 1.2 bps/h (and cache stores 1.2); Bybit has 0.0 -> gate passes if short is Lighter.
+    snap1 = feed.poll_snapshot(now_s=t_before)
+    assert snap1["SOL"]["LIGHTER"].predicted_rate_bps_h == pytest.approx(1.2)
+    assert snap1["SOL"]["BYBIT"].predicted_rate_bps_h == 0.0
+    assert check_entry_predicted_carry_gate(snap1["SOL"]["BYBIT"], snap1["SOL"]["LIGHTER"], pol_gate) is None
+
+    # Poll 2 across settlement within 300s detail cache TTL: fresh bulk poll returns missing Lighter and Bybit predictions.
+    lt_rates[0] = None
+    byb_rates[0] = "bad"
+    snap2 = feed.poll_snapshot(now_s=t_after)
+    assert snap2["SOL"]["LIGHTER"].predicted_rate_bps_h is None
+    assert snap2["SOL"]["BYBIT"].predicted_rate_bps_h is None
+    assert (
+        check_entry_predicted_carry_gate(snap2["SOL"]["BYBIT"], snap2["SOL"]["LIGHTER"], pol_gate)
+        == "predicted_rate_missing"
+    )
+    skips: dict[str, int] = {}
+    assert (
+        evaluate_entry_candidates(
+            snap2,
+            open_symbols=set(),
+            venue_notional_used={},
+            excluded_symbols=set(),
+            policy=pol_gate,
+            risk=plan.risk,
+            now_s=t_after,
+            skip_reasons_out=skips,
+        )
+        == []
+    )
+    assert skips == {"predicted_rate_missing": 1}
+
+    # OKX _apply_cached_detail when okx_bulk_funding omits the symbol:
+    # cached predicted_rate_bps_h may fill ONLY before cached next_settle_ts, never across settlement boundary.
+    okx_cached = {
+        "r8": 1.0,
+        "r24": 1.0,
+        "iv": 8,
+        "next_settle_ts": settle_ts,
+        "current_rate_bps_h": 1.0,
+        "predicted_rate_bps_h": 2.5,
+        "prev_1h_price": 150.0,
+        "vol1h_usd": 15_000.0,
+    }
+    leg_okx_miss = _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=settle_ts, r8=None, cur_rate=None, pred_rate=None, fetched_ts=t_before)
+    before_res = feed._apply_cached_detail(leg_okx_miss, okx_cached, okx_bulk_funding={})
+    assert before_res.predicted_rate_bps_h == pytest.approx(2.5)
+
+    after_res = feed._apply_cached_detail(replace(leg_okx_miss, fetched_ts=t_after), okx_cached, okx_bulk_funding={})
+    assert after_res.predicted_rate_bps_h is None
+
+
+def test_predicted_carry_gate_exact_decimal_boundary() -> None:
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    leg_long = _make_leg("HL", "SOL", r8=0.0, cur_rate=0.0, pred_rate=0.8, bid=99.98, ask=100.02)
+    leg_short = _make_leg(
+        "OKX",
+        "SOL",
+        interval_h=8,
+        next_settle_ts=1_800_000_000 + 2 * HOUR,
+        r8=2.0,
+        r24=2.0,
+        cur_rate=2.0,
+        pred_rate=1.2,
+        bid=100.18,
+        ask=100.22,
+    )
+    # Verify test actually hits IEEE 754 binary-float subtraction drift (0.3999999999999999 < 0.4).
+    assert (1.2 - 0.8) < 0.4
+
+    pol_exact = replace(plan.policy, min_predicted_carry_bps_h=D("0.4"))
+    assert check_entry_predicted_carry_gate(leg_long, leg_short, pol_exact) is None
+
+    cands = evaluate_entry_candidates(
+        {"SOL": {"HL": leg_long, "OKX": leg_short}},
+        open_symbols=set(),
+        venue_notional_used={},
+        excluded_symbols=set(),
+        policy=pol_exact,
+        risk=plan.risk,
+        now_s=1_800_000_000,
+    )
+    assert len(cands) == 1
+
+    pol_above = replace(plan.policy, min_predicted_carry_bps_h=D("0.400001"))
+    assert check_entry_predicted_carry_gate(leg_long, leg_short, pol_above) == "low_predicted_carry"
