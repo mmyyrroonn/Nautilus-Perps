@@ -11,19 +11,39 @@ from typing import Mapping, Sequence
 
 from .limits import LimitValidationError, clamp_limits, exact_decimal
 
-SUPPORTED_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "BINANCE"})
+SUPPORTED_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "BINANCE", "GATE"})
 DEX_VENUES = frozenset({"HL", "LIGHTER"})
-CEX_VENUES = frozenset({"OKX", "BYBIT", "BITGET", "BINANCE"})
+CEX_VENUES = frozenset({"OKX", "BYBIT", "BITGET", "BINANCE", "GATE"})
+PAPER_ONLY_VENUES = frozenset({"BINANCE", "GATE"})
 ROUTE_SCOPES = frozenset({"ALL", "ALL_4V", "DEX_CEX_ONLY", "DEX_ONLY", "CEX_ONLY"})
 ASSET_CLASSES = frozenset({"CRYPTO", "RWA"})
 MODES = frozenset({"paper", "readonly", "live"})
 
-_EXTRA_DEFAULT_MAKER_FEE_BPS: dict[str, Decimal] = {"BITGET": Decimal("2.0"), "BINANCE": Decimal("2.0")}
-_EXTRA_DEFAULT_TAKER_FEE_BPS: dict[str, Decimal] = {"BITGET": Decimal("6.0"), "BINANCE": Decimal("5.0")}
+_EXTRA_DEFAULT_MAKER_FEE_BPS: dict[str, Decimal] = {
+    "BITGET": Decimal("2.0"),
+    "BINANCE": Decimal("2.0"),
+    "GATE": Decimal("2.0"),
+}
+_EXTRA_DEFAULT_TAKER_FEE_BPS: dict[str, Decimal] = {
+    "BITGET": Decimal("6.0"),
+    "BINANCE": Decimal("5.0"),
+    "GATE": Decimal("5.0"),
+}
 
 
 class CarryConfigError(ValueError):
     """Raised on malformed, incomplete, or unknown Carry config values."""
+
+
+def validate_mode_venues(venues: Sequence[str], mode: str) -> None:
+    """Reject paper-only venues when running in readonly or live mode."""
+    if mode in ("live", "readonly"):
+        unsupported = sorted(set(venues) & PAPER_ONLY_VENUES)
+        if unsupported:
+            raise CarryConfigError(
+                f"venue(s) {', '.join(unsupported)} are supported in paper mode only "
+                f"(private execution/account reader not implemented for mode={mode!r})"
+            )
 
 
 def _check_keys(mapping: dict, allowed: set[str], scope: str) -> None:
@@ -58,6 +78,7 @@ class CarryPolicy:
     taker_fast_entry_basis_bps: Decimal = Decimal("20")
     max_entry_basis_bps: Decimal = Decimal("60")
     min_24h_vol_usd: Decimal = Decimal("500000")
+    min_oi_usd: Decimal = Decimal("0")
     max_leg_spread_bps: Decimal = Decimal("25")
     max_price_ratio_deviation: Decimal = Decimal("0.05")
     max_1h_split_divergence: Decimal = Decimal("0.15")
@@ -184,6 +205,8 @@ class CarryPlan:
         doc["runtime"].pop("bbo_record_interval_secs", None)
         doc["runtime"].pop("watch_fill_min_carry_bps_h", None)
         # Preserve legacy fingerprint hashes when PR2 remediation features remain at disabled defaults.
+        if self.policy.min_oi_usd == Decimal("0"):
+            doc["policy"].pop("min_oi_usd", None)
         if not self.policy.cex_exit_defer_dual_leg_net:
             doc["policy"].pop("cex_exit_defer_dual_leg_net", None)
         if self.risk.soft_margin_guard_pct == Decimal("0"):
@@ -280,7 +303,7 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         {
             "route_scope", "asset_classes", "entry_carry_bps_h", "exit_carry_8h_bps_h",
             "min_hold_h", "min_entry_basis_bps", "min_exec_basis_bps", "taker_fast_entry_basis_bps",
-            "max_entry_basis_bps", "min_24h_vol_usd",
+            "max_entry_basis_bps", "min_24h_vol_usd", "min_oi_usd",
             "max_leg_spread_bps", "max_price_ratio_deviation", "max_1h_split_divergence",
             "cex_entry_blackout_before_settle_mins", "cex_exit_defer_before_settle_mins",
             "cex_exit_defer_dual_leg_net",
@@ -359,6 +382,7 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         taker_fast_entry_basis_bps=taker_fast_b,
         max_entry_basis_bps=max_eb,
         min_24h_vol_usd=exact_decimal(pol_raw.get("min_24h_vol_usd", "500000"), "policy.min_24h_vol_usd", nonnegative=True),
+        min_oi_usd=exact_decimal(pol_raw.get("min_oi_usd", "0"), "policy.min_oi_usd", nonnegative=True),
         max_leg_spread_bps=exact_decimal(pol_raw.get("max_leg_spread_bps", "25"), "policy.max_leg_spread_bps", positive=True),
         max_price_ratio_deviation=exact_decimal(pol_raw.get("max_price_ratio_deviation", "0.05"), "policy.max_price_ratio_deviation", positive=True),
         max_1h_split_divergence=exact_decimal(pol_raw.get("max_1h_split_divergence", "0.15"), "policy.max_1h_split_divergence", positive=True),

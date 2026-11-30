@@ -406,7 +406,19 @@ class CarryLedger:
         entry_s: float,
         entry_basis_bps: float,
         target_base_qty: Decimal,
+        entry_context: Mapping[str, Any] | None = None,
     ) -> None:
+        created_payload: dict[str, Any] = {
+            "position_id": position_id,
+            "symbol": symbol,
+            "long_venue": long_venue,
+            "short_venue": short_venue,
+            "entry_basis_bps": entry_basis_bps,
+        }
+        if entry_context:
+            for key, val in entry_context.items():
+                if val is not None:
+                    created_payload[str(key)] = val
         with self.conn:
             self.conn.execute(
                 """
@@ -423,7 +435,7 @@ class CarryLedger:
             )
             self.conn.execute(
                 "INSERT INTO events(ts, kind, payload) VALUES (?, 'position_created', ?)",
-                (opened_ts, json.dumps({"position_id": position_id, "symbol": symbol})),
+                (opened_ts, json.dumps(created_payload, default=str)),
             )
 
     def update_position_status(
@@ -444,6 +456,8 @@ class CarryLedger:
             row = self.conn.execute("SELECT * FROM positions WHERE position_id=?", (position_id,)).fetchone()
             if row is None:
                 raise KeyError(f"unknown position_id {position_id}")
+            prev_status = str(row["status"])
+            prev_reason = str(row["close_reason"] or "")
             new_l = str(long_base_qty) if long_base_qty is not None else row["long_base_qty"]
             new_s = str(short_base_qty) if short_base_qty is not None else row["short_base_qty"]
             new_price_pnl = str(price_pnl_usd) if price_pnl_usd is not None else row["price_pnl_usd"]
@@ -473,7 +487,72 @@ class CarryLedger:
             )
             if status in ("CLOSING", "CLOSED"):
                 self._clear_exit_defer_in_tx(position_id, ts_s=ts_s)
-            if status == "CLOSED" and row["status"] != "CLOSED" and realized_pnl_usd is not None:
+            if prev_status == "OPENING" and status == "OPEN":
+                self.conn.execute(
+                    "INSERT INTO events(ts, kind, payload) VALUES (?, 'position_opened', ?)",
+                    (
+                        ts_s,
+                        json.dumps(
+                            {
+                                "position_id": position_id,
+                                "symbol": str(row["symbol"]),
+                                "long_venue": str(row["long_venue"]),
+                                "short_venue": str(row["short_venue"]),
+                                "long_base_qty": new_l,
+                                "short_base_qty": new_s,
+                                "entry_basis_bps": float(row["entry_basis_bps"]),
+                            }
+                        ),
+                    ),
+                )
+            elif (
+                status == "CLOSING"
+                and close_reason
+                and is_risk_close_reason(close_reason)
+                and (prev_status != "CLOSING" or close_reason != prev_reason)
+            ):
+                self.conn.execute(
+                    "INSERT INTO events(ts, kind, payload) VALUES (?, 'position_risk_closing', ?)",
+                    (
+                        ts_s,
+                        json.dumps(
+                            {
+                                "position_id": position_id,
+                                "symbol": str(row["symbol"]),
+                                "long_venue": str(row["long_venue"]),
+                                "short_venue": str(row["short_venue"]),
+                                "close_reason": close_reason,
+                                "prev_status": prev_status,
+                                "long_base_qty": new_l,
+                                "short_base_qty": new_s,
+                            }
+                        ),
+                    ),
+                )
+            if status == "CLOSED" and prev_status != "CLOSED":
+                self.conn.execute(
+                    "INSERT INTO events(ts, kind, payload) VALUES (?, 'position_closed', ?)",
+                    (
+                        ts_s,
+                        json.dumps(
+                            {
+                                "position_id": position_id,
+                                "symbol": str(row["symbol"]),
+                                "long_venue": str(row["long_venue"]),
+                                "short_venue": str(row["short_venue"]),
+                                "prev_status": prev_status,
+                                "opened_ts": int(row["opened_ts"]),
+                                "closed_ts": closed_ts,
+                                "close_reason": close_reason or row["close_reason"],
+                                "price_pnl_usd": new_price_pnl,
+                                "funding_pnl_usd": new_funding_pnl,
+                                "fee_usd": new_fee,
+                                "realized_pnl_usd": new_pnl,
+                            }
+                        ),
+                    ),
+                )
+            if status == "CLOSED" and prev_status != "CLOSED" and realized_pnl_usd is not None:
                 day = _utc_day(ts_s)
                 cur = self.conn.execute("SELECT realized_pnl_usd, consecutive_unhedged FROM daily_stats WHERE utc_day=?", (day,)).fetchone()
                 prev_pnl = Decimal(cur["realized_pnl_usd"]) if cur else Decimal("0")

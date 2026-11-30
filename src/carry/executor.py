@@ -8,8 +8,9 @@ from typing import Mapping, Protocol
 import uuid
 
 from .config import CarryPolicy, CarryRiskPolicy, CarryRuntimePolicy, DEX_VENUES
+from .funding_feed import LegMarketInfo
 from .ledger import CarryLedger, close_reason_priority, is_risk_close_reason, is_sliced_risk_close_reason
-from .signal import EntryCandidate, InstrumentSpec, align_leg_quantities
+from .signal import EntryCandidate, InstrumentSpec, align_leg_quantities, check_entry_oi_gates
 
 
 @dataclass(frozen=True)
@@ -71,24 +72,32 @@ class PaperVenueGateway:
         self.specs: dict[str, InstrumentSpec] = {}
         self.mids: dict[str, Decimal] = {}
         self.quotes: dict[str, tuple[Decimal, Decimal]] = {}
+        self._evicted_quotes: set[str] = set()
 
     def register_spec(self, spec: InstrumentSpec, mid: Decimal | None = None) -> None:
         self.specs[spec.instrument_id] = spec
         if mid is not None:
             self.mids[spec.instrument_id] = mid
 
-    def seed_quote(self, instrument_id: str, bid: Decimal, ask: Decimal) -> None:
-        if instrument_id not in self.quotes and bid > 0 and ask >= bid:
-            self.quotes[instrument_id] = (bid, ask)
-            self.mids.setdefault(instrument_id, Decimal("0.5") * (bid + ask))
-
     def evict_quote(self, instrument_id: str) -> None:
         self.quotes.pop(instrument_id, None)
         self.mids.pop(instrument_id, None)
+        self._evicted_quotes.add(instrument_id)
+
+    def seed_quote(self, instrument_id: str, bid: Decimal, ask: Decimal) -> None:
+        if (
+            instrument_id not in self.quotes
+            and instrument_id not in self._evicted_quotes
+            and bid > 0
+            and ask >= bid
+        ):
+            self.quotes[instrument_id] = (bid, ask)
+            self.mids.setdefault(instrument_id, Decimal("0.5") * (bid + ask))
 
     def update_quote(self, instrument_id: str, bid: Decimal, ask: Decimal) -> list[str]:
         if bid <= 0 or ask < bid:
             return []
+        self._evicted_quotes.discard(instrument_id)
         self.quotes[instrument_id] = (bid, ask)
         self.mids[instrument_id] = Decimal("0.5") * (bid + ask)
         if not self.use_realistic_bbo:
@@ -142,7 +151,7 @@ class PaperVenueGateway:
         vid = f"PAPER-{uuid.uuid4().hex[:10]}"
         if ioc:
             if self.use_realistic_bbo:
-                quote = self.quotes.get(instrument_id)
+                quote = None if instrument_id in self._evicted_quotes else self.quotes.get(instrument_id)
                 if quote is not None:
                     bid, ask = quote
                     can_fill = (price >= ask and ask > 0) if side == "BUY" else (price <= bid and bid > 0)
@@ -199,11 +208,21 @@ class PaperVenueGateway:
     ) -> OrderAck:
         base_qty = self._base_qty(instrument_id, qty_contracts)
         vid = f"PAPER-{uuid.uuid4().hex[:10]}"
-        if self.use_realistic_bbo and instrument_id in self.quotes:
+        px: Decimal | None
+        if self.use_realistic_bbo and instrument_id in self._evicted_quotes:
+            px = None
+        elif self.use_realistic_bbo and instrument_id in self.quotes:
             bid, ask = self.quotes[instrument_id]
             px = ask if side == "BUY" else bid
         else:
             px = self.mids.get(instrument_id, Decimal("1"))
+        if px is None or px <= 0:
+            self.orders[client_order_id] = {
+                "venue_order_id": vid, "instrument_id": instrument_id, "side": side, "post_only": False,
+                "base_qty": base_qty, "filled_base_qty": Decimal("0"), "price": None,
+                "avg_fill_price": None, "status": "REJECTED",
+            }
+            return OrderAck(client_order_id, vid, "REJECTED", Decimal("0"), None, reason="quote_evicted")
         self.orders[client_order_id] = {
             "venue_order_id": vid, "instrument_id": instrument_id, "side": side, "post_only": False,
             "base_qty": base_qty, "filled_base_qty": base_qty, "price": px,
@@ -1004,6 +1023,9 @@ class CarryExecutionController:
             return None, "missing_instrument_spec"
         if spec_l.close_only or spec_s.close_only:
             return None, "close_only_contract"
+        oi_gate_err = check_entry_oi_gates(candidate.long_leg, candidate.short_leg, self.policy)
+        if oi_gate_err is not None:
+            return None, oi_gate_err
 
         mid = Decimal(str(0.5 * (candidate.long_leg.mid + candidate.short_leg.mid)))
         aligned_full, err = align_leg_quantities(
@@ -1016,6 +1038,26 @@ class CarryExecutionController:
             return None, err
 
         pos_id = f"{candidate.symbol}-{ts}-{uuid.uuid4().hex[:6]}"
+        rate_l = (
+            candidate.long_leg.current_rate_bps_h
+            if candidate.long_leg.current_rate_bps_h is not None
+            else candidate.long_leg.r8_bps_h
+        )
+        rate_s = (
+            candidate.short_leg.current_rate_bps_h
+            if candidate.short_leg.current_rate_bps_h is not None
+            else candidate.short_leg.r8_bps_h
+        )
+        live_carry = (float(rate_s) - float(rate_l)) if (rate_l is not None and rate_s is not None) else None
+        entry_context = {
+            "signal_basis_bps": float(candidate.basis_bps),
+            "c8_bps_h": float(candidate.carry_8h_bps_h),
+            "c24_bps_h": float(candidate.carry_24h_bps_h),
+            "live_carry_bps_h": live_carry,
+            "rt_cost_bps": float(candidate.rt_cost_bps),
+            "net_score_bps_h": float(candidate.net_score_bps_h),
+            "route_cat": candidate.route_cat,
+        }
         self.ledger.create_position(
             position_id=pos_id,
             symbol=candidate.symbol,
@@ -1028,6 +1070,7 @@ class CarryExecutionController:
             entry_s=candidate.short_leg.mid,
             entry_basis_bps=candidate.basis_bps,
             target_base_qty=min(aligned_full.long_base_qty, aligned_full.short_base_qty),
+            entry_context=entry_context,
         )
         ok, slice_err = self._submit_next_slice(
             position_id=pos_id,
@@ -1860,6 +1903,7 @@ class CarryExecutionController:
         mids: Mapping[str, float],
         now_s: int,
         only_position_id: str | None = None,
+        snapshot: Mapping[str, Mapping[str, LegMarketInfo]] | None = None,
     ) -> list[str]:
         """Submit the next $50 slice for OPENING or CLOSING positions that have no in-flight orders."""
         if self._stopping or self.ledger.is_reconcile_halted()[0]:
@@ -1938,6 +1982,28 @@ class CarryExecutionController:
                         self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)
                         self._slice_attempts.pop(pid, None)
                     continue
+                if snapshot is not None:
+                    sym_snap = snapshot.get(str(pos["symbol"]), {})
+                    oi_gate_err = check_entry_oi_gates(
+                        sym_snap.get(str(pos["long_venue"])),
+                        sym_snap.get(str(pos["short_venue"])),
+                        self.policy,
+                    )
+                    if oi_gate_err is not None:
+                        if cur_l <= Decimal("0") and cur_s <= Decimal("0"):
+                            self.ledger.update_position_status(
+                                pid,
+                                status="CLOSED",
+                                ts_s=now_s,
+                                long_base_qty=Decimal("0"),
+                                short_base_qty=Decimal("0"),
+                                close_reason=f"entry_aborted:{oi_gate_err}",
+                            )
+                            self._slice_attempts.pop(pid, None)
+                        elif cur_l > Decimal("0") and cur_s > Decimal("0") and not self._is_position_imbalanced(pos, spec_l, spec_s):
+                            self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)
+                            self._slice_attempts.pop(pid, None)
+                        continue
                 rem = Decimal(str(pos["target_base_qty"])) - min(cur_l, cur_s)
                 if rem <= Decimal("0"):
                     self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)

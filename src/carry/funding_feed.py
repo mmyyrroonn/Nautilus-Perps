@@ -1,16 +1,16 @@
-"""Read-only public REST slow-layer aggregator for HL, Lighter, OKX, Bybit, Bitget, and Binance."""
+"""Read-only public REST slow-layer aggregator for HL, Lighter, OKX, Bybit, Bitget, Binance, and Gate.io."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import inspect
 import json
 import math
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -97,6 +97,22 @@ def _opt_nonneg_float(val: Any) -> float | None:
     return 0.0 if v == 0.0 else v
 
 
+def _opt_nonneg_decimal(val: Any) -> Decimal | None:
+    if val is None or isinstance(val, bool) or not isinstance(val, (str, int, float, Decimal)):
+        return None
+    if isinstance(val, str):
+        val = val.strip()
+        if not val:
+            return None
+    try:
+        dec = val if isinstance(val, Decimal) else Decimal(str(val))
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    return Decimal("0") if dec == 0 else dec
+
+
 def _parse_okx_funding_row(row: Any) -> tuple[float | None, int | None, int | None]:
     """Extract (raw_funding_rate, interval_h, next_settle_ts) from an OKX funding-rate item."""
     if not isinstance(row, dict):
@@ -146,6 +162,8 @@ class LegMarketInfo:
     fetched_ts: int
     market_id: int | None = None
     oi_usd: float | None = None
+    at_oi_cap: bool = False
+    oi_cap_unknown: bool = False
 
     @property
     def mid(self) -> float:
@@ -172,14 +190,44 @@ def next_hourly_settle_ts(now_s: int, interval_h: int) -> int:
     return ((int(now_s) // step) + 1) * step
 
 
+def parse_hl_oi_cap_symbols(payload: Any, *, is_xyz: bool = False) -> frozenset[str] | None:
+    """Parse HL perpsAtOpenInterestCap list into uppercase symbols, or None if malformed."""
+    if not isinstance(payload, list):
+        return None
+    out: set[str] = set()
+    for coin in payload:
+        if not isinstance(coin, str):
+            return None
+        c = coin.strip()
+        if not c or any(ch.isspace() for ch in c):
+            return None
+        if ":" in c:
+            prefix, rest = c.split(":", 1)
+            if is_xyz and prefix.lower() == "xyz" and rest:
+                out.add(rest.upper())
+            continue
+        out.add(c.upper())
+    return frozenset(out)
+
+
 def parse_hl_meta_and_ctxs(
-    payload: Any, *, is_xyz: bool = False, now_s: int = 0
+    payload: Any,
+    *,
+    is_xyz: bool = False,
+    now_s: int = 0,
+    oi_cap_coins: Collection[str] | None = None,
+    oi_cap_unknown: bool = False,
 ) -> dict[str, LegMarketInfo]:
     """Normalize HL metaAndAssetCtxs response (sign: + = longs pay shorts)."""
     if not isinstance(payload, list) or len(payload) < 2:
         return {}
     universe = payload[0].get("universe", [])
     ctxs = payload[1]
+    capped_syms = (
+        parse_hl_oi_cap_symbols(list(oi_cap_coins), is_xyz=is_xyz) or frozenset()
+        if oi_cap_coins is not None
+        else frozenset()
+    )
     out: dict[str, LegMarketInfo] = {}
     nxt = next_hourly_settle_ts(now_s, 1) if now_s > 0 else 0
     for meta, ctx in zip(universe, ctxs):
@@ -220,6 +268,8 @@ def parse_hl_meta_and_ctxs(
             vol1h_usd=None,
             fetched_ts=now_s,
             oi_usd=oi_usd,
+            at_oi_cap=(sym in capped_syms),
+            oi_cap_unknown=bool(oi_cap_unknown),
         )
     return out
 
@@ -251,6 +301,13 @@ def parse_lighter_snapshots(
         # Lighter open_interest_usd is two-sided (long + short = 2x notional); derive one-sided USD OI from open_interest * mark.
         oi_base = _opt_nonneg_float(d.get("open_interest"))
         oi_usd = _opt_nonneg_float(oi_base * mark) if oi_base is not None else None
+        # Lighter open_interest is single-sided base tokens while open_interest_limit is two-sided (2x).
+        oi_base_dec = _opt_nonneg_decimal(d.get("open_interest"))
+        oi_limit_dec = _opt_nonneg_decimal(d.get("open_interest_limit"))
+        at_oi_cap = bool(
+            oi_limit_dec is not None
+            and (oi_limit_dec == 0 or (oi_base_dec is not None and Decimal("2") * oi_base_dec >= oi_limit_dec))
+        )
         out[sym] = LegMarketInfo(
             venue="LIGHTER",
             symbol=sym,
@@ -271,6 +328,7 @@ def parse_lighter_snapshots(
             fetched_ts=now_s,
             market_id=int(d["market_id"]),
             oi_usd=oi_usd,
+            at_oi_cap=at_oi_cap,
         )
     return out
 
@@ -766,6 +824,100 @@ def parse_binance_snapshots(
     return out
 
 
+def _validate_gate_public_list_resp(resp: Any, endpoint: str) -> list[Any]:
+    """Validate Gate.io v4 public REST endpoint returns a list payload."""
+    if not isinstance(resp, list):
+        raise ValueError(f"gate {endpoint} non-list response")
+    return resp
+
+
+def parse_gate_tickers(
+    contracts_payload: Any,
+    tickers_payload: Any,
+    *,
+    now_s: int = 0,
+    close_only_symbols: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, LegMarketInfo]:
+    """Normalize Gate.io USDT perpetual contracts + tickers with unilateral USD OI."""
+    from .gate_feed import _parse_optional_float, gate_instrument_id, parse_gate_contracts
+
+    contracts_map = parse_gate_contracts(contracts_payload)
+    if not contracts_map or not isinstance(tickers_payload, list):
+        return {}
+    close_only_allow = {str(s).strip().upper() for s in close_only_symbols}
+
+    out: dict[str, LegMarketInfo] = {}
+    for r in tickers_payload:
+        if not isinstance(r, dict):
+            continue
+        raw_sym = str(r.get("contract") or "").strip().upper()
+        if raw_sym not in contracts_map:
+            continue
+        _spec, meta = contracts_map[raw_sym]
+        sym = str(meta["symbol"])
+        if meta.get("close_only") and sym.upper() not in close_only_allow and raw_sym not in close_only_allow:
+            continue
+        try:
+            mark = float(r.get("mark_price") or r.get("last") or 0.0)
+            bid = float(r.get("highest_bid") or mark or 0.0)
+            ask = float(r.get("lowest_ask") or mark or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if (
+            not math.isfinite(mark)
+            or not math.isfinite(bid)
+            or not math.isfinite(ask)
+            or mark <= 0.0
+            or bid <= 0.0
+            or ask < bid
+        ):
+            continue
+
+        iv = max(1, int(meta.get("fund_interval_h") or 8))
+        fr_val = _parse_optional_float(r.get("funding_rate"), nonneg=False)
+        if fr_val is None:
+            fr_val = meta.get("funding_rate")
+        rate_bps_h = (fr_val * 1e4 / max(1, iv)) if fr_val is not None else None
+
+        nxt_settle = meta.get("funding_next_apply")
+        if nxt_settle is None or int(nxt_settle) <= 0:
+            nxt_settle = next_hourly_settle_ts(now_s, iv) if now_s > 0 else 0
+
+        vol_raw = r.get("volume_24h_settle") if r.get("volume_24h_settle") not in (None, "") else r.get("volume_24h_quote")
+        vol24 = _opt_nonneg_float(vol_raw) or 0.0
+        asset_class = "RWA" if meta.get("is_rwa") else classify_asset(sym)
+
+        # Gate contracts[].position_size is unilateral long OI (contracts); tickers[].total_size is 2x (long + short).
+        qm = float(meta["quanto_multiplier"])
+        oi_contracts = meta.get("position_size")
+        if oi_contracts is None:
+            tot_contracts = _opt_nonneg_float(r.get("total_size"))
+            oi_contracts = (0.5 * tot_contracts) if tot_contracts is not None else None
+        oi_usd = _opt_nonneg_float(oi_contracts * qm * mark) if oi_contracts is not None else None
+
+        out[sym] = LegMarketInfo(
+            venue="GATE",
+            symbol=sym,
+            raw_symbol=raw_sym,
+            instrument_id=gate_instrument_id(raw_sym),
+            asset_class=asset_class,
+            interval_h=iv,
+            next_settle_ts=int(nxt_settle),
+            r8_bps_h=None,
+            r24_bps_h=None,
+            current_rate_bps_h=rate_bps_h,
+            mark_price=mark,
+            prev_1h_price=None,
+            bid=bid,
+            ask=ask,
+            vol24_usd=vol24,
+            vol1h_usd=None,
+            fetched_ts=now_s,
+            oi_usd=oi_usd,
+        )
+    return out
+
+
 def compute_trailing_rates(settle_events: list[tuple[int, float]], now_s: int, default_iv: int) -> tuple[float | None, float | None, int]:
     """Compute causal trailing 8h and 24h bps/h strictly from settlements <= now_s."""
     past = sorted((ts, val) for ts, val in settle_events if ts <= now_s)
@@ -799,6 +951,7 @@ class PublicCarryFeed:
         detail_max_workers: int = 4,
         max_binance_oi_refreshes_per_cycle: int = 60,
         binance_oi_ttl_secs: int = 300,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if environment not in ("mainnet", "testnet"):
             raise ValueError(f"unsupported environment: {environment!r}")
@@ -809,6 +962,7 @@ class PublicCarryFeed:
         self._lighter_base = LIGHTER_BASE if is_main else LIGHTER_TESTNET_BASE
         from .binance_public import BINANCE_REST_BASE, BINANCE_TESTNET_REST_BASE
         from .bitget_gateway import BITGET_REST_BASE
+        from .gate_feed import GATE_DECIMAL_HEADER, GATE_REST_BASE, GATE_TESTNET_REST_BASE
 
         self._bybit_base = BYBIT_BASE if is_main else BYBIT_TESTNET_BASE
         self._okx_base = OKX_BASE
@@ -816,7 +970,10 @@ class PublicCarryFeed:
         self._bitget_base = BITGET_REST_BASE
         self._bitget_headers: dict[str, str] | None = None if is_main else {"paptrading": "1"}
         self._binance_base = BINANCE_REST_BASE if is_main else BINANCE_TESTNET_REST_BASE
+        self._gate_base = GATE_REST_BASE if is_main else GATE_TESTNET_REST_BASE
+        self._gate_headers: dict[str, str] = dict(GATE_DECIMAL_HEADER)
         self._http = http_get
+        self._monotonic = monotonic
         self._http_accepts_headers = _callable_accepts_headers(http_get)
         self._max_detail_refreshes = max_detail_refreshes_per_cycle
         self._detail_max_workers = max(1, int(detail_max_workers))
@@ -847,10 +1004,14 @@ class PublicCarryFeed:
         self._last_binance_oi_attempt_ts: dict[str, int] = {}
         self._binance_cooldown_lock = threading.Lock()
         self._binance_cooldown_until_ts: int = 0
+        self._binance_poll_start_mono: float | None = None
+        self._gate_specs: dict[str, InstrumentSpec] = {}
+        self._gate_meta_lock = threading.Lock()
         self._detail_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._last_detail_attempt_ts: dict[str, int] = {}
         self._byb_explicit_iv_raw: set[str] = set()
         self._byb_explicit_nxt_raw: set[str] = set()
+        self._hl_oi_cap_cache: dict[str, frozenset[str]] = {}
         self.last_venue_errors: dict[str, str] = {}
 
     def bitget_instrument_specs(self) -> dict[str, InstrumentSpec]:
@@ -873,6 +1034,22 @@ class PublicCarryFeed:
                 }
             return dict(self._binance_specs)
 
+    def gate_instrument_specs(self) -> dict[str, InstrumentSpec]:
+        """Return cached Gate.io InstrumentSpec entries keyed by instrument_id."""
+        with self._gate_meta_lock:
+            return dict(self._gate_specs)
+
+    def stale_metadata_venues(self) -> dict[str, str]:
+        """Return mapping of venues currently paused due to stale/expired contract metadata."""
+        stale: dict[str, str] = {}
+        with self._bitget_meta_lock:
+            if self._bitget_entry_paused:
+                stale["BITGET"] = self._bitget_contracts_refresh_error or "contracts_metadata_expired"
+        with self._binance_meta_lock:
+            if self._binance_entry_paused:
+                stale["BINANCE"] = self._binance_exchange_info_refresh_error or "exchange_info_metadata_expired"
+        return stale
+
     def _request(
         self,
         url: str,
@@ -890,16 +1067,25 @@ class PublicCarryFeed:
                 return self._binance_cooldown_until_ts
             return None
 
+    def _binance_receipt_ts(self, now_s: int, poll_start_mono: float | None = None) -> int:
+        start_mono = self._binance_poll_start_mono if poll_start_mono is None else poll_start_mono
+        if start_mono is None:
+            return int(now_s)
+        elapsed = float(self._monotonic()) - float(start_mono)
+        return int(now_s) + max(0, int(math.ceil(elapsed)))
+
     def _record_binance_rate_limit(
         self,
         *,
         status_code: int | None,
         retry_after_secs: int,
         now_s: int,
+        poll_start_mono: float | None = None,
     ) -> int:
         floor_s = 300 if status_code == 418 else 120
         wait_s = max(int(retry_after_secs), floor_s)
-        until_ts = int(now_s) + wait_s
+        receipt_ts = self._binance_receipt_ts(now_s, poll_start_mono=poll_start_mono)
+        until_ts = receipt_ts + wait_s
         with self._binance_cooldown_lock:
             if until_ts > self._binance_cooldown_until_ts:
                 self._binance_cooldown_until_ts = until_ts
@@ -1103,6 +1289,11 @@ class PublicCarryFeed:
                 else:
                     nxt = next_hourly_settle_ts(leg.fetched_ts, max(1, int(iv)))
         elif leg.venue == "BITGET":
+            if leg.interval_h > 0:
+                iv = leg.interval_h
+            if leg.next_settle_ts > 0:
+                nxt = leg.next_settle_ts
+        elif leg.venue == "GATE":
             if leg.interval_h > 0:
                 iv = leg.interval_h
             if leg.next_settle_ts > 0:
@@ -1329,6 +1520,47 @@ class PublicCarryFeed:
                         else float(completed[-1][4])
                     )
 
+        elif leg.venue == "GATE":
+            live_iv = leg.interval_h
+            q = urllib.parse.quote(leg.raw_symbol, safe="")
+            fh_resp = _validate_gate_public_list_resp(
+                self._request(
+                    f"{self._gate_base}/funding_rate?contract={q}&limit=30",
+                    None,
+                    headers=self._gate_headers,
+                ),
+                "funding_rate",
+            )
+            for r in fh_resp:
+                if not isinstance(r, dict):
+                    continue
+                ts = ((int(r["t"]) + 60) // HOUR) * HOUR
+                settle_events.append((ts, float(r["r"]) * 1e4))
+            cd_resp = _validate_gate_public_list_resp(
+                self._request(
+                    f"{self._gate_base}/candlesticks?contract={q}&interval=1h&limit=3",
+                    None,
+                    headers=self._gate_headers,
+                ),
+                "candlesticks",
+            )
+            cd = sorted((r for r in cd_resp if isinstance(r, dict)), key=lambda r: int(r["t"]))
+            if cd:
+                last_c = cd[-1]
+                sum_v = _opt_nonneg_float(last_c.get("sum"))
+                if sum_v is not None:
+                    vol1h = sum_v
+                else:
+                    with self._gate_meta_lock:
+                        spec = self._gate_specs.get(leg.instrument_id)
+                    qm = float(spec.contract_multiplier) if spec is not None else 1.0
+                    v_raw = _opt_nonneg_float(last_c.get("v"))
+                    c_raw = _opt_nonneg_float(last_c.get("c"))
+                    if v_raw is not None and c_raw is not None:
+                        vol1h = v_raw * qm * c_raw
+                if len(cd) >= 2:
+                    prev_1h = float(cd[-2]["c"])
+
         r8, r24, iv = compute_trailing_rates(settle_events, now_s, live_iv or leg.interval_h)
         if live_iv is not None:
             iv = live_iv
@@ -1485,6 +1717,22 @@ class PublicCarryFeed:
                         oi_usd=_opt_nonneg_float(oi_base * cur_leg.mark_price),
                     )
 
+    def _fetch_hl_oi_cap(self, *, is_xyz: bool) -> frozenset[str] | None:
+        """Fetch Hyperliquid perpsAtOpenInterestCap with cache fallback; cold-cache failures return None."""
+        dex_key = "xyz" if is_xyz else ""
+        body: dict[str, Any] = {"type": "perpsAtOpenInterestCap"}
+        if is_xyz:
+            body["dex"] = "xyz"
+        try:
+            raw = self._request(self._hl_info_url, body)
+            parsed = parse_hl_oi_cap_symbols(raw, is_xyz=is_xyz)
+            if parsed is not None:
+                self._hl_oi_cap_cache[dex_key] = parsed
+                return parsed
+        except Exception:
+            pass
+        return self._hl_oi_cap_cache.get(dex_key)
+
     def poll_snapshot(
         self,
         *,
@@ -1495,6 +1743,26 @@ class PublicCarryFeed:
     ) -> dict[str, dict[str, LegMarketInfo]]:
         """Poll bulk snapshots across all configured venues and enrich active overlapping legs."""
         ts = int(time.time()) if now_s is None else now_s
+        prev_poll_start_mono = self._binance_poll_start_mono
+        self._binance_poll_start_mono = float(self._monotonic())
+        try:
+            return self._poll_snapshot_inner(
+                ts=ts,
+                priority_symbols=priority_symbols,
+                min_24h_vol_usd=min_24h_vol_usd,
+                include_details=include_details,
+            )
+        finally:
+            self._binance_poll_start_mono = prev_poll_start_mono
+
+    def _poll_snapshot_inner(
+        self,
+        *,
+        ts: int,
+        priority_symbols: set[str] | None,
+        min_24h_vol_usd: float,
+        include_details: bool,
+    ) -> dict[str, dict[str, LegMarketInfo]]:
         self._refresh_venue_metadata(ts)
         prio = {s.upper() for s in (priority_symbols or set())}
 
@@ -1510,17 +1778,31 @@ class PublicCarryFeed:
             hl_ok = False
             hl_errs: list[str] = []
             try:
-                _merge(parse_hl_meta_and_ctxs(self._request(self._hl_info_url, {"type": "metaAndAssetCtxs"}), is_xyz=False, now_s=ts))
+                hl_main_payload = self._request(self._hl_info_url, {"type": "metaAndAssetCtxs"})
+                hl_main_cap = self._fetch_hl_oi_cap(is_xyz=False)
+                _merge(
+                    parse_hl_meta_and_ctxs(
+                        hl_main_payload,
+                        is_xyz=False,
+                        now_s=ts,
+                        oi_cap_coins=hl_main_cap,
+                        oi_cap_unknown=(hl_main_cap is None),
+                    )
+                )
                 hl_ok = True
             except Exception as exc:
                 hl_errs.append(f"{type(exc).__name__}: {exc}")
             if self.environment == "mainnet":
                 try:
+                    hl_xyz_payload = self._request(self._hl_info_url, {"type": "metaAndAssetCtxs", "dex": "xyz"})
+                    hl_xyz_cap = self._fetch_hl_oi_cap(is_xyz=True)
                     _merge(
                         parse_hl_meta_and_ctxs(
-                            self._request(self._hl_info_url, {"type": "metaAndAssetCtxs", "dex": "xyz"}),
+                            hl_xyz_payload,
                             is_xyz=True,
                             now_s=ts,
+                            oi_cap_coins=hl_xyz_cap,
+                            oi_cap_unknown=(hl_xyz_cap is None),
                         )
                     )
                     hl_ok = True
@@ -1759,6 +2041,39 @@ class PublicCarryFeed:
                     venue_errors["BINANCE"] = str(exc)
                 except Exception as exc:
                     venue_errors["BINANCE"] = f"{type(exc).__name__}: {exc}"
+        if "GATE" in self.venues:
+            try:
+                from .gate_feed import parse_gate_contracts
+
+                gate_contracts = _validate_gate_public_list_resp(
+                    self._request(
+                        f"{self._gate_base}/contracts",
+                        None,
+                        headers=self._gate_headers,
+                    ),
+                    "contracts",
+                )
+                gate_tickers = _validate_gate_public_list_resp(
+                    self._request(
+                        f"{self._gate_base}/tickers",
+                        None,
+                        headers=self._gate_headers,
+                    ),
+                    "tickers",
+                )
+                parsed_gate = parse_gate_contracts(gate_contracts)
+                with self._gate_meta_lock:
+                    self._gate_specs = {spec.instrument_id: spec for spec, _ in parsed_gate.values()}
+                gate_legs = parse_gate_tickers(
+                    gate_contracts,
+                    gate_tickers,
+                    now_s=ts,
+                    close_only_symbols=prio,
+                )
+                _merge(gate_legs)
+                succeeded_venues.append("GATE")
+            except Exception as exc:
+                venue_errors["GATE"] = f"{type(exc).__name__}: {exc}"
 
         self.last_venue_errors = dict(venue_errors)
         if self.venues and not succeeded_venues:

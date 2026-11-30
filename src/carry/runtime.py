@@ -24,9 +24,10 @@ from .bitget_gateway import (
     BitgetVenueGateway,
     RoutingVenueGateway,
 )
-from .config import CarryPlan, CarryPolicy, ledger_domain_for_mode
+from .config import CarryPlan, CarryPolicy, ledger_domain_for_mode, validate_mode_venues
 from .executor import CarryExecutionController, OrderAck, PaperVenueGateway
 from .funding_feed import LegMarketInfo, PublicCarryFeed
+from .gate_feed import GatePublicQuoteFeed
 from .ledger import CarryLedger, LedgerOwnershipError
 from .recorder import CarryRecorder
 from .risk import BasisStopTracker, CarryInversionTracker, FastRiskEvaluator
@@ -290,18 +291,11 @@ def build_data_clients(plan: CarryPlan) -> list[tuple[str, Any, Any]]:
                     update_instruments_interval_mins=iv_mins,
                 ),
             ))
-        elif venue in ("BITGET", "BINANCE"):
+        elif venue in ("BITGET", "BINANCE", "GATE"):
             continue
         else:
             raise ValueError(f"unsupported venue {venue}")
     return clients
-
-
-def _validate_mode_venues(plan: CarryPlan, mode: str) -> None:
-    if "BINANCE" in plan.venues and mode in ("live", "readonly"):
-        raise ValueError(
-            f"BINANCE is only supported in paper mode (private execution/account reader not implemented); cannot start in mode={mode!r}"
-        )
 
 
 def _require_env(env: Mapping[str, str], keys: tuple[str, ...], venue: str) -> dict[str, str]:
@@ -313,8 +307,7 @@ def _require_env(env: Mapping[str, str], keys: tuple[str, ...], venue: str) -> d
 
 def build_execution_clients(plan: CarryPlan, *, environ: Mapping[str, str] | None = None) -> list[tuple[str, Any, Any]]:
     """Build native ExecutionClient configs for readonly / live modes with strict env resolution."""
-    if "BINANCE" in plan.venues:
-        raise ValueError("BINANCE private execution is not implemented; only paper mode is supported")
+    validate_mode_venues(plan.venues, "live")
     env = os.environ if environ is None else environ
     is_main = plan.environment == "mainnet"
     from nautilus_trader import model as nt_model
@@ -411,8 +404,9 @@ def _create_carry_strategy(
     bitget_quote_feed: BitgetPublicQuoteFeed | None = None,
     bitget_gateway: BitgetVenueGateway | None = None,
     binance_quote_feed: BinancePublicQuoteFeed | None = None,
+    gate_quote_feed: GatePublicQuoteFeed | None = None,
 ):
-    _validate_mode_venues(plan, mode)
+    validate_mode_venues(plan.venues, mode)
     from nautilus_trader.model import InstrumentId
     from nautilus_trader.trading import Strategy, StrategyConfig
 
@@ -425,6 +419,7 @@ def _create_carry_strategy(
             self.recorder = recorder
             self.has_bitget = "BITGET" in plan.venues
             self.has_binance = "BINANCE" in plan.venues
+            self.has_gate = "GATE" in plan.venues
             self.account_reader = (
                 account_reader
                 if account_reader is not None
@@ -463,6 +458,11 @@ def _create_carry_strategy(
                 if bitget_gateway is not None
                 else (BitgetVenueGateway(environment=plan.environment, environ=environ) if (self.has_bitget and mode == "live") else None)
             )
+            self.gate_quote_feed: GatePublicQuoteFeed | None = (
+                gate_quote_feed
+                if gate_quote_feed is not None
+                else (GatePublicQuoteFeed(environment=plan.environment) if self.has_gate else None)
+            )
             self.paper_gateway = PaperVenueGateway(fill_maker_immediately=False, use_realistic_bbo=True) if mode == "paper" else None
             if self.paper_gateway is not None:
                 self.gateway = self.paper_gateway
@@ -498,6 +498,11 @@ def _create_carry_strategy(
             self._slow_poll_stopped: bool = False
             self._pending_slow_result: _SlowPollResult | None = None
             self._last_slow_poll_error: str | None = None
+            self._consecutive_slow_poll_failures: int = 0
+            self._stale_meta_venues: set[str] = set()
+            self._notifier_snap_lock = threading.Lock()
+            self._notifier_snapshot_enabled: bool = False
+            self._notifier_market_snap: Mapping[str, Mapping[str, Mapping[str, Any]]] = MappingProxyType({})
             self._order_fill_fees_usd: dict[str, Decimal] = {}
             self._order_fee_invalid: set[str] = set()
             self._seen_fill_keys: set[tuple[str, str]] = set()
@@ -513,11 +518,15 @@ def _create_carry_strategy(
                 executor.shutdown(wait=(wait or not inflight), cancel_futures=True)
 
         def close_external_gateways(self, *, timeout: float = 2.0) -> None:
-            for attr in ("bitget_quote_feed", "binance_quote_feed", "bitget_gateway"):
-                comp = getattr(self, attr, None)
-                if comp is not None:
+            for ext in (
+                getattr(self, "bitget_quote_feed", None),
+                getattr(self, "binance_quote_feed", None),
+                getattr(self, "bitget_gateway", None),
+                getattr(self, "gate_quote_feed", None),
+            ):
+                if ext is not None:
                     try:
-                        comp.stop(timeout=timeout)
+                        ext.stop(timeout=timeout)
                     except Exception:
                         pass
 
@@ -617,7 +626,15 @@ def _create_carry_strategy(
             bitget_gw = getattr(self, "bitget_gateway", None)
             if bitget_gw is not None and self._can_trade():
                 bitget_gw.start()
-            if bitget_feed is not None or binance_feed is not None or bitget_gw is not None:
+            gate_feed = getattr(self, "gate_quote_feed", None)
+            if gate_feed is not None:
+                gate_feed.start()
+            if (
+                bitget_feed is not None
+                or binance_feed is not None
+                or bitget_gw is not None
+                or gate_feed is not None
+            ):
                 self.clock.set_timer(
                     "carry_external_drain",
                     timedelta(milliseconds=50),
@@ -655,11 +672,14 @@ def _create_carry_strategy(
                     self.log.info(msg)
 
         def _drain_external_events(self, _event: Any = None) -> None:
-            for attr in ("bitget_quote_feed", "binance_quote_feed"):
-                ext_feed = getattr(self, attr, None)
-                if ext_feed is not None:
-                    self._emit_queued_logs(ext_feed)
-                    for iid, bid, ask, ts_ns in ext_feed.drain_quotes():
+            for quote_feed in (
+                getattr(self, "bitget_quote_feed", None),
+                getattr(self, "binance_quote_feed", None),
+                getattr(self, "gate_quote_feed", None),
+            ):
+                if quote_feed is not None:
+                    self._emit_queued_logs(quote_feed)
+                    for iid, bid, ask, ts_ns in quote_feed.drain_quotes():
                         self._ingest_quote(iid, bid, ask, ts_ns)
 
             bitget_gw = getattr(self, "bitget_gateway", None)
@@ -774,11 +794,11 @@ def _create_carry_strategy(
             )
 
         def _evict_quote(self, iid: str) -> None:
+            self._quote_invalidated_ts.pop(iid, None)
             self.live_quotes.pop(iid, None)
             self.live_quote_ts.pop(iid, None)
             self.live_mids.pop(iid, None)
             self.live_mid_ts.pop(iid, None)
-            self._quote_invalidated_ts.pop(iid, None)
             if self.paper_gateway is not None:
                 self.paper_gateway.evict_quote(iid)
 
@@ -806,20 +826,31 @@ def _create_carry_strategy(
             self._prune_stale_quotes(now_s)
             for vmap in self.snapshot.values():
                 for v, leg in list(vmap.items()):
-                    q = self.live_quotes.get(leg.instrument_id)
-                    ts = self.live_quote_ts.get(leg.instrument_id, 0.0)
+                    iid = leg.instrument_id
+                    q = self.live_quotes.get(iid)
+                    ts = self.live_quote_ts.get(iid, 0.0)
                     if q is not None and (now_s - ts) <= stale_s:
                         vmap[v] = LegMarketInfo(**{**leg.__dict__, "bid": q[0], "ask": q[1]})
                     else:
                         rest_ts = min(float(now_s), float(leg.fetched_ts)) if leg.fetched_ts > 0 else float(now_s)
                         if (
-                            rest_ts >= self.live_mid_ts.get(leg.instrument_id, 0.0)
-                            and rest_ts > self._quote_invalidated_ts.get(leg.instrument_id, 0.0)
+                            not (math.isfinite(leg.bid) and math.isfinite(leg.ask))
+                            or leg.bid <= 0.0
+                            or leg.ask <= 0.0
+                            or leg.ask < leg.bid
                         ):
-                            self.live_mids[leg.instrument_id] = leg.mid
-                            self.live_mid_ts[leg.instrument_id] = rest_ts
+                            if rest_ts >= self.live_mid_ts.get(iid, 0.0):
+                                prev_inval = self._quote_invalidated_ts.get(iid, 0.0)
+                                self._evict_quote(iid)
+                                self._quote_invalidated_ts[iid] = max(rest_ts, prev_inval)
+                        elif (
+                            rest_ts >= self.live_mid_ts.get(iid, 0.0)
+                            and rest_ts > self._quote_invalidated_ts.get(iid, 0.0)
+                        ):
+                            self.live_mids[iid] = leg.mid
+                            self.live_mid_ts[iid] = rest_ts
                             if self.paper_gateway is not None:
-                                self.paper_gateway.seed_quote(leg.instrument_id, Decimal(str(leg.bid)), Decimal(str(leg.ask)))
+                                self.paper_gateway.seed_quote(iid, Decimal(str(leg.bid)), Decimal(str(leg.ask)))
 
         def _handle_order_event(self, event: Any) -> None:
             if not self._can_book_in_flight_orders():
@@ -959,15 +990,16 @@ def _create_carry_strategy(
                 if self.paper_gateway is not None and iid in self.live_mids:
                     self.paper_gateway.register_spec(spec, Decimal(str(self.live_mids[iid])))
             feed = getattr(self, "feed", None)
-            for specs_attr in ("bitget_instrument_specs", "binance_instrument_specs"):
-                specs_fn = getattr(feed, specs_attr, None)
-                if callable(specs_fn):
-                    ext_specs = specs_fn()
-                    if ext_specs:
-                        for iid, spec in ext_specs.items():
+            for spec_getter in ("bitget_instrument_specs", "binance_instrument_specs", "gate_instrument_specs"):
+                fn = getattr(feed, spec_getter, None)
+                if callable(fn):
+                    extra_specs = fn()
+                    if extra_specs:
+                        for iid, spec in extra_specs.items():
                             specs[iid] = spec
-                            if self.paper_gateway is not None and iid in self.live_mids:
-                                self.paper_gateway.register_spec(spec, Decimal(str(self.live_mids[iid])))
+                            if self.paper_gateway is not None:
+                                mid_dec = Decimal(str(self.live_mids[iid])) if iid in self.live_mids else None
+                                self.paper_gateway.register_spec(spec, mid_dec)
             return specs
 
         def _on_fast_risk_timer(self, _event: Any) -> None:
@@ -1001,20 +1033,26 @@ def _create_carry_strategy(
                         self.controller.emergency_close_position(
                             pid, specs=specs, reason=reason, now_s=now_s, live_mids=fresh_mids
                         )
+            if not self._shutdown_requested.is_set() and not self.controller.is_stopping:
+                self._consume_pending_slow_snapshot()
             if self._can_trade():
                 halted_now, _ = self.ledger.is_halted()
                 if not halted_now and not self._shutdown_requested.is_set() and not self.controller.is_stopping:
                     specs_now = self._specs_from_cache()
+                    fresh_mids_now = self._exec_fresh_mids(time.time())
+                    active_now = self.ledger.active_positions()
                     for pid, reason in dec.soft_close_positions:
-                        if pid in active and str(active[pid]["iid_long"]) in specs_now and str(active[pid]["iid_short"]) in specs_now:
+                        if pid in active_now and str(active_now[pid]["iid_long"]) in specs_now and str(active_now[pid]["iid_short"]) in specs_now:
                             self.controller.start_sliced_close(
-                                pid, specs=specs_now, quotes=self.live_quotes, mids=fresh_mids, reason=reason, now_s=now_s
+                                pid, specs=specs_now, quotes=self.live_quotes, mids=fresh_mids_now, reason=reason, now_s=now_s
                             )
                     self.controller.advance_pending_slices(
-                        specs=specs_now, quotes=self.live_quotes, mids=fresh_mids, now_s=now_s
+                        specs=specs_now,
+                        quotes=self.live_quotes,
+                        mids=fresh_mids_now,
+                        now_s=now_s,
+                        snapshot=self.snapshot or None,
                     )
-            if not self._shutdown_requested.is_set() and not self.controller.is_stopping:
-                self._consume_pending_slow_snapshot()
             if self._shutdown_requested.is_set():
                 self._drive_graceful_shutdown(now_s)
 
@@ -1107,6 +1145,22 @@ def _create_carry_strategy(
                 return False
             return True
 
+        def enable_notifier_snapshots(self, enabled: bool = True) -> None:
+            self._notifier_snapshot_enabled = bool(enabled)
+            if not enabled:
+                with self._notifier_snap_lock:
+                    self._notifier_market_snap = MappingProxyType({})
+
+        def notifier_market_snapshot(self) -> Mapping[str, Mapping[str, Mapping[str, Any]]]:
+            with self._notifier_snap_lock:
+                return self._notifier_market_snap
+
+        def _record_notifier_event_safe(self, kind: str, payload: dict[str, Any], ts_s: int) -> None:
+            try:
+                self.ledger.record_event(kind, payload, ts_s)
+            except Exception:
+                pass
+
         def _consume_pending_slow_snapshot(self) -> bool:
             with self._slow_poll_lock:
                 res = self._pending_slow_result
@@ -1115,7 +1169,13 @@ def _create_carry_strategy(
                 return False
             if res.error is not None:
                 self._last_slow_poll_error = res.error
+                self._consecutive_slow_poll_failures += 1
                 self.log.warning(f"[carry] slow poll failed: {res.error}")
+                self._record_notifier_event_safe(
+                    "slow_poll_failed",
+                    {"consecutive_failures": self._consecutive_slow_poll_failures, "error": str(res.error)[:240]},
+                    int(time.time()),
+                )
                 return False
             if res.snapshot is None:
                 return False
@@ -1124,8 +1184,33 @@ def _create_carry_strategy(
             if res.poll_ts_s <= 0 or (now_s - res.poll_ts_s) > max_slow_age_s:
                 age_s = now_s - res.poll_ts_s
                 self._last_slow_poll_error = f"stale_slow_snapshot:age={age_s}s"
+                self._consecutive_slow_poll_failures += 1
                 self.log.warning(f"[carry] discarding stale slow poll snapshot: age={age_s}s > {max_slow_age_s}s")
+                self._record_notifier_event_safe(
+                    "slow_poll_failed",
+                    {
+                        "consecutive_failures": self._consecutive_slow_poll_failures,
+                        "error": f"stale_slow_snapshot:age={age_s}s",
+                    },
+                    now_s,
+                )
                 return False
+            self._consecutive_slow_poll_failures = 0
+            stale_fn = getattr(self.feed, "stale_metadata_venues", None)
+            if callable(stale_fn):
+                try:
+                    stale_venues = stale_fn() or {}
+                except Exception:
+                    stale_venues = {}
+                for venue, reason in sorted(stale_venues.items()):
+                    if venue not in self._stale_meta_venues:
+                        self._stale_meta_venues.add(venue)
+                        self._record_notifier_event_safe(
+                            "venue_metadata_stale",
+                            {"venue": venue, "reason": str(reason)[:240], "entry_paused": True},
+                            now_s,
+                        )
+                self._stale_meta_venues &= set(stale_venues)
             if res.partial_errors:
                 summary = "; ".join(f"{v}={err}" for v, err in res.partial_errors)
                 self._last_slow_poll_error = f"partial_venue_failures:{summary}"
@@ -1200,6 +1285,31 @@ def _create_carry_strategy(
 
             # Overlay only fresh WS BBO quotes onto slow snapshot; stale quotes are evicted to REST
             self._overlay_fresh_quotes(time.time())
+            if self._notifier_snapshot_enabled:
+                notifier_snap = MappingProxyType(
+                    {
+                        sym: MappingProxyType(
+                            {
+                                v: MappingProxyType(
+                                    {
+                                        "bid": leg.bid,
+                                        "ask": leg.ask,
+                                        "mid": leg.mid,
+                                        "mark_price": leg.mark_price,
+                                        "r8_bps_h": leg.r8_bps_h,
+                                        "r24_bps_h": leg.r24_bps_h,
+                                        "current_rate_bps_h": leg.current_rate_bps_h,
+                                        "fetched_ts": leg.fetched_ts,
+                                    }
+                                )
+                                for v, leg in vmap.items()
+                            }
+                        )
+                        for sym, vmap in self.snapshot.items()
+                    }
+                )
+                with self._notifier_snap_lock:
+                    self._notifier_market_snap = notifier_snap
             self._record_active_funding_settlements(active, now_s)
 
             entry_snapshot = {
@@ -1223,6 +1333,7 @@ def _create_carry_strategy(
                 margin_guard_cooldown_hours=self.plan.risk.margin_guard_cooldown_hours,
             )
             base_excl = set(self.plan.excluded_symbols)
+            skip_reasons: dict[str, int] = {}
             strict_cands = evaluate_entry_candidates(
                 entry_snapshot,
                 open_symbols=open_syms,
@@ -1232,6 +1343,7 @@ def _create_carry_strategy(
                 risk=self.plan.risk,
                 now_s=now_s,
                 respect_capacity=False,
+                skip_reasons_out=skip_reasons,
             )
             watch_cands = evaluate_watch_candidates(
                 self.snapshot,
@@ -1247,6 +1359,7 @@ def _create_carry_strategy(
             to_sub, to_unsub = self.subs.reconcile(open_instrument_ids=open_iids, ranked_candidates=watch_cands, now_s=now_s)
             bitget_feed = getattr(self, "bitget_quote_feed", None)
             binance_feed = getattr(self, "binance_quote_feed", None)
+            gate_feed = getattr(self, "gate_quote_feed", None)
             for iid in to_sub:
                 if iid.endswith(".BITGET"):
                     if bitget_feed is not None:
@@ -1259,6 +1372,13 @@ def _create_carry_strategy(
                     if binance_feed is not None:
                         try:
                             binance_feed.subscribe(iid)
+                        except Exception:
+                            pass
+                    continue
+                if iid.endswith(".GATE"):
+                    if gate_feed is not None:
+                        try:
+                            gate_feed.subscribe(iid)
                         except Exception:
                             pass
                     continue
@@ -1282,6 +1402,13 @@ def _create_carry_strategy(
                         except Exception:
                             pass
                     continue
+                if iid.endswith(".GATE"):
+                    if gate_feed is not None:
+                        try:
+                            gate_feed.unsubscribe(iid)
+                        except Exception:
+                            pass
+                    continue
                 try:
                     self.unsubscribe_quotes(InstrumentId.from_str(iid))
                 except Exception:
@@ -1296,8 +1423,14 @@ def _create_carry_strategy(
                     subscribed_count=len(self.subs.active_instruments),
                 )
 
+            oi_skips = {
+                k: skip_reasons[k]
+                for k in ("dex_oi_cap", "dex_oi_cap_unavailable", "oi_missing", "low_oi")
+                if skip_reasons.get(k)
+            }
+            oi_suffix = f" oi_skip=({','.join(f'{k}:{v}' for k, v in oi_skips.items())})" if oi_skips else ""
             self.log.info(
-                f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)})"
+                f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)}){oi_suffix}"
             )
             if not self._can_trade():
                 return
@@ -1457,7 +1590,7 @@ def _live_exec_engine_config(mode: str):
 
 def build_live_node(plan: CarryPlan, *, mode: str, environ: Mapping[str, str] | None = None):
     """Build Nautilus LiveNode for paper (no exec clients) or readonly/live (with exec clients)."""
-    _validate_mode_venues(plan, mode)
+    validate_mode_venues(plan.venues, mode)
     from nautilus_trader.common import CacheConfig, Environment, LoggerConfig, LogLevel
     from nautilus_trader.live import LiveDataEngineConfig, LiveNode
     from nautilus_trader.model import TraderId
@@ -1507,8 +1640,15 @@ def build_live_node(plan: CarryPlan, *, mode: str, environ: Mapping[str, str] | 
         raise
 
 
-def run_node(plan: CarryPlan, *, mode: str, execute_live: bool = False, duration_secs: int | None = None) -> int:
-    _validate_mode_venues(plan, mode)
+def run_node(
+    plan: CarryPlan,
+    *,
+    mode: str,
+    execute_live: bool = False,
+    duration_secs: int | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    validate_mode_venues(plan.venues, mode)
     plan_domain = ledger_domain_for_mode(plan.mode)
     run_domain = ledger_domain_for_mode(mode)
     if plan_domain != run_domain:
@@ -1519,6 +1659,23 @@ def run_node(plan: CarryPlan, *, mode: str, execute_live: bool = False, duration
         raise ValueError("--mode live refuses to start without explicit --execute-live")
     dur = plan.runtime.duration_secs if duration_secs is None else duration_secs
     node, ledger, strategy = build_live_node(plan, mode=mode)
+    notifier = None
+    try:
+        from .notifier import CarryNotifier, load_email_config
+
+        email_cfg = load_email_config(environ, load_env=(environ is None))
+        if email_cfg.enabled:
+            if hasattr(strategy, "enable_notifier_snapshots"):
+                strategy.enable_notifier_snapshots(True)
+            notifier = CarryNotifier(
+                state_path=plan.state_path,
+                config=email_cfg,
+                plan=plan,
+                market_snapshot_provider=getattr(strategy, "notifier_market_snapshot", None),
+            )
+            notifier.start()
+    except Exception:
+        notifier = None
     handle = node.handle()
     timer = None
     hard_timer = None
@@ -1633,5 +1790,15 @@ def run_node(plan: CarryPlan, *, mode: str, execute_live: bool = False, duration
                 strategy.recorder.close()
             except Exception:
                 pass
+        if notifier is not None:
+            try:
+                notifier.stop(timeout=3.0)
+            except Exception:
+                pass
+            if hasattr(strategy, "enable_notifier_snapshots"):
+                try:
+                    strategy.enable_notifier_snapshots(False)
+                except Exception:
+                    pass
         ledger.close()
     return 0

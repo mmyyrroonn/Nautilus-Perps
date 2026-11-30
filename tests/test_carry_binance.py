@@ -470,6 +470,8 @@ def test_binance_dynamic_intervals_trailing_rates_history_fallback_and_expired_m
             if (body or {}).get("dex") == "xyz":
                 return [{"universe": []}, []]
             rt = (body or {}).get("type")
+            if rt == "perpsAtOpenInterestCap":
+                return []
             if rt == "metaAndAssetCtxs":
                 return [
                     {"universe": [{"name": "GTC"}]},
@@ -508,7 +510,7 @@ def test_binance_dynamic_intervals_trailing_rates_history_fallback_and_expired_m
                 return {"symbol": "GTCUSDT", "openInterest": "500000", "time": now_s * 1000}
         raise AssertionError(f"unexpected url {url}")
 
-    feed = PublicCarryFeed(venues=("HL", "BINANCE"), http_get=fake_http)
+    feed = PublicCarryFeed(venues=("HL", "BINANCE"), http_get=fake_http, monotonic=lambda: 100.0)
     snap1 = feed.poll_snapshot(now_s=now_s)
     gtc1 = snap1["GTC"]["BINANCE"]
     # Omitted from fundingInfo -> inferred 4h from history and rescaled 0.0004*1e4/4 = 1.0 bps/h
@@ -1105,6 +1107,8 @@ def test_binance_removed_funding_info_override_expires_and_resolves_from_history
             if (body or {}).get("dex") == "xyz":
                 return [{"universe": []}, []]
             rt = (body or {}).get("type")
+            if rt == "perpsAtOpenInterestCap":
+                return []
             if rt == "metaAndAssetCtxs":
                 return [{"universe": [{"name": "SOL"}]}, [{"markPx": "100", "midPx": "100", "funding": "0.00001", "dayNtlVlm": "5000000"}]]
             if rt == "fundingHistory":
@@ -1136,7 +1140,7 @@ def test_binance_removed_funding_info_override_expires_and_resolves_from_history
             return {"symbol": "SOLUSDT", "openInterest": "1000"}
         raise AssertionError(f"unexpected url {url}")
 
-    feed = PublicCarryFeed(venues=("HL", "BINANCE"), http_get=fake_http)
+    feed = PublicCarryFeed(venues=("HL", "BINANCE"), http_get=fake_http, monotonic=lambda: 100.0)
     snap1 = feed.poll_snapshot(now_s=now_s)
     assert snap1["SOL"]["BINANCE"].interval_h == 1
     assert snap1["SOL"]["BINANCE"].current_rate_bps_h == pytest.approx(8.0)
@@ -1298,6 +1302,8 @@ def test_binance_http_418_retry_after_shared_cooldown_preserves_other_venues() -
             if (body or {}).get("dex") == "xyz":
                 return [{"universe": []}, []]
             rt = (body or {}).get("type")
+            if rt == "perpsAtOpenInterestCap":
+                return []
             if rt == "metaAndAssetCtxs":
                 return [{"universe": [{"name": "BTC"}]}, [{"markPx": "60000", "midPx": "60000", "funding": "0.0001", "dayNtlVlm": "50000000"}]]
             if rt == "fundingHistory":
@@ -1335,7 +1341,7 @@ def test_binance_http_418_retry_after_shared_cooldown_preserves_other_venues() -
                 return {"symbol": "BTCUSDT", "openInterest": "100000"}
         raise AssertionError(f"unexpected url {url}")
 
-    feed = PublicCarryFeed(venues=("HL", "BINANCE"), http_get=fake_http)
+    feed = PublicCarryFeed(venues=("HL", "BINANCE"), http_get=fake_http, monotonic=lambda: 100.0)
     snap1 = feed.poll_snapshot(now_s=now_s)
     assert "HL" in snap1["BTC"] and "BINANCE" in snap1["BTC"]
     assert snap1["BTC"]["BINANCE"].oi_usd is None
@@ -1407,3 +1413,368 @@ def test_binance_ws_stop_cancels_stalled_handshake_cleanly() -> None:
                 pass
         srv_sock.close()
         t.join(timeout=2.0)
+
+
+def test_binance_withdrawn_ask_blocks_emergency_close_market_buy_until_bbo_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path = tmp_path / "carry-paper-bn-em.toml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'mode = "paper"',
+                'environment = "mainnet"',
+                f'state_path = "{(tmp_path / "em_close.sqlite3").as_posix()}"',
+                'venues = ["HL", "BINANCE"]',
+                "[policy]",
+                'route_scope = "ALL"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    bn_plan = load_carry_plan(cfg_path)
+    now_s = 1_800_000_000
+    clock = [float(now_s + 2)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    led = CarryLedger(bn_plan.state_path, bn_plan.fingerprint(), ledger_domain="paper")
+    bn_ws = BinancePublicQuoteFeed(ws_url="ws://127.0.0.1:9")
+    strat = _create_carry_strategy(bn_plan, led, mode="paper", binance_quote_feed=bn_ws)
+    monkeypatch.setattr(
+        type(strat),
+        "log",
+        property(lambda _s: SimpleNamespace(info=lambda _m: None, warning=lambda _m: None, error=lambda _m: None, debug=lambda _m: None)),
+    )
+    try:
+        iid_hl = "BTC-USD-PERP.HYPERLIQUID"
+        iid_bn = "BTCUSDT-PERP.BINANCE"
+        spec_hl = InstrumentSpec(iid_hl, "HL", size_increment=D("0.001"), price_increment=D("0.1"))
+        spec_bn = InstrumentSpec(iid_bn, "BINANCE", size_increment=D("0.001"), price_increment=D("0.1"))
+        specs = {iid_hl: spec_hl, iid_bn: spec_bn}
+        assert strat.paper_gateway is not None
+        strat.paper_gateway.register_spec(spec_hl)
+        strat.paper_gateway.register_spec(spec_bn)
+
+        pid = "BTC-BN-EM-1"
+        qty = D("0.01")
+        led.create_position(
+            position_id=pid,
+            symbol="BTC",
+            long_venue="HL",
+            short_venue="BINANCE",
+            iid_long=iid_hl,
+            iid_short=iid_bn,
+            opened_ts=now_s - 600,
+            entry_l=60000.0,
+            entry_s=60000.0,
+            entry_basis_bps=0.0,
+            target_base_qty=qty,
+        )
+        led.update_position_status(pid, status="OPEN", ts_s=now_s - 600, long_base_qty=qty, short_base_qty=qty)
+
+        # Valid two-sided WS BBOs at T, then Binance ask withdraws (A="0") at T + 1
+        strat._ingest_quote(iid_hl, 59999.0, 60001.0, now_s * 1_000_000_000)
+        bn_ws._handle_public_message(
+            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "59999", "B": "10", "a": "60001", "A": "10", "E": now_s * 1000})
+        )
+        strat._drain_external_events()
+        assert strat.paper_gateway.quotes[iid_bn] == (D("59999"), D("60001"))
+
+        bn_ws._handle_public_message(
+            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "59999", "B": "10", "a": "60001", "A": "0", "E": (now_s + 1) * 1000})
+        )
+        strat._drain_external_events()
+        assert iid_bn not in strat.live_quotes
+        assert iid_bn not in strat.paper_gateway.quotes
+        assert iid_bn not in strat.paper_gateway.mids
+
+        # Emergency close: HL closes cleanly, evicted Binance ask REJECTS (0 filled) instead of synthetic fallback at Decimal("1")
+        strat.controller.emergency_close_position(
+            pid,
+            specs=specs,
+            reason="basis_stop_30m",
+            now_s=now_s + 2,
+            live_mids=strat.live_mids,
+        )
+        pos_closing = led.active_positions()[pid]
+        assert pos_closing["status"] == "CLOSING"
+        assert D(pos_closing["long_base_qty"]) == D("0")
+        assert D(pos_closing["short_base_qty"]) == qty
+        assert pid in strat.controller._active_emergency_closes
+
+        em_orders = [
+            dict(r)
+            for r in led.conn.execute(
+                "SELECT * FROM orders WHERE position_id=? ORDER BY created_ts ASC, rowid ASC",
+                (pid,),
+            ).fetchall()
+        ]
+        bn_rejected = [o for o in em_orders if o["role"] == "EMERGENCY_CLOSE_SHORT"]
+        assert len(bn_rejected) == 1
+        assert bn_rejected[0]["status"] == "REJECTED"
+        assert D(bn_rejected[0]["filled_base_qty"]) == D("0")
+        assert not any(
+            o["instrument_id"] == iid_bn and D(o["filled_base_qty"]) > D("0")
+            for o in strat.paper_gateway.orders.values()
+        )
+
+        # Restore valid Binance BBO past 2s backoff -> emergency close retries and fills at ask=60002
+        clock[0] = float(now_s + 5)
+        bn_ws._handle_public_message(
+            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "60000", "B": "10", "a": "60002", "A": "10", "E": (now_s + 5) * 1000})
+        )
+        strat._drain_external_events()
+        assert strat.live_quotes[iid_bn] == (60000.0, 60002.0)
+
+        strat.controller.poll_active_orders(live_mids=strat.live_mids, now_s=now_s + 5, live_quotes=strat.live_quotes)
+        assert pid not in led.active_positions()
+        assert pid not in strat.controller._active_emergency_closes
+        closed_row = dict(led.conn.execute("SELECT * FROM positions WHERE position_id=?", (pid,)).fetchone())
+        assert closed_row["status"] == "CLOSED"
+        assert D(closed_row["long_base_qty"]) == D("0") and D(closed_row["short_base_qty"]) == D("0")
+        bn_orders = [
+            dict(r)
+            for r in led.conn.execute(
+                "SELECT * FROM orders WHERE position_id=? AND role='EMERGENCY_CLOSE_SHORT' ORDER BY rowid ASC",
+                (pid,),
+            ).fetchall()
+        ]
+        assert [o["status"] for o in bn_orders] == ["REJECTED", "FILLED"]
+        assert D(bn_orders[1]["filled_base_qty"]) == qty
+        assert D(bn_orders[1]["price"]) == D("60002")
+    finally:
+        led.close()
+
+
+def test_binance_rest_zero_ask_evicts_previously_rest_seeded_quote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_path = tmp_path / "carry-paper-rest-evict.toml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'mode = "paper"',
+                'environment = "mainnet"',
+                f'state_path = "{(tmp_path / "rest_evict.sqlite3").as_posix()}"',
+                'venues = ["HL", "BINANCE"]',
+                "[policy]",
+                'route_scope = "ALL"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    bn_plan = load_carry_plan(cfg_path)
+    now_s = 1_800_000_000
+    clock = [float(now_s)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    ex_info = {
+        "symbols": [
+            {
+                "symbol": "BTCUSDT",
+                "contractType": "PERPETUAL",
+                "status": "TRADING",
+                "quoteAsset": "USDT",
+                "marginAsset": "USDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                ],
+            }
+        ]
+    }
+    t24 = [{"symbol": "BTCUSDT", "lastPrice": "100.0", "quoteVolume": "5000000"}]
+    pi = [{"symbol": "BTCUSDT", "markPrice": "100.0", "lastFundingRate": "0.0001"}]
+
+    led = CarryLedger(bn_plan.state_path, bn_plan.fingerprint(), ledger_domain="paper")
+    bn_ws = BinancePublicQuoteFeed(ws_url="ws://127.0.0.1:9")
+    strat = _create_carry_strategy(bn_plan, led, mode="paper", binance_quote_feed=bn_ws)
+    try:
+        iid = "BTCUSDT-PERP.BINANCE"
+        assert strat.paper_gateway is not None
+        spec_bn = InstrumentSpec(iid, "BINANCE", size_increment=D("0.001"), price_increment=D("0.1"))
+        strat.paper_gateway.register_spec(spec_bn)
+
+        # 1. Valid two-sided REST snapshot seeds PaperVenueGateway 99/101
+        bt_valid = [{"symbol": "BTCUSDT", "bidPrice": "99.0", "bidQty": "5", "askPrice": "101.0", "askQty": "4"}]
+        snap1 = parse_binance_snapshots(ex_info, t24, bt_valid, pi, [], now_s=now_s)
+        strat.snapshot = {"BTC": {"BINANCE": snap1["BTC"]}}
+        strat._overlay_fresh_quotes(clock[0])
+        assert strat.paper_gateway.quotes[iid] == (D("99.0"), D("101.0"))
+        assert strat.live_mids[iid] == 100.0
+
+        # 2. Newer REST snapshot reports askQty=0 -> must evict old 99/101 REST quote from strategy & PaperVenueGateway
+        clock[0] = float(now_s + 60)
+        bt_zero_ask = [{"symbol": "BTCUSDT", "bidPrice": "99.0", "bidQty": "5", "askPrice": "101.0", "askQty": "0"}]
+        snap2 = parse_binance_snapshots(ex_info, t24, bt_zero_ask, pi, [], now_s=now_s + 60)
+        assert snap2["BTC"].bid == 99.0 and snap2["BTC"].ask == 0.0
+        strat.snapshot = {"BTC": {"BINANCE": snap2["BTC"]}}
+        strat._overlay_fresh_quotes(clock[0])
+
+        assert iid not in strat.live_quotes
+        assert iid not in strat.live_mids
+        assert iid not in strat.live_mid_ts
+        assert iid not in strat.paper_gateway.quotes
+        assert iid not in strat.paper_gateway.mids
+
+        ioc_ack = strat.paper_gateway.submit_limit(
+            client_order_id="ioc-rest-evicted",
+            venue="BINANCE",
+            instrument_id=iid,
+            side="BUY",
+            qty_contracts=D("0.1"),
+            price=D("101.0"),
+            post_only=False,
+            ioc=True,
+            reduce_only=False,
+        )
+        assert ioc_ack.status == "CANCELED" and ioc_ack.reason == "ioc_unfilled"
+        assert ioc_ack.filled_base_qty == D("0")
+
+        mkt_ack = strat.paper_gateway.submit_market(
+            client_order_id="mkt-rest-evicted",
+            venue="BINANCE",
+            instrument_id=iid,
+            side="BUY",
+            qty_contracts=D("0.1"),
+            reduce_only=True,
+        )
+        assert mkt_ack.status == "REJECTED" and mkt_ack.reason == "quote_evicted"
+        assert mkt_ack.filled_base_qty == D("0")
+
+        # 3. Stale invalid REST snapshot cannot evict a newer valid WS quote
+        clock[0] = float(now_s + 62)
+        bn_ws._handle_public_message(
+            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "99.5", "B": "3", "a": "100.5", "A": "3", "E": (now_s + 62) * 1000})
+        )
+        strat._drain_external_events()
+        assert strat.paper_gateway.quotes[iid] == (D("99.5"), D("100.5"))
+    finally:
+        led.close()
+
+
+def test_binance_http_418_delayed_receipt_sets_cooldown_from_receipt_time() -> None:
+    now_s = 1_800_000_000
+    mono = [1000.0]
+    ex_info = {
+        "symbols": [
+            {
+                "symbol": "BTCUSDT",
+                "contractType": "PERPETUAL",
+                "status": "TRADING",
+                "quoteAsset": "USDT",
+                "marginAsset": "USDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                ],
+            }
+        ]
+    }
+    bn_urls: list[str] = []
+    ban_next_oi = [True]
+
+    def fake_http(url: str, body: dict | None = None):
+        if "hyperliquid.xyz" in url:
+            if (body or {}).get("dex") == "xyz":
+                return [{"universe": []}, []]
+            rt = (body or {}).get("type")
+            if rt == "perpsAtOpenInterestCap":
+                return []
+            if rt == "metaAndAssetCtxs":
+                return [{"universe": [{"name": "BTC"}]}, [{"markPx": "60000", "midPx": "60000", "funding": "0.0001", "dayNtlVlm": "50000000"}]]
+            if rt == "fundingHistory":
+                return [{"time": (now_s - HOUR) * 1000, "fundingRate": "0.0001"}]
+            return [{"t": (now_s - 2 * HOUR) * 1000, "c": "60000", "v": "10"}, {"t": (now_s - HOUR) * 1000, "c": "60000", "v": "10"}]
+        if "fapi.binance.com" in url:
+            bn_urls.append(url)
+            if "/fapi/v1/exchangeInfo" in url:
+                return ex_info
+            if "/fapi/v1/ticker/24hr" in url:
+                return [{"symbol": "BTCUSDT", "lastPrice": "60000", "quoteVolume": "90000000"}]
+            if "/fapi/v1/ticker/bookTicker" in url:
+                return [{"symbol": "BTCUSDT", "bidPrice": "59999", "bidQty": "2", "askPrice": "60001", "askQty": "2"}]
+            if "/fapi/v1/premiumIndex" in url:
+                return [{"symbol": "BTCUSDT", "markPrice": "60000", "lastFundingRate": "0.0001", "nextFundingTime": str((now_s + 3600) * 1000)}]
+            if "/fapi/v1/fundingInfo" in url:
+                return []
+            if "/fapi/v1/fundingRate" in url:
+                return [{"symbol": "BTCUSDT", "fundingTime": (now_s - 8 * HOUR) * 1000, "fundingRate": "0.0001"}]
+            if "/fapi/v1/klines" in url:
+                return [
+                    [(now_s - 2 * HOUR) * 1000, "60000", "60000", "60000", "60000", "10", (now_s - HOUR) * 1000 - 1, "600000"],
+                    [(now_s - HOUR) * 1000, "60000", "60000", "60000", "60000", "10", now_s * 1000 - 1, "600000"],
+                ]
+            if "/fapi/v1/openInterest" in url:
+                if ban_next_oi[0]:
+                    ban_next_oi[0] = False
+                    # Simulate 10s wall-clock elapsed inside poll before HTTP 418 arrives
+                    mono[0] += 10.0
+                    raise urllib.error.HTTPError(
+                        url,
+                        418,
+                        "I'm a teapot",
+                        {"Retry-After": "600"},
+                        io.BytesIO(b""),
+                    )
+                return {"symbol": "BTCUSDT", "openInterest": "100000"}
+        raise AssertionError(f"unexpected url {url}")
+
+    feed = PublicCarryFeed(venues=("HL", "BINANCE"), http_get=fake_http, monotonic=lambda: mono[0])
+    snap1 = feed.poll_snapshot(now_s=now_s)
+    assert "HL" in snap1["BTC"] and "BINANCE" in snap1["BTC"]
+
+    # At poll_start + 600s and +609s, cooldown anchored to receipt_ts (now_s + 10) must STILL block until now_s + 610
+    for delta in (600, 609):
+        mono[0] = 1000.0 + delta
+        bn_urls.clear()
+        snap_cd = feed.poll_snapshot(now_s=now_s + delta)
+        assert bn_urls == []
+        assert feed.last_venue_errors == {"BINANCE": f"rate_limit_cooldown_until:{now_s + 610}"}
+        assert "HL" in snap_cd["BTC"] and "BINANCE" not in snap_cd["BTC"]
+
+    # After receipt + 600s (now_s + 610), Binance resumes cleanly
+    mono[0] = 1610.0
+    bn_urls.clear()
+    snap_ok = feed.poll_snapshot(now_s=now_s + 610)
+    assert feed.last_venue_errors == {}
+    assert bn_urls != []
+    assert snap_ok["BTC"]["BINANCE"].oi_usd == pytest.approx(100_000.0 * 60000.0)
+
+
+def test_carry_paper_7v_config_and_baseline_fingerprints(capsys: pytest.CaptureFixture[str]) -> None:
+    cfg_7v = REPO_ROOT / "config" / "carry-paper-7v.toml"
+    plan_7v = load_carry_plan(cfg_7v)
+    assert plan_7v.venues == ("HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "BINANCE", "GATE")
+    assert plan_7v.mode == "paper"
+    assert plan_7v.environment == "mainnet"
+    assert plan_7v.state_path.name == "paper-7v.sqlite3"
+    assert plan_7v.runtime.record_dir is not None and plan_7v.runtime.record_dir.name == "tape-paper-7v"
+    assert plan_7v.policy.min_oi_usd == D("500000")
+    assert set(dict(plan_7v.policy.maker_fee_bps_by_venue)) == set(plan_7v.venues)
+    assert set(dict(plan_7v.policy.taker_fee_bps_by_venue)) == set(plan_7v.venues)
+
+    assert carry_cli_main(["--config", str(cfg_7v), "--dry-run"]) == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["action"] == "dry_run"
+    assert dry_out["plan"]["venues"] == ["HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "BINANCE", "GATE"]
+    assert dry_out["plan"]["policy"]["min_oi_usd"] == "500000"
+
+    if os.name != "nt":
+        paper_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+        live_plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
+        bg_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-bitget.toml")
+        assert (
+            replace(paper_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper.sqlite3")).fingerprint()
+            == "8a000727ac1d0ca2f466ac61c3237c20837bfe2557490b02cffa9542427b7481"
+        )
+        assert (
+            replace(live_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/live.sqlite3")).fingerprint()
+            == "d90851835399132a5d8631b0957970704301853e4c3b146ff5d4497eb274571c"
+        )
+        assert (
+            replace(bg_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper-bitget.sqlite3")).fingerprint()
+            == "f704411754bd2e38351f0611b30b37add00aadb1d84280ad3359072ccabc8a84"
+        )
