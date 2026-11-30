@@ -107,6 +107,11 @@ def _enabled_env(**extra: str) -> dict[str, str]:
     return base
 
 
+def _load_isolated_plan(name: str = "carry-paper.toml"):
+    plan = load_carry_plan(REPO_ROOT / "config" / name)
+    return replace(plan, runtime=replace(plan.runtime, record_dir=None))
+
+
 def test_env_parsing_m6_monitor_aliases_and_secret_hiding() -> None:
     placeholder_a = "-".join(("placeholder", "value", "alpha"))
     placeholder_b = "-".join(("placeholder", "value", "legacy"))
@@ -191,7 +196,7 @@ def test_silent_disable_when_unconfigured_or_disabled(tmp_path: Path) -> None:
 
 
 def test_idempotent_seq_cursor_across_restarts_and_mid_batch_failure(tmp_path: Path) -> None:
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     db_path = tmp_path / "cursor.sqlite3"
     cfg = load_email_config(_enabled_env(CARRY_EMAIL_ALERT_COOLDOWN_SECS="0"))
     sender1 = RecordingSender(cfg)
@@ -272,7 +277,7 @@ def test_idempotent_seq_cursor_across_restarts_and_mid_batch_failure(tmp_path: P
 
 
 def test_open_closed_and_zero_fill_abort_emails_via_controller(tmp_path: Path) -> None:
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     db_path = tmp_path / "exec_emails.sqlite3"
     led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
     gw = DelayedAsyncVenueGateway()
@@ -373,7 +378,7 @@ def test_open_closed_and_zero_fill_abort_emails_via_controller(tmp_path: Path) -
 
 
 def test_risk_alerts_and_anti_storm_throttling(tmp_path: Path) -> None:
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     db_path = tmp_path / "alerts.sqlite3"
     led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
     t0 = 1_800_000_000
@@ -440,7 +445,7 @@ def test_risk_alerts_and_anti_storm_throttling(tmp_path: Path) -> None:
 
 
 def test_daily_report_content_schedule_and_equity_rebalance_hints(tmp_path: Path) -> None:
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     rec_dir = tmp_path / "tape"
     rec = CarryRecorder(rec_dir)
     # Record a slow snapshot for standalone fallback verification
@@ -631,7 +636,7 @@ def test_smtp_timeout_auth_failure_isolation_and_credential_redaction(
         }
     )
     db_path = tmp_path / "err_iso.sqlite3"
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
     led.set_halt("HALTED_KILL", "daily_loss_kill", 1_800_000_000)
 
@@ -715,7 +720,7 @@ def test_send_test_email_cli_and_run_node_daemon_lifecycle(
     import src.carry.runtime as carry_runtime
 
     plan = replace(
-        load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml"),
+        _load_isolated_plan(),
         state_path=tmp_path / "run_node.sqlite3",
     )
     led = CarryLedger(plan.state_path, plan.fingerprint(), ledger_domain="paper")
@@ -781,7 +786,7 @@ def test_strategy_slow_poll_stale_meta_events_and_notifier_cli_once_daily(
     from src.carry.funding_feed import PublicCarryFeed
     from src.carry.runtime import _SlowPollResult, _create_carry_strategy
 
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-bitget.toml")
+    plan = _load_isolated_plan("carry-paper-bitget.toml")
     db_path = tmp_path / "strat_events.sqlite3"
     led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
     strat = _create_carry_strategy(plan, led, mode="paper")
@@ -853,7 +858,7 @@ def test_strategy_slow_poll_stale_meta_events_and_notifier_cli_once_daily(
 
 
 def test_shutdown_stop_performs_bounded_final_flush_and_preserves_pending_on_timeout(tmp_path: Path) -> None:
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     db_path = tmp_path / "flush_shutdown.sqlite3"
     led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
 
@@ -898,7 +903,7 @@ def test_shutdown_stop_performs_bounded_final_flush_and_preserves_pending_on_tim
 def test_daily_open_mtm_uses_opening_fill_vwaps_and_plan_fee_fallback(tmp_path: Path) -> None:
     from src.carry.review import load_review_report
 
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     db_path = tmp_path / "mtm_vwap.sqlite3"
     led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
     t0 = int(datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc).timestamp())
@@ -984,7 +989,7 @@ def test_daily_open_mtm_uses_opening_fill_vwaps_and_plan_fee_fallback(tmp_path: 
 
 
 def test_cross_process_state_lock_prevents_duplicate_delivery(tmp_path: Path) -> None:
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     db_path = tmp_path / "lock_dedup.sqlite3"
     led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
     led.record_event(
@@ -1050,7 +1055,7 @@ def test_cross_process_state_lock_prevents_duplicate_delivery(tmp_path: Path) ->
 def test_partial_smtp_refusal_retries_only_refused_recipient(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     db_path = tmp_path / "partial_refusal.sqlite3"
     led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
     led.record_event("hedge_fallback_unhedged", {"position_id": "P-PARTIAL", "target": "1", "filled": "0.2"}, 1_800_000_000)
@@ -1127,8 +1132,14 @@ def test_open_gzip_rollover_preserves_todays_complete_record(tmp_path: Path) -> 
         active_count=0,
         subscribed_count=0,
     )
-    # Keep today's gzip stream open & unclosed while reading sidecar snapshot
+    # Keep today's gzip stream open & unclosed while testing both pointer fast path and gzip fallback
     try:
+        assert (rec_dir / "latest_slow_snapshot.json").is_file()
+        snap_fast = _load_latest_recorded_market_snapshot(rec_dir, now_s=t_today + 30, max_age_secs=300)
+        assert snap_fast["_meta"]["ts"] == t_today
+        assert snap_fast["SOL"]["HL"]["bid"] == 110.0
+
+        (rec_dir / "latest_slow_snapshot.json").unlink()
         snap = _load_latest_recorded_market_snapshot(rec_dir, now_s=t_today + 30, max_age_secs=300)
         assert snap["_meta"]["ts"] == t_today
         assert snap["SOL"]["HL"]["bid"] == 110.0
@@ -1137,7 +1148,7 @@ def test_open_gzip_rollover_preserves_todays_complete_record(tmp_path: Path) -> 
 
 
 def test_stale_per_leg_quotes_rejected_in_alerts_and_daily_mtm(tmp_path: Path) -> None:
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     db_path = tmp_path / "stale_legs.sqlite3"
     led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
     now_s = int(datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc).timestamp())
@@ -1191,7 +1202,7 @@ def test_disabled_strategy_skips_snapshot_export_and_enabled_swaps_reference(tmp
     from types import MappingProxyType
     from src.carry.runtime import _create_carry_strategy
 
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     led = CarryLedger(tmp_path / "snap_gate.sqlite3", plan.fingerprint(), ledger_domain="paper")
     strat = _create_carry_strategy(plan, led, mode="paper")
     strat._specs_from_cache = lambda: {}
@@ -1218,7 +1229,7 @@ def test_disabled_strategy_skips_snapshot_export_and_enabled_swaps_reference(tmp
 def test_risk_headroom_and_approaching_alert_match_strategy_stored_entry_while_mtm_uses_vwap(
     tmp_path: Path,
 ) -> None:
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     db_path = tmp_path / "risk_anchor.sqlite3"
     led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
     t0 = int(datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc).timestamp())
@@ -1335,7 +1346,7 @@ def test_risk_headroom_and_approaching_alert_match_strategy_stored_entry_while_m
 def test_permanent_550_and_bounded_450_partial_refusal_do_not_block_later_critical_alerts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = _load_isolated_plan()
     db_path = tmp_path / "bounded_partial.sqlite3"
     led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
     led.record_event("hedge_fallback_unhedged", {"position_id": "P-1", "target": "1", "filled": "0.2"}, 1_800_000_000)
@@ -1435,3 +1446,69 @@ def test_permanent_550_and_bounded_450_partial_refusal_do_not_block_later_critic
     assert saved5["pending_recipients"] == {}
     assert "placeholder-not-a-secret" not in caplog.text
     led.close()
+
+
+def test_latest_snapshot_pointer_fast_path_and_stale_day_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import gzip
+    import os
+    import src.carry.notifier as carry_notifier
+
+    rec_dir = tmp_path / "tape"
+    rec_dir.mkdir()
+    now_s = int(datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+
+    # 1. Corrupt gzip is bypassed when latest_slow_snapshot.json is fresh and not older than gz
+    gz_today = rec_dir / "slow_snapshots_20261130.jsonl.gz"
+    gz_today.write_bytes(b"not-valid-gzip-bytes")
+    ptr = rec_dir / "latest_slow_snapshot.json"
+    ptr.write_text(
+        json.dumps(
+            {
+                "ts": now_s - 30,
+                "legs": [
+                    {"s": "BTC", "v": "HL", "b": 90000.0, "a": 90010.0, "mp": 90005.0},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(gz_today, (1_800_000_000, 1_800_000_000))
+    os.utime(ptr, (1_800_000_000, 1_800_000_000))
+
+    gzip_calls: list[Path] = []
+    real_gzip_open = gzip.open
+
+    def tracking_gzip_open(filename, *args, **kwargs):
+        gzip_calls.append(Path(filename))
+        return real_gzip_open(filename, *args, **kwargs)
+
+    monkeypatch.setattr(carry_notifier.gzip, "open", tracking_gzip_open)
+
+    snap_fresh = _load_latest_recorded_market_snapshot(rec_dir, now_s=now_s, max_age_secs=300)
+    assert snap_fresh["_meta"]["ts"] == now_s - 30
+    assert snap_fresh["BTC"]["HL"]["bid"] == 90000.0
+    assert gzip_calls == []
+
+    # 2. Stale pointer (mtime >= gz mtime) short-circuits to {} without decompressing gz
+    ptr.write_text(
+        json.dumps(
+            {
+                "ts": now_s - 3600,
+                "legs": [{"s": "BTC", "v": "HL", "b": 90000.0, "a": 90010.0, "mp": 90005.0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(ptr, (1_800_000_005, 1_800_000_005))
+    assert _load_latest_recorded_market_snapshot(rec_dir, now_s=now_s, max_age_secs=300) == {}
+    assert gzip_calls == []
+
+    # 3. Fallback path skips old-date YYYYMMDD .jsonl.gz files before opening them
+    gz_today.unlink()
+    ptr.unlink()
+    gz_old = rec_dir / "slow_snapshots_20200101.jsonl.gz"
+    gz_old.write_bytes(b"corrupt-should-never-open")
+    assert _load_latest_recorded_market_snapshot(rec_dir, now_s=now_s, max_age_secs=300) == {}
+    assert gzip_calls == []

@@ -17,6 +17,7 @@ from src.carry.funding_feed import (
     HOUR,
     LegMarketInfo,
     PublicCarryFeed,
+    parse_binance_snapshots,
     parse_bitget_tickers,
     parse_bybit_tickers,
     parse_gate_tickers,
@@ -68,6 +69,7 @@ def _make_leg(
         "OKX": f"{symbol}-USDT-SWAP.OKX",
         "BYBIT": f"{symbol}USDT-LINEAR.BYBIT",
         "BITGET": f"{symbol}USDT-PERP.BITGET",
+        "BINANCE": f"{symbol}USDT-PERP.BINANCE",
         "GATE": f"{symbol}_USDT-PERP.GATE",
     }
     return LegMarketInfo(
@@ -527,6 +529,177 @@ def test_bybit_bitget_gate_hl_lighter_predicted_and_premium_parsing() -> None:
     assert lt["BAD"].premium_bps is None
 
 
+def test_binance_predicted_rate_premium_and_detail_cache_rescaling() -> None:
+    now_s = 1_800_000_000
+
+    def _bn_contract(sym: str) -> dict[str, Any]:
+        return {
+            "symbol": f"{sym}USDT",
+            "contractType": "PERPETUAL",
+            "status": "TRADING",
+            "quoteAsset": "USDT",
+            "marginAsset": "USDT",
+            "baseAsset": sym,
+            "filters": [
+                {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                {"filterType": "LOT_SIZE", "stepSize": "0.01", "minQty": "0.01"},
+            ],
+        }
+
+    ex_info = {"symbols": [_bn_contract(s) for s in ("BTC", "ETH", "SOL", "LASTONLY", "ZERO", "BAD")]}
+    t24 = [
+        {"symbol": "BTCUSDT", "quoteVolume": "10000000", "lastPrice": "60000"},
+        {"symbol": "ETHUSDT", "quoteVolume": "8000000", "lastPrice": "3000"},
+        {"symbol": "SOLUSDT", "quoteVolume": "5000000", "lastPrice": "150"},
+        {"symbol": "LASTONLYUSDT", "quoteVolume": "2000000", "lastPrice": "10"},
+        {"symbol": "ZEROUSDT", "quoteVolume": "2000000", "lastPrice": "25"},
+        {"symbol": "BADUSDT", "quoteVolume": "2000000", "lastPrice": "5"},
+    ]
+    bt = [
+        {"symbol": f"{s}USDT", "bidPrice": "99.99", "bidQty": "10", "askPrice": "100.01", "askQty": "10"}
+        for s in ("BTC", "ETH", "SOL", "LASTONLY", "ZERO", "BAD")
+    ]
+    pi = [
+        {
+            "symbol": "BTCUSDT",
+            "markPrice": "60060",
+            "indexPrice": "60000",
+            "lastFundingRate": "0.0008",
+            "nextFundingTime": str((now_s + 2 * HOUR) * 1000),
+        },
+        {
+            "symbol": "ETHUSDT",
+            "markPrice": "2994",
+            "indexPrice": "3000",
+            "lastFundingRate": "-0.0004",
+            "nextFundingTime": str((now_s + 2 * HOUR) * 1000),
+        },
+        {
+            "symbol": "SOLUSDT",
+            "markPrice": "150.30",
+            "indexPrice": "150",
+            "lastFundingRate": "0.0002",
+            "nextFundingTime": str((now_s + HOUR) * 1000),
+        },
+        {
+            "symbol": "LASTONLYUSDT",
+            "indexPrice": "10",
+            "lastFundingRate": "-0.0",
+        },
+        {
+            "symbol": "ZEROUSDT",
+            "markPrice": "25.0",
+            "indexPrice": "0",
+            "lastFundingRate": "",
+        },
+        {
+            "symbol": "BADUSDT",
+            "markPrice": "5.0",
+            "indexPrice": "NaN",
+            "lastFundingRate": True,
+        },
+    ]
+    fi = [
+        {"symbol": "BTCUSDT", "fundingIntervalHours": 8},
+        {"symbol": "ETHUSDT", "fundingIntervalHours": 4},
+        {"symbol": "SOLUSDT", "fundingIntervalHours": 1},
+    ]
+
+    bn = parse_binance_snapshots(ex_info, t24, bt, pi, fi, now_s=now_s)
+    assert bn["BTC"].interval_h == 8
+    assert bn["BTC"].current_rate_bps_h == pytest.approx(1.0)
+    assert bn["BTC"].predicted_rate_bps_h == pytest.approx(1.0)
+    assert bn["BTC"].premium_bps == pytest.approx(10.0)
+
+    assert bn["ETH"].interval_h == 4
+    assert bn["ETH"].current_rate_bps_h == pytest.approx(-1.0)
+    assert bn["ETH"].predicted_rate_bps_h == pytest.approx(-1.0)
+    assert bn["ETH"].premium_bps == pytest.approx(-20.0)
+
+    assert bn["SOL"].interval_h == 1
+    assert bn["SOL"].predicted_rate_bps_h == pytest.approx(2.0)
+    assert bn["SOL"].premium_bps == pytest.approx(20.0)
+
+    # Missing markPrice (mark fell back to lastPrice) must NOT fake premium_bps.
+    assert bn["LASTONLY"].mark_price == pytest.approx(10.0)
+    assert bn["LASTONLY"].predicted_rate_bps_h == 0.0
+    assert bn["LASTONLY"].premium_bps is None
+
+    # Non-positive/invalid indexPrice or malformed lastFundingRate cleanly degrades to None.
+    assert bn["ZERO"].predicted_rate_bps_h is None
+    assert bn["ZERO"].premium_bps is None
+    assert bn["BAD"].predicted_rate_bps_h is None
+    assert bn["BAD"].premium_bps is None
+
+    # PublicCarryFeed detail cache rescaling + OI refresh preservation
+    bn_mark = ["100.20"]
+    bn_fr = ["0.0004"]
+
+    def fake_http(url: str, body: dict | None = None, **_kw):
+        if "hyperliquid.xyz" in url:
+            rt = (body or {}).get("type")
+            if rt == "metaAndAssetCtxs":
+                if (body or {}).get("dex") == "xyz":
+                    return [{"universe": []}, []]
+                return [
+                    {"universe": [{"name": "SOL"}]},
+                    [{"markPx": "100", "midPx": "100", "oraclePx": "100", "premium": "0.0", "funding": "0.0", "dayNtlVlm": "5000000"}],
+                ]
+            if rt == "perpsAtOpenInterestCap":
+                return []
+            if rt == "fundingHistory":
+                return [{"time": (now_s - HOUR) * 1000, "fundingRate": "0.0"}]
+            if rt == "candleSnapshot":
+                return [
+                    {"t": (now_s - 7200) * 1000, "c": "100", "v": "100"},
+                    {"t": (now_s - 3600) * 1000, "c": "100", "v": "100"},
+                ]
+        if "fapi.binance.com" in url:
+            if "/fapi/v1/exchangeInfo" in url:
+                return {"symbols": [_bn_contract("SOL")]}
+            if "/fapi/v1/ticker/24hr" in url:
+                return [{"symbol": "SOLUSDT", "quoteVolume": "5000000", "lastPrice": "100"}]
+            if "/fapi/v1/ticker/bookTicker" in url:
+                return [{"symbol": "SOLUSDT", "bidPrice": "99.98", "bidQty": "10", "askPrice": "100.02", "askQty": "10"}]
+            if "/fapi/v1/premiumIndex" in url:
+                return [{"symbol": "SOLUSDT", "markPrice": bn_mark[0], "indexPrice": "100.0", "lastFundingRate": bn_fr[0]}]
+            if "/fapi/v1/fundingInfo" in url:
+                return []  # omit SOLUSDT so history infers 4h
+            if "/fapi/v1/openInterest" in url:
+                return {"symbol": "SOLUSDT", "openInterest": "2500"}
+            if "/fapi/v1/fundingRate" in url:
+                return [
+                    {"fundingTime": str((now_s - k * 4 * HOUR) * 1000), "fundingRate": "0.0004"}
+                    for k in range(1, 5)
+                ]
+            if "/fapi/v1/klines" in url:
+                return [
+                    [str((now_s - 7200) * 1000), "100", "100", "100", "100", "100", str((now_s - 3600) * 1000), "10000"],
+                    [str((now_s - 3600) * 1000), "100", "100", "100", "100", "100", str(now_s * 1000), "10000"],
+                ]
+        return {}
+
+    feed = PublicCarryFeed(venues=("BINANCE", "HL"), http_get=fake_http)
+    snap1 = feed.poll_snapshot(now_s=now_s)
+    leg1 = snap1["SOL"]["BINANCE"]
+    assert leg1.interval_h == 4
+    assert leg1.current_rate_bps_h == pytest.approx(1.0)
+    assert leg1.predicted_rate_bps_h == pytest.approx(1.0)
+    assert leg1.premium_bps == pytest.approx(20.0)
+    assert leg1.oi_usd == pytest.approx(2500.0 * 100.20)
+
+    # Cached cycle rescales fresh lastFundingRate by cached 4h interval and preserves updated premium/OI.
+    bn_mark[0] = "100.35"
+    bn_fr[0] = "0.0008"
+    snap2 = feed.poll_snapshot(now_s=now_s + 60)
+    leg2 = snap2["SOL"]["BINANCE"]
+    assert leg2.interval_h == 4
+    assert leg2.current_rate_bps_h == pytest.approx(2.0)
+    assert leg2.predicted_rate_bps_h == pytest.approx(2.0)
+    assert leg2.premium_bps == pytest.approx(35.0)
+    assert leg2.oi_usd == pytest.approx(2500.0 * 100.35)
+
+
 def test_detail_cache_preserves_and_rescales_predicted_rate_and_premium() -> None:
     now_s = 1_800_000_000
     okx_next_fr = ["0.0006"]
@@ -655,6 +828,15 @@ def test_recorder_and_legacy_tape_decode_predicted_and_premium(tmp_path: Path) -
     assert decoded_rt["SOL"]["OKX"].predicted_rate_bps_h is None
     assert decoded_rt["SOL"]["OKX"].premium_bps is None
 
+    # Verify latest_slow_snapshot.json (PR #198) preserves pr/prem and omits None/non-finite fields.
+    latest_ptr = rec_dir / "latest_slow_snapshot.json"
+    assert latest_ptr.is_file()
+    latest_obj = json.loads(latest_ptr.read_text(encoding="utf-8"))
+    latest_by_v = {leg["v"]: leg for leg in latest_obj["legs"]}
+    assert latest_by_v["HL"]["pr"] == 0.0
+    assert latest_by_v["HL"]["prem"] == pytest.approx(-12.5)
+    assert "pr" not in latest_by_v["OKX"] and "prem" not in latest_by_v["OKX"]
+
     # Legacy tape without pr/prem + malformed values
     edge_row = {
         "ts": t0,
@@ -698,6 +880,11 @@ def test_predicted_funding_config_validation_and_fingerprint_invariance(tmp_path
             "df25a458172843194323fc36fd47c419499af385837d8c4bc0b401fd92b244e8",
             "c4ce39654987391d2d10cb642396afc6809cbcc77e5faa1bac8f4dd7078b565c",
         ),
+        "carry-paper-7v.toml": (
+            "paper-7v.sqlite3",
+            "cef74cd6680bc3730aed2ca1e1667b7d18ecdfacf9bb40edc06770985c34143a",
+            "e9cb229d64c59a4526d94e97ac7076f574859b9d5137796522ae75514235c219",
+        ),
         "carry-live.toml": (
             "live.sqlite3",
             "d90851835399132a5d8631b0957970704301853e4c3b146ff5d4497eb274571c",
@@ -714,8 +901,10 @@ def test_predicted_funding_config_validation_and_fingerprint_invariance(tmp_path
 
     base_text = (REPO_ROOT / "config" / "carry-paper.toml").read_text(encoding="utf-8")
     paper_base = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    text_7v = (REPO_ROOT / "config" / "carry-paper-7v.toml").read_text(encoding="utf-8")
+    plan_7v = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
 
-    # Explicit disabled defaults preserve identical fingerprints.
+    # Explicit disabled defaults preserve identical fingerprints (4v & 7v).
     for zero_val in ('"0"', '"0.00"', "0"):
         cfg_dis = tmp_path / "dis.toml"
         cfg_dis.write_text(
@@ -728,6 +917,18 @@ def test_predicted_funding_config_validation_and_fingerprint_invariance(tmp_path
         p_dis = load_carry_plan(cfg_dis)
         assert replace(p_dis, state_path=paper_base.state_path).fingerprint() == paper_base.fingerprint()
         assert replace(p_dis, state_path=paper_base.state_path).legacy_fingerprint() == paper_base.legacy_fingerprint()
+
+        cfg_7v_dis = tmp_path / "dis_7v.toml"
+        cfg_7v_dis.write_text(
+            text_7v.replace(
+                'min_24h_vol_usd = "500000"',
+                f'min_24h_vol_usd = "500000"\nmin_predicted_carry_bps_h = {zero_val}\nprefer_predicted_funding_rate = false',
+            ),
+            encoding="utf-8",
+        )
+        p_7v_dis = load_carry_plan(cfg_7v_dis)
+        assert replace(p_7v_dis, state_path=plan_7v.state_path).fingerprint() == plan_7v.fingerprint()
+        assert replace(p_7v_dis, state_path=plan_7v.state_path).legacy_fingerprint() == plan_7v.legacy_fingerprint()
 
     # Enabling either opt-in setting alters fingerprint.
     cfg_min = tmp_path / "en_min.toml"
