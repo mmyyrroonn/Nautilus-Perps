@@ -1011,20 +1011,26 @@ def _create_carry_strategy(
                         self.controller.emergency_close_position(
                             pid, specs=specs, reason=reason, now_s=now_s, live_mids=fresh_mids
                         )
+            if not self._shutdown_requested.is_set() and not self.controller.is_stopping:
+                self._consume_pending_slow_snapshot()
             if self._can_trade():
                 halted_now, _ = self.ledger.is_halted()
                 if not halted_now and not self._shutdown_requested.is_set() and not self.controller.is_stopping:
                     specs_now = self._specs_from_cache()
+                    fresh_mids_now = self._exec_fresh_mids(time.time())
+                    active_now = self.ledger.active_positions()
                     for pid, reason in dec.soft_close_positions:
-                        if pid in active and str(active[pid]["iid_long"]) in specs_now and str(active[pid]["iid_short"]) in specs_now:
+                        if pid in active_now and str(active_now[pid]["iid_long"]) in specs_now and str(active_now[pid]["iid_short"]) in specs_now:
                             self.controller.start_sliced_close(
-                                pid, specs=specs_now, quotes=self.live_quotes, mids=fresh_mids, reason=reason, now_s=now_s
+                                pid, specs=specs_now, quotes=self.live_quotes, mids=fresh_mids_now, reason=reason, now_s=now_s
                             )
                     self.controller.advance_pending_slices(
-                        specs=specs_now, quotes=self.live_quotes, mids=fresh_mids, now_s=now_s
+                        specs=specs_now,
+                        quotes=self.live_quotes,
+                        mids=fresh_mids_now,
+                        now_s=now_s,
+                        snapshot=self.snapshot or None,
                     )
-            if not self._shutdown_requested.is_set() and not self.controller.is_stopping:
-                self._consume_pending_slow_snapshot()
             if self._shutdown_requested.is_set():
                 self._drive_graceful_shutdown(now_s)
 
@@ -1305,6 +1311,7 @@ def _create_carry_strategy(
                 margin_guard_cooldown_hours=self.plan.risk.margin_guard_cooldown_hours,
             )
             base_excl = set(self.plan.excluded_symbols)
+            skip_reasons: dict[str, int] = {}
             strict_cands = evaluate_entry_candidates(
                 entry_snapshot,
                 open_symbols=open_syms,
@@ -1314,6 +1321,7 @@ def _create_carry_strategy(
                 risk=self.plan.risk,
                 now_s=now_s,
                 respect_capacity=False,
+                skip_reasons_out=skip_reasons,
             )
             watch_cands = evaluate_watch_candidates(
                 self.snapshot,
@@ -1378,8 +1386,14 @@ def _create_carry_strategy(
                     subscribed_count=len(self.subs.active_instruments),
                 )
 
+            oi_skips = {
+                k: skip_reasons[k]
+                for k in ("dex_oi_cap", "dex_oi_cap_unavailable", "oi_missing", "low_oi")
+                if skip_reasons.get(k)
+            }
+            oi_suffix = f" oi_skip=({','.join(f'{k}:{v}' for k, v in oi_skips.items())})" if oi_skips else ""
             self.log.info(
-                f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)})"
+                f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)}){oi_suffix}"
             )
             if not self._can_trade():
                 return

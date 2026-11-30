@@ -76,6 +76,7 @@ class CarryPolicy:
     taker_fast_entry_basis_bps: Decimal = Decimal("20")
     max_entry_basis_bps: Decimal = Decimal("60")
     min_24h_vol_usd: Decimal = Decimal("500000")
+    min_oi_usd: Decimal = Decimal("0")
     max_leg_spread_bps: Decimal = Decimal("25")
     max_price_ratio_deviation: Decimal = Decimal("0.05")
     max_1h_split_divergence: Decimal = Decimal("0.15")
@@ -202,6 +203,8 @@ class CarryPlan:
         doc["runtime"].pop("bbo_record_interval_secs", None)
         doc["runtime"].pop("watch_fill_min_carry_bps_h", None)
         # Preserve legacy fingerprint hashes when PR2 remediation features remain at disabled defaults.
+        if self.policy.min_oi_usd == Decimal("0"):
+            doc["policy"].pop("min_oi_usd", None)
         if not self.policy.cex_exit_defer_dual_leg_net:
             doc["policy"].pop("cex_exit_defer_dual_leg_net", None)
         if self.risk.soft_margin_guard_pct == Decimal("0"):
@@ -298,7 +301,7 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         {
             "route_scope", "asset_classes", "entry_carry_bps_h", "exit_carry_8h_bps_h",
             "min_hold_h", "min_entry_basis_bps", "min_exec_basis_bps", "taker_fast_entry_basis_bps",
-            "max_entry_basis_bps", "min_24h_vol_usd",
+            "max_entry_basis_bps", "min_24h_vol_usd", "min_oi_usd",
             "max_leg_spread_bps", "max_price_ratio_deviation", "max_1h_split_divergence",
             "cex_entry_blackout_before_settle_mins", "cex_exit_defer_before_settle_mins",
             "cex_exit_defer_dual_leg_net",
@@ -377,6 +380,7 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         taker_fast_entry_basis_bps=taker_fast_b,
         max_entry_basis_bps=max_eb,
         min_24h_vol_usd=exact_decimal(pol_raw.get("min_24h_vol_usd", "500000"), "policy.min_24h_vol_usd", nonnegative=True),
+        min_oi_usd=exact_decimal(pol_raw.get("min_oi_usd", "0"), "policy.min_oi_usd", nonnegative=True),
         max_leg_spread_bps=exact_decimal(pol_raw.get("max_leg_spread_bps", "25"), "policy.max_leg_spread_bps", positive=True),
         max_price_ratio_deviation=exact_decimal(pol_raw.get("max_price_ratio_deviation", "0.05"), "policy.max_price_ratio_deviation", positive=True),
         max_1h_split_divergence=exact_decimal(pol_raw.get("max_1h_split_divergence", "0.15"), "policy.max_1h_split_divergence", positive=True),
