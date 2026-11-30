@@ -17,6 +17,7 @@ from typing import Any, Mapping
 import uuid
 
 from .account_reader import CarryStartupAccountReader, StartupSnapshotError
+from .binance_public import BinancePublicQuoteFeed
 from .bitget_gateway import (
     BitgetPreflightError,
     BitgetPublicQuoteFeed,
@@ -290,7 +291,7 @@ def build_data_clients(plan: CarryPlan) -> list[tuple[str, Any, Any]]:
                     update_instruments_interval_mins=iv_mins,
                 ),
             ))
-        elif venue in ("BITGET", "GATE"):
+        elif venue in ("BITGET", "BINANCE", "GATE"):
             continue
         else:
             raise ValueError(f"unsupported venue {venue}")
@@ -402,6 +403,7 @@ def _create_carry_strategy(
     account_reader: CarryStartupAccountReader | None = None,
     bitget_quote_feed: BitgetPublicQuoteFeed | None = None,
     bitget_gateway: BitgetVenueGateway | None = None,
+    binance_quote_feed: BinancePublicQuoteFeed | None = None,
     gate_quote_feed: GatePublicQuoteFeed | None = None,
 ):
     validate_mode_venues(plan.venues, mode)
@@ -416,6 +418,7 @@ def _create_carry_strategy(
             self.mode = mode
             self.recorder = recorder
             self.has_bitget = "BITGET" in plan.venues
+            self.has_binance = "BINANCE" in plan.venues
             self.has_gate = "GATE" in plan.venues
             self.account_reader = (
                 account_reader
@@ -444,6 +447,11 @@ def _create_carry_strategy(
                 bitget_quote_feed
                 if bitget_quote_feed is not None
                 else (BitgetPublicQuoteFeed(environment=plan.environment) if self.has_bitget else None)
+            )
+            self.binance_quote_feed: BinancePublicQuoteFeed | None = (
+                binance_quote_feed
+                if binance_quote_feed is not None
+                else (BinancePublicQuoteFeed(environment=plan.environment) if self.has_binance else None)
             )
             self.bitget_gateway: BitgetVenueGateway | None = (
                 bitget_gateway
@@ -512,6 +520,7 @@ def _create_carry_strategy(
         def close_external_gateways(self, *, timeout: float = 2.0) -> None:
             for ext in (
                 getattr(self, "bitget_quote_feed", None),
+                getattr(self, "binance_quote_feed", None),
                 getattr(self, "bitget_gateway", None),
                 getattr(self, "gate_quote_feed", None),
             ):
@@ -611,13 +620,21 @@ def _create_carry_strategy(
             bitget_feed = getattr(self, "bitget_quote_feed", None)
             if bitget_feed is not None:
                 bitget_feed.start()
+            binance_feed = getattr(self, "binance_quote_feed", None)
+            if binance_feed is not None:
+                binance_feed.start()
             bitget_gw = getattr(self, "bitget_gateway", None)
             if bitget_gw is not None and self._can_trade():
                 bitget_gw.start()
             gate_feed = getattr(self, "gate_quote_feed", None)
             if gate_feed is not None:
                 gate_feed.start()
-            if bitget_feed is not None or bitget_gw is not None or gate_feed is not None:
+            if (
+                bitget_feed is not None
+                or binance_feed is not None
+                or bitget_gw is not None
+                or gate_feed is not None
+            ):
                 self.clock.set_timer(
                     "carry_external_drain",
                     timedelta(milliseconds=50),
@@ -657,6 +674,7 @@ def _create_carry_strategy(
         def _drain_external_events(self, _event: Any = None) -> None:
             for quote_feed in (
                 getattr(self, "bitget_quote_feed", None),
+                getattr(self, "binance_quote_feed", None),
                 getattr(self, "gate_quote_feed", None),
             ):
                 if quote_feed is not None:
@@ -723,22 +741,16 @@ def _create_carry_strategy(
         def _ingest_quote(self, iid: str, bid: float, ask: float, ts_event_ns: int | None) -> None:
             ts_now = time.time()
             quote_ts = _resolve_quote_event_ts_ns(ts_event_ns, ts_now)
-            prev_valid_ts = self.live_quote_ts.get(iid)
-            prev_inval_ts = self._quote_invalidated_ts.get(iid)
-            prev_ts = max((t for t in (prev_valid_ts, prev_inval_ts) if t is not None), default=None)
-
-            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask >= bid):
-                if prev_ts is not None and quote_ts < prev_ts:
+            prev_ts = max(
+                self.live_quote_ts.get(iid, -math.inf),
+                self._quote_invalidated_ts.get(iid, -math.inf),
+            )
+            if not (math.isfinite(bid) and math.isfinite(ask)) or bid <= 0.0 or ask <= 0.0 or ask < bid:
+                if quote_ts < prev_ts:
                     return
+                self._evict_quote(iid)
                 self._quote_invalidated_ts[iid] = quote_ts
-                self.live_quotes.pop(iid, None)
-                self.live_quote_ts.pop(iid, None)
-                self.live_mids.pop(iid, None)
-                self.live_mid_ts.pop(iid, None)
-                if self.paper_gateway is not None:
-                    self.paper_gateway.evict_quote(iid)
                 return
-
             stale_s = float(self.plan.runtime.quote_stale_secs)
             if ts_now - quote_ts > stale_s:
                 existing_ts = self.live_quote_ts.get(iid)
@@ -746,7 +758,7 @@ def _create_carry_strategy(
                     self.live_quotes.pop(iid, None)
                     self.live_quote_ts.pop(iid, None)
                 return
-            if prev_ts is not None and quote_ts < prev_ts:
+            if quote_ts < prev_ts:
                 return
             self._quote_invalidated_ts.pop(iid, None)
             mid = float((Decimal(str(bid)) + Decimal(str(ask))) * Decimal("0.5"))
@@ -814,21 +826,31 @@ def _create_carry_strategy(
             self._prune_stale_quotes(now_s)
             for vmap in self.snapshot.values():
                 for v, leg in list(vmap.items()):
-                    q = self.live_quotes.get(leg.instrument_id)
-                    ts = self.live_quote_ts.get(leg.instrument_id, 0.0)
+                    iid = leg.instrument_id
+                    q = self.live_quotes.get(iid)
+                    ts = self.live_quote_ts.get(iid, 0.0)
                     if q is not None and (now_s - ts) <= stale_s:
                         vmap[v] = LegMarketInfo(**{**leg.__dict__, "bid": q[0], "ask": q[1]})
                     else:
                         rest_ts = min(float(now_s), float(leg.fetched_ts)) if leg.fetched_ts > 0 else float(now_s)
-                        min_ts = max(
-                            self.live_mid_ts.get(leg.instrument_id, 0.0),
-                            self._quote_invalidated_ts.get(leg.instrument_id, 0.0),
-                        )
-                        if rest_ts >= min_ts:
-                            self.live_mids[leg.instrument_id] = leg.mid
-                            self.live_mid_ts[leg.instrument_id] = rest_ts
+                        if (
+                            not (math.isfinite(leg.bid) and math.isfinite(leg.ask))
+                            or leg.bid <= 0.0
+                            or leg.ask <= 0.0
+                            or leg.ask < leg.bid
+                        ):
+                            if rest_ts >= self.live_mid_ts.get(iid, 0.0):
+                                prev_inval = self._quote_invalidated_ts.get(iid, 0.0)
+                                self._evict_quote(iid)
+                                self._quote_invalidated_ts[iid] = max(rest_ts, prev_inval)
+                        elif (
+                            rest_ts >= self.live_mid_ts.get(iid, 0.0)
+                            and rest_ts > self._quote_invalidated_ts.get(iid, 0.0)
+                        ):
+                            self.live_mids[iid] = leg.mid
+                            self.live_mid_ts[iid] = rest_ts
                             if self.paper_gateway is not None:
-                                self.paper_gateway.seed_quote(leg.instrument_id, Decimal(str(leg.bid)), Decimal(str(leg.ask)))
+                                self.paper_gateway.seed_quote(iid, Decimal(str(leg.bid)), Decimal(str(leg.ask)))
 
         def _handle_order_event(self, event: Any) -> None:
             if not self._can_book_in_flight_orders():
@@ -968,7 +990,7 @@ def _create_carry_strategy(
                 if self.paper_gateway is not None and iid in self.live_mids:
                     self.paper_gateway.register_spec(spec, Decimal(str(self.live_mids[iid])))
             feed = getattr(self, "feed", None)
-            for spec_getter in ("bitget_instrument_specs", "gate_instrument_specs"):
+            for spec_getter in ("bitget_instrument_specs", "binance_instrument_specs", "gate_instrument_specs"):
                 fn = getattr(feed, spec_getter, None)
                 if callable(fn):
                     extra_specs = fn()
@@ -1336,12 +1358,20 @@ def _create_carry_strategy(
             open_iids = {str(p["iid_long"]) for p in active.values()} | {str(p["iid_short"]) for p in active.values()}
             to_sub, to_unsub = self.subs.reconcile(open_instrument_ids=open_iids, ranked_candidates=watch_cands, now_s=now_s)
             bitget_feed = getattr(self, "bitget_quote_feed", None)
+            binance_feed = getattr(self, "binance_quote_feed", None)
             gate_feed = getattr(self, "gate_quote_feed", None)
             for iid in to_sub:
                 if iid.endswith(".BITGET"):
                     if bitget_feed is not None:
                         try:
                             bitget_feed.subscribe(iid)
+                        except Exception:
+                            pass
+                    continue
+                if iid.endswith(".BINANCE"):
+                    if binance_feed is not None:
+                        try:
+                            binance_feed.subscribe(iid)
                         except Exception:
                             pass
                     continue
@@ -1362,6 +1392,13 @@ def _create_carry_strategy(
                     if bitget_feed is not None:
                         try:
                             bitget_feed.unsubscribe(iid)
+                        except Exception:
+                            pass
+                    continue
+                if iid.endswith(".BINANCE"):
+                    if binance_feed is not None:
+                        try:
+                            binance_feed.unsubscribe(iid)
                         except Exception:
                             pass
                     continue
