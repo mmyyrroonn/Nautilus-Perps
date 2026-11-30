@@ -174,6 +174,8 @@ class CarryStartupAccountReader:
                 self._read_bybit(positions, open_orders)
             elif venue == "BITGET":
                 self._read_bitget(positions, open_orders)
+            elif venue == "GATE":
+                raise StartupSnapshotError("GATE private account reader is not implemented (paper mode only)")
             else:
                 raise StartupSnapshotError(f"unsupported venue {venue}")
         return VenueAccountSnapshot(positions=positions, open_orders=open_orders)

@@ -1,0 +1,877 @@
+"""Comprehensive unit, loopback WebSocket, paper E2E, and safety tests for Gate.io USDT-M."""
+from __future__ import annotations
+
+from dataclasses import replace
+from decimal import Decimal
+import gzip
+import json
+import os
+from pathlib import Path
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from scripts.replay_carry_tape import _decode_slow_snapshot
+from src.carry.account_reader import CarryStartupAccountReader, StartupSnapshotError
+from src.carry.cli import main as carry_cli_main
+from src.carry.config import (
+    CEX_VENUES,
+    PAPER_ONLY_VENUES,
+    SUPPORTED_VENUES,
+    CarryConfigError,
+    CarryPolicy,
+    load_carry_plan,
+)
+from src.carry.funding_feed import HOUR, LegMarketInfo, PublicCarryFeed, SlowPollError, parse_gate_tickers
+from src.carry.gate_feed import (
+    GatePublicQuoteFeed,
+    gate_instrument_id,
+    gate_raw_symbol,
+    parse_gate_contracts,
+)
+from src.carry.ledger import CarryLedger
+from src.carry.recorder import CarryRecorder
+from src.carry.runtime import (
+    _create_carry_strategy,
+    build_data_clients,
+    build_execution_clients,
+    build_live_node,
+    run_node,
+)
+from src.carry.signal import (
+    InstrumentSpec,
+    _cex_entry_blackout_hit,
+    align_leg_quantities,
+    evaluate_entry_candidates,
+    should_exit_carry_decay,
+)
+from tests.test_carry_bitget import _LoopbackWsServer, _wait_until
+from tests.test_carry_mvp import _make_leg
+
+D = Decimal
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_gate_config_registry_fingerprints_and_paper_template(tmp_path: Path) -> None:
+    assert "GATE" in SUPPORTED_VENUES
+    assert "GATE" in CEX_VENUES
+    assert "GATE" in PAPER_ONLY_VENUES
+
+    # Existing 4-venue & 5-venue configs preserve identical fingerprints & omit GATE
+    live_plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
+    paper_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    bitget_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-bitget.toml")
+
+    for p in (live_plan, paper_plan, bitget_plan):
+        assert "GATE" not in dict(p.policy.maker_fee_bps_by_venue)
+        assert "GATE" not in dict(p.policy.taker_fee_bps_by_venue)
+
+    if os.name != "nt":
+        assert (
+            replace(live_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/live.sqlite3")).fingerprint()
+            == "d90851835399132a5d8631b0957970704301853e4c3b146ff5d4497eb274571c"
+        )
+        assert (
+            replace(paper_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper.sqlite3")).fingerprint()
+            == "8a000727ac1d0ca2f466ac61c3237c20837bfe2557490b02cffa9542427b7481"
+        )
+        assert (
+            replace(bitget_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper-bitget.sqlite3")).fingerprint()
+            == "f704411754bd2e38351f0611b30b37add00aadb1d84280ad3359072ccabc8a84"
+        )
+
+    # Default CarryPolicy() resolves GATE via _EXTRA_DEFAULT_* without altering base fingerprints
+    default_pol = CarryPolicy()
+    assert default_pol.fee_pair_rt_bps("HL", "GATE") == D("2") * (D("1.5") + D("5.0")) + D("8")
+    assert default_pol.fee_pair_rt_bps("GATE", "OKX") == D("2") * (D("2.0") + D("5.0")) + D("4")
+
+    # Standalone 6-venue paper template matches #176 risk/exit settings from carry-paper-bitget.toml
+    gate_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-gate.toml")
+    assert gate_plan.mode == "paper"
+    assert gate_plan.venues == ("HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "GATE")
+    assert gate_plan.state_path.name == "paper-gate.sqlite3"
+    assert gate_plan.runtime.record_dir is not None and gate_plan.runtime.record_dir.name == "tape-paper-gate"
+    assert dict(gate_plan.policy.maker_fee_bps_by_venue)["GATE"] == D("2.0")
+    assert dict(gate_plan.policy.taker_fee_bps_by_venue)["GATE"] == D("5.0")
+    assert gate_plan.policy.route_scope == bitget_plan.policy.route_scope == "ALL"
+    assert gate_plan.policy.cex_exit_defer_dual_leg_net == bitget_plan.policy.cex_exit_defer_dual_leg_net is True
+    assert gate_plan.risk == bitget_plan.risk
+    assert gate_plan.runtime.watch_top_k == bitget_plan.runtime.watch_top_k == 30
+    assert gate_plan.runtime.max_close_cross_spread_bps == bitget_plan.runtime.max_close_cross_spread_bps == D("150")
+    assert gate_plan.runtime.close_vacuum_defer_max_secs == bitget_plan.runtime.close_vacuum_defer_max_secs == 180
+
+    # Extra venue fee defaults inject only when GATE is active in venues
+    minimal_toml = tmp_path / "gate_min.toml"
+    minimal_toml.write_text(
+        'schema_version = 1\nmode = "paper"\nstate_path = "s.sqlite3"\nvenues = ["HL", "GATE"]\n',
+        encoding="utf-8",
+    )
+    min_plan = load_carry_plan(minimal_toml)
+    assert dict(min_plan.policy.maker_fee_bps_by_venue)["GATE"] == D("2.0")
+    assert dict(min_plan.policy.taker_fee_bps_by_venue)["GATE"] == D("5.0")
+
+
+def test_gate_contract_parser_quanto_multiplier_and_align_leg_quantities() -> None:
+    assert gate_instrument_id("btc_usdt") == "BTC_USDT-PERP.GATE"
+    assert gate_raw_symbol("BTC_USDT-PERP.GATE") == "BTC_USDT"
+    with pytest.raises(ValueError):
+        gate_raw_symbol("BTCUSDT-PERP.BITGET")
+    with pytest.raises(ValueError):
+        gate_instrument_id("BAD/SYM")
+
+    contracts = parse_gate_contracts(
+        [
+            {
+                "name": "BTC_USDT",
+                "type": "direct",
+                "status": "trading",
+                "in_delisting": False,
+                "is_pre_market": False,
+                "enable_decimal": False,
+                "order_size_min": 1,
+                "quanto_multiplier": "0.0001",
+                "order_price_round": "0.1",
+                "funding_interval": 28800,
+                "funding_next_apply": 1800003600,
+                "funding_rate": "0.00005",
+                "position_size": 295805501,
+                "contract_type": "",
+            },
+            {
+                "name": "ETH_USDT",
+                "type": "direct",
+                "status": "trading",
+                "in_delisting": False,
+                "is_pre_market": False,
+                "enable_decimal": True,
+                "order_size_min": "0.1",
+                "quanto_multiplier": "0.01",
+                "order_price_round": "0.01",
+                "funding_interval": 14400,
+                "funding_next_apply": 1800003600,
+                "funding_rate": "0.0001",
+                "position_size": 38452126,
+                "contract_type": "",
+            },
+            {
+                # Missing X-Gate-Size-Decimal fallback: enable_decimal=True with order_size_min=0 -> 0.1
+                "name": "SOL_USDT",
+                "type": "direct",
+                "status": "trading",
+                "in_delisting": False,
+                "is_pre_market": False,
+                "enable_decimal": True,
+                "order_size_min": 0,
+                "quanto_multiplier": "1",
+                "order_price_round": "0.01",
+                "funding_interval": 3600,
+                "funding_next_apply": 1800003600,
+                "funding_rate": "-0.00002",
+                "position_size": "3401559",
+                "contract_type": "",
+            },
+            {
+                "name": "DOGE_USDT",
+                "type": "direct",
+                "status": "trading",
+                "in_delisting": False,
+                "is_pre_market": False,
+                "enable_decimal": False,
+                "order_size_min": 1,
+                "quanto_multiplier": "10",
+                "order_price_round": "0.00001",
+                "funding_interval": 28800,
+                "funding_next_apply": 1800003600,
+                "funding_rate": "0.00008",
+                "position_size": 132904728,
+                "contract_type": "",
+            },
+            {
+                "name": "PEPE_USDT",
+                "type": "direct",
+                "status": "trading",
+                "in_delisting": False,
+                "is_pre_market": False,
+                "enable_decimal": True,
+                "order_size_min": "0.1",
+                "quanto_multiplier": "10000000",
+                "order_price_round": "0.000000001",
+                "funding_interval": 7200,
+                "funding_next_apply": 1800003600,
+                "funding_rate": "0.0002",
+                "position_size": "871456",
+                "contract_type": "",
+            },
+            {
+                "name": "TSLA_USDT",
+                "type": "direct",
+                "status": "delisting",
+                "in_delisting": True,
+                "is_pre_market": False,
+                "enable_decimal": False,
+                "order_size_min": 1,
+                "quanto_multiplier": "0.1",
+                "order_price_round": "0.01",
+                "funding_interval": 14400,
+                "contract_type": "stocks",
+            },
+            {
+                "name": "OPENAI_USDT",
+                "type": "direct",
+                "status": "trading",
+                "in_delisting": False,
+                "is_pre_market": True,
+                "order_size_min": 1,
+                "quanto_multiplier": "1",
+                "order_price_round": "0.01",
+            },
+            {
+                "name": "DEAD_USDT",
+                "type": "direct",
+                "status": "delisted",
+                "order_size_min": 1,
+                "quanto_multiplier": "1",
+                "order_price_round": "0.01",
+            },
+            {
+                "name": "PRE_USDT",
+                "type": "direct",
+                "status": "prelaunch",
+                "order_size_min": 1,
+                "quanto_multiplier": "1",
+                "order_price_round": "0.01",
+            },
+            {
+                "name": "BTC_USD",
+                "type": "inverse",
+                "status": "trading",
+                "order_size_min": 1,
+                "quanto_multiplier": "1",
+                "order_price_round": "0.1",
+            },
+        ]
+    )
+    assert set(contracts.keys()) == {"BTC_USDT", "ETH_USDT", "SOL_USDT", "DOGE_USDT", "PEPE_USDT", "TSLA_USDT"}
+
+    btc_spec, btc_meta = contracts["BTC_USDT"]
+    assert btc_spec.instrument_id == "BTC_USDT-PERP.GATE"
+    assert btc_spec.venue == "GATE"
+    assert btc_spec.size_increment == D("1")
+    assert btc_spec.min_quantity == D("1")
+    assert btc_spec.contract_multiplier == D("0.0001")
+    assert btc_spec.base_step == D("0.0001")
+    assert btc_spec.price_increment == D("0.1")
+    assert btc_spec.close_only is False
+    assert btc_meta["fund_interval_h"] == 8 and btc_meta["asset_class"] == "CRYPTO"
+
+    eth_spec, _ = contracts["ETH_USDT"]
+    assert eth_spec.size_increment == D("0.1")
+    assert eth_spec.min_quantity == D("0.1")
+    assert eth_spec.contract_multiplier == D("0.01")
+    assert eth_spec.base_step == D("0.001")
+
+    sol_spec, sol_meta = contracts["SOL_USDT"]
+    assert sol_spec.size_increment == D("0.1")
+    assert sol_spec.min_quantity == D("0.1")
+    assert sol_meta["fund_interval_h"] == 1
+
+    doge_spec, _ = contracts["DOGE_USDT"]
+    assert doge_spec.size_increment == D("1")
+    assert doge_spec.contract_multiplier == D("10")
+    assert doge_spec.base_step == D("10")
+
+    pepe_spec, pepe_meta = contracts["PEPE_USDT"]
+    assert pepe_spec.size_increment == D("0.1")
+    assert pepe_spec.contract_multiplier == D("10000000")
+    assert pepe_spec.base_step == D("1000000")
+    assert pepe_meta["fund_interval_h"] == 2
+
+    tsla_spec, tsla_meta = contracts["TSLA_USDT"]
+    assert tsla_spec.close_only is True
+    assert tsla_meta["is_rwa"] is True and tsla_meta["asset_class"] == "RWA"
+
+    # Cross-venue alignment: Gate BTC (0.0001 BTC/contract) vs HL BTC (0.00001 BTC step)
+    hl_btc = InstrumentSpec("BTC-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.00001"), price_increment=D("0.1"))
+    aligned_btc, err_btc = align_leg_quantities(btc_spec, hl_btc, target_usd=D("50"), mid_price=D("60000"))
+    assert err_btc is None and aligned_btc is not None
+    assert aligned_btc.long_qty_contracts == D("8")  # 8 contracts * 0.0001 = 0.0008 BTC ($48)
+    assert aligned_btc.long_base_qty == D("0.0008")
+    assert aligned_btc.short_base_qty == D("0.0008")
+    assert aligned_btc.short_qty_contracts == D("0.0008")
+    assert aligned_btc.mismatch_pct == D("0")
+
+    # Cross-venue alignment: Gate DOGE (10 DOGE/contract) vs Bybit DOGE (1 DOGE step)
+    byb_doge = InstrumentSpec("DOGEUSDT-LINEAR.BYBIT", "BYBIT", size_increment=D("1"), price_increment=D("0.00001"))
+    aligned_doge, err_doge = align_leg_quantities(byb_doge, doge_spec, target_usd=D("50"), mid_price=D("0.06"))
+    assert err_doge is None and aligned_doge is not None
+    assert aligned_doge.short_qty_contracts == D("83")  # 83 * 10 = 830 DOGE ($49.80)
+    assert aligned_doge.short_base_qty == D("830")
+    assert aligned_doge.long_qty_contracts == D("830")
+    assert aligned_doge.long_base_qty == D("830")
+
+    # Cross-venue alignment: Gate ETH (0.1 * 0.01 = 0.001 ETH) vs OKX ETH (0.01 * 0.1 = 0.001 ETH)
+    okx_eth = InstrumentSpec("ETH-USDT-SWAP.OKX", "OKX", size_increment=D("0.01"), contract_multiplier=D("0.1"), price_increment=D("0.01"))
+    aligned_eth, err_eth = align_leg_quantities(eth_spec, okx_eth, target_usd=D("50"), mid_price=D("1650"))
+    assert err_eth is None and aligned_eth is not None
+    assert aligned_eth.long_base_qty == aligned_eth.short_base_qty == D("0.030")
+    assert aligned_eth.long_qty_contracts == D("3.0")
+    assert aligned_eth.short_qty_contracts == D("0.30")
+
+    # Minimum lot exceeds target_usd rejection (1 contract of PEPE = 10M * 0.1 * $0.0000035 = $3.5, vs 100-contract min lot = $350)
+    big_min_spec = replace(btc_spec, min_quantity=D("10"))
+    none_res, err_min = align_leg_quantities(big_min_spec, hl_btc, target_usd=D("50"), mid_price=D("60000"))
+    assert none_res is None and err_min == "min_lot_exceeds_target_usd"
+
+
+def test_parse_gate_tickers_one_sided_oi_and_intervals() -> None:
+    now_s = 1_800_000_000
+    contracts = [
+        {
+            "name": "BTC_USDT", "type": "direct", "status": "trading", "in_delisting": False, "is_pre_market": False,
+            "enable_decimal": False, "order_size_min": 1, "quanto_multiplier": "0.0001", "order_price_round": "0.1",
+            "funding_interval": 28800, "funding_next_apply": now_s + 7200, "position_size": 295805501, "contract_type": "",
+        },
+        {
+            "name": "FALLBACK_USDT", "type": "direct", "status": "trading", "in_delisting": False, "is_pre_market": False,
+            "enable_decimal": False, "order_size_min": 1, "quanto_multiplier": "0.1", "order_price_round": "0.01",
+            "funding_interval": 14400, "funding_next_apply": now_s + 3600, "contract_type": "",  # no position_size -> 0.5 * total_size
+        },
+        {
+            "name": "ZERO_USDT", "type": "direct", "status": "trading", "in_delisting": False, "is_pre_market": False,
+            "enable_decimal": True, "order_size_min": "0.1", "quanto_multiplier": "1", "order_price_round": "0.01",
+            "funding_interval": 3600, "funding_next_apply": now_s + 1800, "position_size": 0, "contract_type": "",
+        },
+        {
+            "name": "BAD_USDT", "type": "direct", "status": "trading", "in_delisting": False, "is_pre_market": False,
+            "enable_decimal": False, "order_size_min": 1, "quanto_multiplier": "10", "order_price_round": "0.001",
+            "funding_interval": 7200, "funding_next_apply": now_s + 1800, "position_size": -5, "contract_type": "",
+        },
+        {
+            "name": "DELIST_USDT", "type": "direct", "status": "trading", "in_delisting": True, "is_pre_market": False,
+            "enable_decimal": False, "order_size_min": 1, "quanto_multiplier": "1", "order_price_round": "0.01",
+            "funding_interval": 28800, "position_size": 100, "contract_type": "",
+        },
+    ]
+    tickers = [
+        {
+            "contract": "BTC_USDT", "mark_price": "59400", "highest_bid": "59399.9", "lowest_ask": "59400.1",
+            "funding_rate": "0.0008", "volume_24h_settle": "3661361887", "total_size": "591612762",  # 2x
+        },
+        {
+            "contract": "FALLBACK_USDT", "mark_price": "100", "highest_bid": "99.9", "lowest_ask": "100.1",
+            "funding_rate": "0.0004", "volume_24h_settle": "2000000", "total_size": "5000",
+        },
+        {
+            "contract": "ZERO_USDT", "mark_price": "10", "highest_bid": "9.99", "lowest_ask": "10.01",
+            "funding_rate": "0.0001", "volume_24h_settle": "1000000", "total_size": "9999",
+        },
+        {
+            "contract": "BAD_USDT", "mark_price": "5", "highest_bid": "4.99", "lowest_ask": "5.01",
+            "funding_rate": "0.0002", "volume_24h_settle": "1000000", "total_size": "NaN",
+        },
+        {
+            "contract": "DELIST_USDT", "mark_price": "2", "highest_bid": "1.99", "lowest_ask": "2.01",
+            "funding_rate": "0.0", "volume_24h_settle": "100000", "total_size": "200",
+        },
+    ]
+
+    legs = parse_gate_tickers(contracts, tickers, now_s=now_s)
+    assert set(legs.keys()) == {"BTC", "FALLBACK", "ZERO", "BAD"}
+    # BTC: uses unilateral position_size, NOT 2x total_size
+    assert legs["BTC"].oi_usd == pytest.approx(295805501.0 * 0.0001 * 59400.0)
+    assert legs["BTC"].interval_h == 8
+    assert legs["BTC"].current_rate_bps_h == pytest.approx(1.0)
+    assert legs["BTC"].next_settle_ts == now_s + 7200
+    assert legs["BTC"].vol24_usd == pytest.approx(3661361887.0)
+    # FALLBACK: halves two-sided total_size
+    assert legs["FALLBACK"].oi_usd == pytest.approx(0.5 * 5000.0 * 0.1 * 100.0)
+    assert legs["FALLBACK"].interval_h == 4
+    assert legs["FALLBACK"].current_rate_bps_h == pytest.approx(1.0)
+    # ZERO: explicit position_size=0 stays 0.0, 1h interval
+    assert legs["ZERO"].oi_usd == 0.0
+    assert legs["ZERO"].interval_h == 1
+    assert legs["ZERO"].current_rate_bps_h == pytest.approx(1.0)
+    # BAD: invalid position_size + NaN total_size -> None; 2h interval
+    assert legs["BAD"].oi_usd is None
+    assert legs["BAD"].interval_h == 2
+    assert legs["BAD"].current_rate_bps_h == pytest.approx(1.0)
+
+    # Close-only symbol allowed only when in priority_symbols
+    legs_prio = parse_gate_tickers(contracts, tickers, now_s=now_s, close_only_symbols={"DELIST"})
+    assert "DELIST" in legs_prio
+
+
+def test_public_carry_feed_gate_enrichment_intervals_cache_and_errors() -> None:
+    now_s = 1_800_000_000
+    recorded_headers: list[tuple[str, dict[str, str] | None]] = []
+    gate_pos = ["1000"]
+    detail_calls = {"hl": 0, "gate": 0}
+    mode = {"gate_fail": False, "hl_fail": False}
+
+    def fake_http(url: str, body: dict | None = None, *, headers: dict[str, str] | None = None):
+        if "hyperliquid" in url:
+            if mode["hl_fail"]:
+                raise RuntimeError("hl timeout")
+            rt = (body or {}).get("type")
+            if rt == "metaAndAssetCtxs":
+                if (body or {}).get("dex") == "xyz":
+                    return [{"universe": []}, []]
+                return [
+                    {"universe": [{"name": "SOL"}, {"name": "BTC"}]},
+                    [
+                        {"markPx": "100", "midPx": "100", "funding": "0.00001", "dayNtlVlm": "5000000", "openInterest": "2000"},
+                        {"markPx": "60000", "midPx": "60000", "funding": "0.00001", "dayNtlVlm": "100000000", "openInterest": "30000"},
+                    ],
+                ]
+            if rt == "fundingHistory":
+                detail_calls["hl"] += 1
+                return [{"time": (now_s - i * HOUR) * 1000, "fundingRate": "0.00001"} for i in range(1, 25)]
+            if rt == "candleSnapshot":
+                return [
+                    {"t": (now_s - 7200) * 1000, "c": "100", "v": "10"},
+                    {"t": (now_s - 3600) * 1000, "c": "100", "v": "10"},
+                ]
+        if "gateio.ws" in url or "gateapi.io" in url:
+            recorded_headers.append((url, headers))
+            if mode["gate_fail"]:
+                raise RuntimeError("gate down")
+            if url.endswith("/contracts"):
+                return [
+                    {
+                        "name": "SOL_USDT", "type": "direct", "status": "trading", "in_delisting": False,
+                        "is_pre_market": False, "enable_decimal": True, "order_size_min": "0.1",
+                        "quanto_multiplier": "1", "order_price_round": "0.01",
+                        "funding_interval": 14400, "funding_next_apply": now_s + 3600,
+                        "funding_rate": "0.0008", "position_size": gate_pos[0], "contract_type": "",
+                    },
+                    {
+                        "name": "BTC_USDT", "type": "direct", "status": "trading", "in_delisting": False,
+                        "is_pre_market": False, "enable_decimal": False, "order_size_min": 1,
+                        "quanto_multiplier": "0.0001", "order_price_round": "0.1",
+                        "funding_interval": 28800, "funding_next_apply": now_s + 7200,
+                        "funding_rate": "0.0004", "position_size": "5000000", "contract_type": "",
+                    },
+                ]
+            if url.endswith("/tickers"):
+                return [
+                    {
+                        "contract": "SOL_USDT", "mark_price": "100", "highest_bid": "100.18", "lowest_ask": "100.22",
+                        "funding_rate": "0.0008", "volume_24h_settle": "6000000", "total_size": "2000",
+                    },
+                    {
+                        "contract": "BTC_USDT", "mark_price": "60000", "highest_bid": "59999", "lowest_ask": "60001",
+                        "funding_rate": "0.0004", "volume_24h_settle": "100000000", "total_size": "10000000",
+                    },
+                ]
+            if "/funding_rate?contract=SOL_USDT" in url:
+                detail_calls["gate"] += 1
+                # 4h settlements strictly inside (now-8h, now] and (now-24h, now]: -3h, -7h, -11h, -15h, -19h, -23h
+                return [{"t": now_s - (k * 4 - 1) * HOUR, "r": "0.0008"} for k in range(1, 7)]
+            if "/candlesticks?contract=SOL_USDT" in url:
+                return [
+                    {"t": now_s - 7200, "o": "99", "h": "101", "l": "98", "c": "100.0", "v": 1000, "sum": "100000"},
+                    {"t": now_s - 3600, "o": "100", "h": "102", "l": "99", "c": "100.2", "v": 2500, "sum": "250000"},
+                ]
+            if "/funding_rate?contract=BTC_USDT" in url:
+                detail_calls["gate"] += 1
+                return [{"t": now_s - (k * 8 - 1) * HOUR, "r": "0.0004"} for k in range(1, 4)]
+            if "/candlesticks?contract=BTC_USDT" in url:
+                # Omit "sum" to verify v * quanto_multiplier * c fallback (10000 * 0.0001 * 60000 = 60000)
+                return [
+                    {"t": now_s - 7200, "o": "59900", "h": "60100", "l": "59800", "c": "59950.0", "v": 5000},
+                    {"t": now_s - 3600, "o": "59950", "h": "60200", "l": "59900", "c": "60000.0", "v": 10000},
+                ]
+        return {}
+
+    feed = PublicCarryFeed(venues=("HL", "GATE"), http_get=fake_http)
+    snap1 = feed.poll_snapshot(now_s=now_s)
+    assert detail_calls == {"hl": 2, "gate": 2}
+    assert snap1["SOL"]["GATE"].r8_bps_h == pytest.approx(2.0)
+    assert snap1["SOL"]["GATE"].r24_bps_h == pytest.approx(2.0)
+    assert snap1["SOL"]["GATE"].current_rate_bps_h == pytest.approx(2.0)
+    assert snap1["SOL"]["GATE"].interval_h == 4
+    assert snap1["SOL"]["GATE"].vol1h_usd == pytest.approx(250_000.0)
+    assert snap1["SOL"]["GATE"].prev_1h_price == pytest.approx(100.0)
+    assert snap1["SOL"]["GATE"].oi_usd == pytest.approx(1000.0 * 100.0)
+    assert snap1["BTC"]["GATE"].vol1h_usd == pytest.approx(10000.0 * 0.0001 * 60000.0)
+    assert snap1["BTC"]["GATE"].prev_1h_price == pytest.approx(59950.0)
+    assert snap1["BTC"]["GATE"].oi_usd == pytest.approx(5_000_000.0 * 0.0001 * 60000.0)
+    assert len(feed.recent_settlements("GATE", "SOL")) == 6
+    assert all(h == {"X-Gate-Size-Decimal": "1"} for _u, h in recorded_headers)
+
+    specs = feed.gate_instrument_specs()
+    assert set(specs.keys()) == {"SOL_USDT-PERP.GATE", "BTC_USDT-PERP.GATE"}
+    assert specs["BTC_USDT-PERP.GATE"].contract_multiplier == D("0.0001")
+    assert specs["SOL_USDT-PERP.GATE"].size_increment == D("0.1")
+
+    # Detail cache hit preserves updated bulk oi_usd
+    gate_pos[0] = "1500"
+    snap2 = feed.poll_snapshot(now_s=now_s + 60)
+    assert detail_calls == {"hl": 2, "gate": 2}
+    assert snap2["SOL"]["GATE"].oi_usd == pytest.approx(1500.0 * 100.0)
+    assert snap2["SOL"]["GATE"].r8_bps_h == pytest.approx(2.0)
+
+    # CEX entry blackout & exit deferral apply to 4h/8h Gate legs, not 1h Gate legs
+    pol = load_carry_plan(REPO_ROOT / "config" / "carry-paper-gate.toml").policy
+    hl_leg = snap1["SOL"]["HL"]
+    gate_4h_pay = replace(snap1["SOL"]["GATE"], next_settle_ts=now_s + 600, current_rate_bps_h=-2.0)
+    assert _cex_entry_blackout_hit(hl_leg, gate_4h_pay, pol, now_s) is True
+    assert _cex_entry_blackout_hit(hl_leg, replace(gate_4h_pay, interval_h=1), pol, now_s) is False
+    do_exit, rsn = should_exit_carry_decay(
+        opened_ts=now_s - 8 * HOUR,
+        leg_l=hl_leg,
+        leg_s=replace(snap1["SOL"]["GATE"], interval_h=8, next_settle_ts=now_s + 600, r8_bps_h=0.1, current_rate_bps_h=2.0),
+        policy=pol,
+        now_s=now_s,
+    )
+    assert not do_exit and rsn == "defer_collect_cex_settlement"
+
+    # Error isolation: Gate fails while HL succeeds
+    mode["gate_fail"] = True
+    snap3 = feed.poll_snapshot(now_s=now_s + 120)
+    assert "HL" in snap3["SOL"] and "GATE" not in snap3["SOL"]
+    assert "GATE" in feed.last_venue_errors
+
+    # Single-venue Gate failure raises SlowPollError
+    gate_only = PublicCarryFeed(venues=("GATE",), environment="testnet", http_get=fake_http)
+    with pytest.raises(SlowPollError):
+        gate_only.poll_snapshot(now_s=now_s)
+
+
+def test_gate_public_quote_feed_loopback_ws_subscribe_ping_retry_and_reconnect() -> None:
+    sub_frames: list[dict[str, Any]] = []
+    ping_count = [0]
+
+    def on_msg(ws: Any, msg: str | bytes) -> Any:
+        obj = json.loads(msg)
+        if obj.get("channel") == "futures.ping":
+            ping_count[0] += 1
+            return ws.send(json.dumps({"time": obj["time"], "channel": "futures.pong", "event": "", "result": None}))
+        if obj.get("channel") == "futures.book_ticker" and obj.get("event") in ("subscribe", "unsubscribe"):
+            sub_frames.append(obj)
+            if obj.get("event") == "subscribe":
+                syms = obj.get("payload", [])
+                if "ERR_USDT" in syms and len(sub_frames) == 1:
+                    return ws.send(
+                        json.dumps(
+                            {
+                                "channel": "futures.book_ticker",
+                                "event": "subscribe",
+                                "payload": syms,
+                                "error": {"code": 2, "message": "temporary fail"},
+                                "result": {"status": "fail"},
+                            }
+                        )
+                    )
+                return ws.send(
+                    json.dumps(
+                        {
+                            "channel": "futures.book_ticker",
+                            "event": "subscribe",
+                            "payload": syms,
+                            "result": {"status": "success"},
+                        }
+                    )
+                )
+        return None
+
+    srv = _LoopbackWsServer(on_message=on_msg)
+    srv.start()
+    feed = GatePublicQuoteFeed(
+        ws_url=srv.url,
+        ping_interval_secs=0.10,
+        recv_timeout_secs=1.0,
+        reconnect_backoffs=(0.05,),
+        sub_retry_backoffs=(0.08, 0.2),
+    )
+    try:
+        feed.subscribe("BTC_USDT-PERP.GATE")
+        feed.subscribe("ERR_USDT-PERP.GATE")
+        feed.start()
+        _wait_until(lambda: len(sub_frames) >= 2)
+        assert sub_frames[0]["channel"] == "futures.book_ticker"
+        assert sub_frames[0]["event"] == "subscribe"
+        assert set(sub_frames[0]["payload"]) == {"BTC_USDT", "ERR_USDT"}
+        # Failed subscribe retries automatically
+        assert any(f.get("event") == "subscribe" and "ERR_USDT" in f.get("payload", []) for f in sub_frames[1:])
+
+        # Valid update + empty ask ignored + fallback time_ms
+        srv.send_json(
+            {
+                "channel": "futures.book_ticker",
+                "event": "update",
+                "result": {"t": 1700000000123, "s": "BTC_USDT", "b": "59606.3", "B": 10, "a": "59606.4", "A": 5},
+            }
+        )
+        srv.send_json(
+            {
+                "channel": "futures.book_ticker",
+                "event": "update",
+                "result": {"t": 1700000000200, "s": "BTC_USDT", "b": "59606.3", "B": 10, "a": "", "A": 0},
+            }
+        )
+        srv.send_json(
+            {
+                "time_ms": 1700000000456,
+                "channel": "futures.book_ticker",
+                "event": "update",
+                "result": {"s": "BTC_USDT", "b": "59607.0", "B": 5, "a": "59607.5", "A": 5},
+            }
+        )
+        _wait_until(lambda: ping_count[0] >= 1 and len(feed._quote_queue.queue) >= 2)
+        quotes = feed.drain_quotes()
+        assert quotes == [
+            ("BTC_USDT-PERP.GATE", 59606.3, 59606.4, 1700000000123 * 1_000_000),
+            ("BTC_USDT-PERP.GATE", 59607.0, 59607.5, 1700000000456 * 1_000_000),
+        ]
+
+        # Dynamic unsubscribe sends unsubscribe frame
+        feed.unsubscribe("ERR_USDT-PERP.GATE")
+        _wait_until(lambda: any(f.get("event") == "unsubscribe" and f.get("payload") == ["ERR_USDT"] for f in sub_frames))
+
+        # Reconnect replays remaining active subscriptions
+        feed.subscribe("ETH_USDT-PERP.GATE")
+        _wait_until(lambda: any(f.get("event") == "subscribe" and "ETH_USDT" in f.get("payload", []) for f in sub_frames))
+        prev_len = len(sub_frames)
+        srv.kick_all()
+        _wait_until(lambda: srv.connection_count >= 2 and len(sub_frames) > prev_len)
+        replayed = {s for f in sub_frames[prev_len:] if f.get("event") == "subscribe" for s in f.get("payload", [])}
+        assert replayed == {"BTC_USDT", "ETH_USDT"}
+    finally:
+        feed.stop(timeout=2.0)
+        srv.stop()
+    assert not feed.alive()
+
+
+def test_gate_strategy_paper_full_cycle_quanto_pnl_and_recorder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gate_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-gate.toml")
+    now_s = 1_800_000_000
+    clock = [float(now_s)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    led = CarryLedger(tmp_path / "paper_gate.sqlite3", gate_plan.fingerprint(), ledger_domain="paper")
+    rec_dir = tmp_path / "tape"
+    rec = CarryRecorder(rec_dir)
+    pub_feed = GatePublicQuoteFeed(ws_url="ws://127.0.0.1:9")
+    strat = _create_carry_strategy(gate_plan, led, mode="paper", recorder=rec, gate_quote_feed=pub_feed)
+
+    # Mock Nautilus cache / subscribe_quotes / logger cleanly for isolated unit testing
+    sub_calls: list[str] = []
+    unsub_calls: list[str] = []
+    monkeypatch.setattr(strat, "subscribe_quotes", lambda iid: sub_calls.append(str(iid)), raising=False)
+    monkeypatch.setattr(strat, "unsubscribe_quotes", lambda iid: unsub_calls.append(str(iid)), raising=False)
+    monkeypatch.setattr(type(strat), "cache", property(lambda _s: SimpleNamespace(instruments=lambda: [])))
+    monkeypatch.setattr(
+        type(strat),
+        "log",
+        property(lambda _s: SimpleNamespace(info=lambda _m: None, warning=lambda _m: None, error=lambda _m: None, debug=lambda _m: None)),
+    )
+
+    spec_hl = InstrumentSpec("BTC-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.00001"), price_increment=D("0.1"))
+    spec_gate = InstrumentSpec(
+        "BTC_USDT-PERP.GATE",
+        "GATE",
+        size_increment=D("1"),
+        contract_multiplier=D("0.0001"),
+        min_quantity=D("1"),
+        price_increment=D("0.1"),
+    )
+    strat.feed._gate_specs = {spec_gate.instrument_id: spec_gate}
+    assert strat.paper_gateway is not None
+    strat.paper_gateway.register_spec(spec_hl, D("60000"))
+    strat.live_mids[spec_hl.instrument_id] = 60000.0
+    strat.live_quotes[spec_hl.instrument_id] = (59999.0, 60001.0)
+    strat.live_quote_ts[spec_hl.instrument_id] = float(now_s)
+    strat.live_mid_ts[spec_hl.instrument_id] = float(now_s)
+    strat.paper_gateway.update_quote(spec_hl.instrument_id, D("59999"), D("60001"))
+
+    # Verify _specs_from_cache registers Gate spec (even before live_mids) and keeps HL spec accessible
+    merged_gate = strat._specs_from_cache()
+    assert merged_gate[spec_gate.instrument_id].contract_multiplier == D("0.0001")
+    assert strat.paper_gateway.specs[spec_gate.instrument_id].contract_multiplier == D("0.0001")
+    strat._specs_from_cache = lambda: {
+        spec_hl.instrument_id: spec_hl,
+        spec_gate.instrument_id: spec_gate,
+    }
+
+    # Feed Gate quote via GatePublicQuoteFeed -> _drain_external_events -> _ingest_quote -> recorder + PaperVenueGateway
+    pub_feed._enqueue_quote((spec_gate.instrument_id, 60118.0, 60122.0, now_s * 1_000_000_000))
+    strat._drain_external_events()
+    assert strat.live_quotes[spec_gate.instrument_id] == (60118.0, 60122.0)
+
+    hl_open = LegMarketInfo(
+        venue="HL", symbol="BTC", raw_symbol="BTC", instrument_id=spec_hl.instrument_id,
+        asset_class="CRYPTO", interval_h=1, next_settle_ts=now_s + HOUR, r8_bps_h=0.0, r24_bps_h=0.0,
+        current_rate_bps_h=0.0, mark_price=60000.0, prev_1h_price=60000.0, bid=59999.0, ask=60001.0,
+        vol24_usd=100_000_000.0, vol1h_usd=5_000_000.0, fetched_ts=now_s, oi_usd=2_000_000_000.0,
+    )
+    gate_open = LegMarketInfo(
+        venue="GATE", symbol="BTC", raw_symbol="BTC_USDT", instrument_id=spec_gate.instrument_id,
+        asset_class="CRYPTO", interval_h=8, next_settle_ts=now_s + 4 * HOUR, r8_bps_h=2.5, r24_bps_h=2.5,
+        current_rate_bps_h=2.5, mark_price=60120.0, prev_1h_price=60000.0, bid=60118.0, ask=60122.0,
+        vol24_usd=100_000_000.0, vol1h_usd=5_000_000.0, fetched_ts=now_s, oi_usd=1_800_000_000.0,
+    )
+    strat._apply_slow_snapshot({"BTC": {"HL": hl_open, "GATE": gate_open}}, poll_ts_s=now_s)
+    assert spec_gate.instrument_id in pub_feed._desired_subs
+    assert spec_hl.instrument_id in sub_calls and spec_gate.instrument_id not in sub_calls
+
+    active = led.active_positions()
+    assert len(active) == 1
+    pid = next(iter(active))
+    assert active[pid]["long_venue"] == "HL" and active[pid]["short_venue"] == "GATE"
+
+    # Simulate HL maker fill crossing BBO -> triggers Gate short IOC hedge in contracts (8 contracts = 0.0008 BTC)
+    clock[0] = float(now_s + 2)
+    strat._ingest_quote(spec_hl.instrument_id, 59997.0, 59998.0, (now_s + 2) * 1_000_000_000)
+    # Drive remaining slice up to leg_notional_usd=100 ($50 slice 2) via fast-risk timer
+    gate_open_ord = next(
+        o for o in strat.paper_gateway.orders.values() if o["instrument_id"] == spec_gate.instrument_id
+    )
+    assert gate_open_ord["filled_base_qty"] == D("0.0008")
+    clock[0] = float(now_s + 5)
+    strat._on_fast_risk_timer(None)
+    clock[0] = float(now_s + 6)
+    strat._ingest_quote(spec_hl.instrument_id, 59996.0, 59997.0, (now_s + 6) * 1_000_000_000)
+    clock[0] = float(now_s + 7)
+    strat._on_fast_risk_timer(None)
+    pos_open = led.active_positions()[pid]
+    assert pos_open["status"] == "OPEN"
+    assert D(pos_open["long_base_qty"]) == D("0.0016")
+    assert D(pos_open["short_base_qty"]) == D("0.0016")
+
+    # Book Gate funding settlement at +4h (positive rate = 20 bps -> short GATE receives)
+    t_settle = now_s + 4 * HOUR
+    strat.feed._detail_cache[("GATE", "BTC")] = {
+        "fetched_ts": t_settle,
+        "r8": 2.5,
+        "r24": 2.5,
+        "current_rate_bps_h": 2.5,
+        "iv": 8,
+        "next_settle_ts": now_s + 12 * HOUR,
+        "prev_1h_price": 60000.0,
+        "vol1h_usd": 5_000_000.0,
+        "settle_events": ((t_settle, 20.0),),
+    }
+    clock[0] = float(t_settle + 10)
+    strat._apply_slow_snapshot(
+        {
+            "BTC": {
+                "HL": replace(hl_open, fetched_ts=t_settle + 10),
+                "GATE": replace(gate_open, fetched_ts=t_settle + 10, next_settle_ts=now_s + 12 * HOUR),
+            }
+        },
+        poll_ts_s=t_settle + 10,
+    )
+    assert led.get_position_funding_pnl(pid) > D("0")
+
+    # After min_hold_h=6h, carry decays -> sliced close completes and marks position CLOSED
+    t_close = now_s + 7 * HOUR
+    clock[0] = float(t_close)
+    strat._ingest_quote(spec_hl.instrument_id, 59999.0, 60001.0, t_close * 1_000_000_000)
+    pub_feed._enqueue_quote((spec_gate.instrument_id, 60118.0, 60122.0, t_close * 1_000_000_000))
+    strat._drain_external_events()
+    strat._apply_slow_snapshot(
+        {
+            "BTC": {
+                "HL": replace(hl_open, fetched_ts=t_close, r8_bps_h=0.0),
+                "GATE": replace(gate_open, fetched_ts=t_close, r8_bps_h=0.0, current_rate_bps_h=0.0, next_settle_ts=now_s + 12 * HOUR),
+            }
+        },
+        poll_ts_s=t_close,
+    )
+    assert led.active_positions()[pid]["status"] == "CLOSING"
+
+    # Cross HL close makers (anchored to Gate mid ~60120) twice -> triggers Gate BUY IOC reduce-only close in contracts
+    for idx, dt in enumerate((1, 3)):
+        clock[0] = float(t_close + dt)
+        px_b = 60125.0 + idx
+        strat._ingest_quote(spec_hl.instrument_id, px_b, px_b + 1.0, (t_close + dt) * 1_000_000_000)
+        clock[0] = float(t_close + dt + 1)
+        strat._on_fast_risk_timer(None)
+
+    assert pid not in led.active_positions()
+    closed_row = dict(led.conn.execute("SELECT * FROM positions WHERE position_id=?", (pid,)).fetchone())
+    assert closed_row["status"] == "CLOSED"
+    assert closed_row["close_reason"] == "carry_decay"
+    assert D(closed_row["funding_pnl_usd"]) > D("0")
+    assert D(closed_row["fee_usd"]) > D("0")
+    assert D(closed_row["realized_pnl_usd"]) == (
+        D(closed_row["price_pnl_usd"]) + D(closed_row["funding_pnl_usd"]) - D(closed_row["fee_usd"])
+    )
+    gate_orders = [
+        dict(r)
+        for r in led.conn.execute(
+            "SELECT * FROM orders WHERE position_id=? AND venue='GATE' ORDER BY created_ts ASC",
+            (pid,),
+        ).fetchall()
+    ]
+    assert len(gate_orders) == 4
+    assert all(D(o["qty_contracts"]) == D("8") and D(o["base_qty"]) == D("0.0008") for o in gate_orders)
+
+    # Verify unsubscribe hysteresis routes .GATE unsubscribe to GatePublicQuoteFeed
+    t_unsub = t_close + 700
+    clock[0] = float(t_unsub)
+    strat._apply_slow_snapshot({}, poll_ts_s=t_unsub)
+    assert spec_gate.instrument_id not in pub_feed._desired_subs
+    assert spec_hl.instrument_id in unsub_calls and spec_gate.instrument_id not in unsub_calls
+
+    # Verify recorder captured slow_snapshots (with Gate oi/r8/r24) and fast_bbo (with .GATE)
+    rec.close()
+    slow_file = next(rec_dir.glob("slow_snapshots_*.jsonl.gz"))
+    fast_file = next(rec_dir.glob("fast_bbo_*.jsonl.gz"))
+    with gzip.open(slow_file, "rt", encoding="utf-8") as fh:
+        slow_rows = [json.loads(line) for line in fh]
+    with gzip.open(fast_file, "rt", encoding="utf-8") as fh:
+        fast_rows = [json.loads(line) for line in fh]
+    assert any(leg["v"] == "GATE" and leg["oi"] == pytest.approx(1_800_000_000.0) for row in slow_rows for leg in row["legs"])
+    assert any(row["iid"] == spec_gate.instrument_id for row in fast_rows)
+    decoded = _decode_slow_snapshot(slow_rows[0], now_s)
+    assert decoded["BTC"]["GATE"].oi_usd == pytest.approx(1_800_000_000.0)
+    led.close()
+
+
+def test_gate_safety_boundary_refuses_live_and_readonly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    gate_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-gate.toml")
+
+    # build_data_clients skips GATE cleanly (same as BITGET)
+    assert build_data_clients(replace(gate_plan, venues=("GATE",))) == []
+
+    # Account reader refuses GATE
+    with pytest.raises(StartupSnapshotError, match="GATE"):
+        CarryStartupAccountReader(environment="mainnet", environ={}).fetch_startup_snapshot(("GATE",))
+
+    # Execution clients / runtime / strategy refuse live & readonly when GATE is configured
+    with pytest.raises(CarryConfigError, match="GATE"):
+        build_execution_clients(gate_plan, environ={})
+    for bad_mode in ("live", "readonly"):
+        bad_plan = replace(gate_plan, mode=bad_mode, state_path=tmp_path / f"{bad_mode}.sqlite3")
+        with pytest.raises(CarryConfigError, match="GATE"):
+            build_live_node(bad_plan, mode=bad_mode)
+        with pytest.raises(CarryConfigError, match="GATE"):
+            run_node(bad_plan, mode=bad_mode, execute_live=(bad_mode == "live"), duration_secs=1)
+        led = CarryLedger(tmp_path / f"led_{bad_mode}.sqlite3", bad_plan.fingerprint(), ledger_domain="live")
+        try:
+            with pytest.raises(CarryConfigError, match="GATE"):
+                _create_carry_strategy(bad_plan, led, mode=bad_mode)
+        finally:
+            led.close()
+
+    # CLI refuses live & readonly across --dry-run, --run, and --execute-live
+    for bad_mode, extra_flags in (
+        ("readonly", ["--dry-run"]),
+        ("readonly", ["--run"]),
+        ("live", ["--dry-run"]),
+        ("live", ["--run", "--execute-live"]),
+    ):
+        cfg = tmp_path / f"gate_{bad_mode}.toml"
+        cfg.write_text(
+            f'schema_version = 1\nmode = "{bad_mode}"\nstate_path = "s.sqlite3"\nvenues = ["HL", "GATE"]\n',
+            encoding="utf-8",
+        )
+        rc = carry_cli_main(["--config", str(cfg), *extra_flags])
+        assert rc == 2
+        err_txt = capsys.readouterr().err
+        assert "GATE" in err_txt and "paper" in err_txt

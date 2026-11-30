@@ -1,4 +1,4 @@
-"""Read-only public REST slow-layer aggregator for HL, Lighter, OKX, Bybit, and Bitget."""
+"""Read-only public REST slow-layer aggregator for HL, Lighter, OKX, Bybit, Bitget, and Gate.io."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
@@ -575,6 +575,100 @@ def parse_bitget_tickers(
     return out
 
 
+def _validate_gate_public_list_resp(resp: Any, endpoint: str) -> list[Any]:
+    """Validate Gate.io v4 public REST endpoint returns a list payload."""
+    if not isinstance(resp, list):
+        raise ValueError(f"gate {endpoint} non-list response")
+    return resp
+
+
+def parse_gate_tickers(
+    contracts_payload: Any,
+    tickers_payload: Any,
+    *,
+    now_s: int = 0,
+    close_only_symbols: set[str] | frozenset[str] = frozenset(),
+) -> dict[str, LegMarketInfo]:
+    """Normalize Gate.io USDT perpetual contracts + tickers with unilateral USD OI."""
+    from .gate_feed import _parse_optional_float, gate_instrument_id, parse_gate_contracts
+
+    contracts_map = parse_gate_contracts(contracts_payload)
+    if not contracts_map or not isinstance(tickers_payload, list):
+        return {}
+    close_only_allow = {str(s).strip().upper() for s in close_only_symbols}
+
+    out: dict[str, LegMarketInfo] = {}
+    for r in tickers_payload:
+        if not isinstance(r, dict):
+            continue
+        raw_sym = str(r.get("contract") or "").strip().upper()
+        if raw_sym not in contracts_map:
+            continue
+        _spec, meta = contracts_map[raw_sym]
+        sym = str(meta["symbol"])
+        if meta.get("close_only") and sym.upper() not in close_only_allow and raw_sym not in close_only_allow:
+            continue
+        try:
+            mark = float(r.get("mark_price") or r.get("last") or 0.0)
+            bid = float(r.get("highest_bid") or mark or 0.0)
+            ask = float(r.get("lowest_ask") or mark or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if (
+            not math.isfinite(mark)
+            or not math.isfinite(bid)
+            or not math.isfinite(ask)
+            or mark <= 0.0
+            or bid <= 0.0
+            or ask < bid
+        ):
+            continue
+
+        iv = max(1, int(meta.get("fund_interval_h") or 8))
+        fr_val = _parse_optional_float(r.get("funding_rate"), nonneg=False)
+        if fr_val is None:
+            fr_val = meta.get("funding_rate")
+        rate_bps_h = (fr_val * 1e4 / max(1, iv)) if fr_val is not None else None
+
+        nxt_settle = meta.get("funding_next_apply")
+        if nxt_settle is None or int(nxt_settle) <= 0:
+            nxt_settle = next_hourly_settle_ts(now_s, iv) if now_s > 0 else 0
+
+        vol_raw = r.get("volume_24h_settle") if r.get("volume_24h_settle") not in (None, "") else r.get("volume_24h_quote")
+        vol24 = _opt_nonneg_float(vol_raw) or 0.0
+        asset_class = "RWA" if meta.get("is_rwa") else classify_asset(sym)
+
+        # Gate contracts[].position_size is unilateral long OI (contracts); tickers[].total_size is 2x (long + short).
+        qm = float(meta["quanto_multiplier"])
+        oi_contracts = meta.get("position_size")
+        if oi_contracts is None:
+            tot_contracts = _opt_nonneg_float(r.get("total_size"))
+            oi_contracts = (0.5 * tot_contracts) if tot_contracts is not None else None
+        oi_usd = _opt_nonneg_float(oi_contracts * qm * mark) if oi_contracts is not None else None
+
+        out[sym] = LegMarketInfo(
+            venue="GATE",
+            symbol=sym,
+            raw_symbol=raw_sym,
+            instrument_id=gate_instrument_id(raw_sym),
+            asset_class=asset_class,
+            interval_h=iv,
+            next_settle_ts=int(nxt_settle),
+            r8_bps_h=None,
+            r24_bps_h=None,
+            current_rate_bps_h=rate_bps_h,
+            mark_price=mark,
+            prev_1h_price=None,
+            bid=bid,
+            ask=ask,
+            vol24_usd=vol24,
+            vol1h_usd=None,
+            fetched_ts=now_s,
+            oi_usd=oi_usd,
+        )
+    return out
+
+
 def compute_trailing_rates(settle_events: list[tuple[int, float]], now_s: int, default_iv: int) -> tuple[float | None, float | None, int]:
     """Compute causal trailing 8h and 24h bps/h strictly from settlements <= now_s."""
     past = sorted((ts, val) for ts, val in settle_events if ts <= now_s)
@@ -615,12 +709,15 @@ class PublicCarryFeed:
         self._hl_info_url = HL_INFO_URL if is_main else HL_TESTNET_INFO_URL
         self._lighter_base = LIGHTER_BASE if is_main else LIGHTER_TESTNET_BASE
         from .bitget_gateway import BITGET_REST_BASE
+        from .gate_feed import GATE_DECIMAL_HEADER, GATE_REST_BASE, GATE_TESTNET_REST_BASE
 
         self._bybit_base = BYBIT_BASE if is_main else BYBIT_TESTNET_BASE
         self._okx_base = OKX_BASE
         self._okx_headers: dict[str, str] | None = None if is_main else {"x-simulated-trading": "1"}
         self._bitget_base = BITGET_REST_BASE
         self._bitget_headers: dict[str, str] | None = None if is_main else {"paptrading": "1"}
+        self._gate_base = GATE_REST_BASE if is_main else GATE_TESTNET_REST_BASE
+        self._gate_headers: dict[str, str] = dict(GATE_DECIMAL_HEADER)
         self._http = http_get
         self._http_accepts_headers = _callable_accepts_headers(http_get)
         self._max_detail_refreshes = max_detail_refreshes_per_cycle
@@ -636,6 +733,8 @@ class PublicCarryFeed:
         self._bitget_contracts_expired: bool = False
         self._bitget_entry_paused: bool = False
         self._bitget_meta_lock = threading.Lock()
+        self._gate_specs: dict[str, InstrumentSpec] = {}
+        self._gate_meta_lock = threading.Lock()
         self._detail_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._last_detail_attempt_ts: dict[str, int] = {}
         self._byb_explicit_iv_raw: set[str] = set()
@@ -651,6 +750,11 @@ class PublicCarryFeed:
                     for iid, spec in self._bitget_specs.items()
                 }
             return dict(self._bitget_specs)
+
+    def gate_instrument_specs(self) -> dict[str, InstrumentSpec]:
+        """Return cached Gate.io InstrumentSpec entries keyed by instrument_id."""
+        with self._gate_meta_lock:
+            return dict(self._gate_specs)
 
     def _request(
         self,
@@ -787,6 +891,11 @@ class PublicCarryFeed:
                 else:
                     nxt = next_hourly_settle_ts(leg.fetched_ts, max(1, int(iv)))
         elif leg.venue == "BITGET":
+            if leg.interval_h > 0:
+                iv = leg.interval_h
+            if leg.next_settle_ts > 0:
+                nxt = leg.next_settle_ts
+        elif leg.venue == "GATE":
             if leg.interval_h > 0:
                 iv = leg.interval_h
             if leg.next_settle_ts > 0:
@@ -966,6 +1075,47 @@ class PublicCarryFeed:
                 vol1h = float(cd[-1][6]) if len(cd[-1]) > 6 else float(cd[-1][5]) * float(cd[-1][4])
                 if len(cd) >= 2:
                     prev_1h = float(cd[-2][4])
+
+        elif leg.venue == "GATE":
+            live_iv = leg.interval_h
+            q = urllib.parse.quote(leg.raw_symbol)
+            fh_resp = _validate_gate_public_list_resp(
+                self._request(
+                    f"{self._gate_base}/funding_rate?contract={q}&limit=30",
+                    None,
+                    headers=self._gate_headers,
+                ),
+                "funding_rate",
+            )
+            for r in fh_resp:
+                if not isinstance(r, dict):
+                    continue
+                ts = ((int(r["t"]) + 60) // HOUR) * HOUR
+                settle_events.append((ts, float(r["r"]) * 1e4))
+            cd_resp = _validate_gate_public_list_resp(
+                self._request(
+                    f"{self._gate_base}/candlesticks?contract={q}&interval=1h&limit=3",
+                    None,
+                    headers=self._gate_headers,
+                ),
+                "candlesticks",
+            )
+            cd = sorted((r for r in cd_resp if isinstance(r, dict)), key=lambda r: int(r["t"]))
+            if cd:
+                last_c = cd[-1]
+                sum_v = _opt_nonneg_float(last_c.get("sum"))
+                if sum_v is not None:
+                    vol1h = sum_v
+                else:
+                    with self._gate_meta_lock:
+                        spec = self._gate_specs.get(leg.instrument_id)
+                    qm = float(spec.contract_multiplier) if spec is not None else 1.0
+                    v_raw = _opt_nonneg_float(last_c.get("v"))
+                    c_raw = _opt_nonneg_float(last_c.get("c"))
+                    if v_raw is not None and c_raw is not None:
+                        vol1h = v_raw * qm * c_raw
+                if len(cd) >= 2:
+                    prev_1h = float(cd[-2]["c"])
 
         r8, r24, iv = compute_trailing_rates(settle_events, now_s, live_iv or leg.interval_h)
         if live_iv is not None:
@@ -1210,6 +1360,39 @@ class PublicCarryFeed:
                     succeeded_venues.append("BITGET")
             except Exception as exc:
                 venue_errors["BITGET"] = f"{type(exc).__name__}: {exc}"
+        if "GATE" in self.venues:
+            try:
+                from .gate_feed import parse_gate_contracts
+
+                gate_contracts = _validate_gate_public_list_resp(
+                    self._request(
+                        f"{self._gate_base}/contracts",
+                        None,
+                        headers=self._gate_headers,
+                    ),
+                    "contracts",
+                )
+                gate_tickers = _validate_gate_public_list_resp(
+                    self._request(
+                        f"{self._gate_base}/tickers",
+                        None,
+                        headers=self._gate_headers,
+                    ),
+                    "tickers",
+                )
+                parsed_gate = parse_gate_contracts(gate_contracts)
+                with self._gate_meta_lock:
+                    self._gate_specs = {spec.instrument_id: spec for spec, _ in parsed_gate.values()}
+                gate_legs = parse_gate_tickers(
+                    gate_contracts,
+                    gate_tickers,
+                    now_s=ts,
+                    close_only_symbols=prio,
+                )
+                _merge(gate_legs)
+                succeeded_venues.append("GATE")
+            except Exception as exc:
+                venue_errors["GATE"] = f"{type(exc).__name__}: {exc}"
 
         self.last_venue_errors = dict(venue_errors)
         if self.venues and not succeeded_venues:
