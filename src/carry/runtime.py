@@ -977,7 +977,11 @@ def _create_carry_strategy(
                                 pid, specs=specs_now, quotes=self.live_quotes, mids=fresh_mids, reason=reason, now_s=now_s
                             )
                     self.controller.advance_pending_slices(
-                        specs=specs_now, quotes=self.live_quotes, mids=fresh_mids, now_s=now_s
+                        specs=specs_now,
+                        quotes=self.live_quotes,
+                        mids=fresh_mids,
+                        now_s=now_s,
+                        snapshot=self.snapshot or None,
                     )
             if not self._shutdown_requested.is_set() and not self.controller.is_stopping:
                 self._consume_pending_slow_snapshot()
@@ -1249,7 +1253,11 @@ def _create_carry_strategy(
                     subscribed_count=len(self.subs.active_instruments),
                 )
 
-            oi_skips = {k: skip_reasons[k] for k in ("dex_oi_cap", "oi_missing", "low_oi") if skip_reasons.get(k)}
+            oi_skips = {
+                k: skip_reasons[k]
+                for k in ("dex_oi_cap", "dex_oi_cap_unavailable", "oi_missing", "low_oi")
+                if skip_reasons.get(k)
+            }
             oi_suffix = f" oi_skip=({','.join(f'{k}:{v}' for k, v in oi_skips.items())})" if oi_skips else ""
             self.log.info(
                 f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)}){oi_suffix}"

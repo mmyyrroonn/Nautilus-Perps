@@ -32,6 +32,7 @@ from carry.limits import LimitValidationError, exact_decimal  # noqa: E402
 from carry.risk import BasisStopTracker, CarryInversionTracker, FastRiskEvaluator  # noqa: E402
 from carry.signal import (  # noqa: E402
     EntryCandidate,
+    check_entry_oi_gates,
     estimate_exec_basis_bps,
     evaluate_entry_candidates,
     select_cex_exit_defer_ts,
@@ -331,6 +332,7 @@ def replay_tape(
         "vetoed_window_recv_within_h_plus_defer": 0,
         "close_vacuum_defers": 0,
         "skip_dex_oi_cap": 0,
+        "skip_dex_oi_cap_unavailable": 0,
         "skip_oi_missing": 0,
         "skip_low_oi": 0,
     }
@@ -338,6 +340,7 @@ def replay_tape(
     live_quotes: dict[str, tuple[float, float, float]] = {}
     live_mids: dict[str, tuple[float, float]] = {}
     last_leg_info: dict[tuple[str, str], LegMarketInfo] = {}
+    latest_snapshot: dict[str, dict[str, LegMarketInfo]] = {}
     active_positions: dict[str, _SimPosition] = {}
     closed_trades: list[dict[str, Any]] = []
     aborted_entries = 0
@@ -713,6 +716,21 @@ def replay_tape(
                     pos.status = "OPEN"
                     pos.slice_attempts = 0
                 return
+            if latest_snapshot and not _is_sim_imbalanced(pos, now_f):
+                sym_snap = latest_snapshot.get(pos.symbol, {})
+                oi_gate_err = check_entry_oi_gates(
+                    sym_snap.get(pos.long_venue),
+                    sym_snap.get(pos.short_venue),
+                    effective_policy,
+                )
+                if oi_gate_err is not None:
+                    if pos.long_base_qty <= 0 and pos.short_base_qty <= 0:
+                        active_positions.pop(pos.position_id, None)
+                        aborted_entries += 1
+                    elif pos.long_base_qty > 0 and pos.short_base_qty > 0:
+                        pos.status = "OPEN"
+                        pos.slice_attempts = 0
+                    return
             if bbo_l is None or bbo_s is None:
                 return
             if not _submit_slice(pos, is_opening=True, bbo_l=bbo_l, bbo_s=bbo_s, ts_s=ts_s, now_f=now_f):
@@ -1021,6 +1039,7 @@ def replay_tape(
                 else:
                     live_mids[leg.instrument_id] = (leg.mid, ts)
 
+        latest_snapshot = snap
         _accrue_funding_for_slow(snap, ts_s)
         _check_pending_makers(ts_s, ts)
         for pos in list(active_positions.values()):
@@ -1091,6 +1110,7 @@ def replay_tape(
             skip_reasons_out=skip_reasons,
         )
         diagnostics["skip_dex_oi_cap"] += skip_reasons.get("dex_oi_cap", 0)
+        diagnostics["skip_dex_oi_cap_unavailable"] += skip_reasons.get("dex_oi_cap_unavailable", 0)
         diagnostics["skip_oi_missing"] += skip_reasons.get("oi_missing", 0)
         diagnostics["skip_low_oi"] += skip_reasons.get("low_oi", 0)
         defer_pad_s = int(effective_policy.cex_exit_defer_before_settle_mins) * 60

@@ -162,6 +162,34 @@ def estimate_exec_basis_bps(leg_l: LegMarketInfo, leg_s: LegMarketInfo) -> tuple
     return maker_exec, taker_exec
 
 
+def check_entry_oi_gates(
+    leg_l: LegMarketInfo | None,
+    leg_s: LegMarketInfo | None,
+    policy: CarryPolicy,
+) -> str | None:
+    """Return skip reason if entry violates DEX OI cap/availability or min_oi_usd, else None."""
+    for leg in (leg_l, leg_s):
+        if leg is not None and leg.at_oi_cap:
+            return "dex_oi_cap"
+    for leg in (leg_l, leg_s):
+        if leg is not None and leg.oi_cap_unknown:
+            return "dex_oi_cap_unavailable"
+    min_oi = float(policy.min_oi_usd)
+    if min_oi > 0.0:
+        if (
+            leg_l is None
+            or leg_s is None
+            or leg_l.oi_usd is None
+            or leg_s.oi_usd is None
+            or not math.isfinite(leg_l.oi_usd)
+            or not math.isfinite(leg_s.oi_usd)
+        ):
+            return "oi_missing"
+        if leg_l.oi_usd < min_oi or leg_s.oi_usd < min_oi:
+            return "low_oi"
+    return None
+
+
 def _passes_split_and_market_sanity(leg_l: LegMarketInfo, leg_s: LegMarketInfo, policy: CarryPolicy) -> tuple[bool, str | None]:
     m_l, m_s = leg_l.mid, leg_s.mid
     if m_l <= 0 or m_s <= 0:
@@ -176,19 +204,13 @@ def _passes_split_and_market_sanity(leg_l: LegMarketInfo, leg_s: LegMarketInfo, 
         return False, "spread_too_wide"
     if leg_l.at_oi_cap or leg_s.at_oi_cap:
         return False, "dex_oi_cap"
+    if leg_l.oi_cap_unknown or leg_s.oi_cap_unknown:
+        return False, "dex_oi_cap_unavailable"
     if leg_l.vol24_usd < float(policy.min_24h_vol_usd) or leg_s.vol24_usd < float(policy.min_24h_vol_usd):
         return False, "low_24h_vol"
-    min_oi = float(policy.min_oi_usd)
-    if min_oi > 0.0:
-        if (
-            leg_l.oi_usd is None
-            or leg_s.oi_usd is None
-            or not math.isfinite(leg_l.oi_usd)
-            or not math.isfinite(leg_s.oi_usd)
-        ):
-            return False, "oi_missing"
-        if leg_l.oi_usd < min_oi or leg_s.oi_usd < min_oi:
-            return False, "low_oi"
+    oi_err = check_entry_oi_gates(leg_l, leg_s, policy)
+    if oi_err is not None:
+        return False, oi_err
     if leg_l.vol1h_usd is not None and leg_l.vol1h_usd <= 0:
         return False, "zero_1h_vol_long"
     if leg_s.vol1h_usd is not None and leg_s.vol1h_usd <= 0:

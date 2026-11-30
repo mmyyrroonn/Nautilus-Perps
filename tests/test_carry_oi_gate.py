@@ -54,6 +54,7 @@ def _make_leg(
     vol24: float = 2_000_000.0,
     oi_usd: float | None = 1_000_000.0,
     at_oi_cap: bool = False,
+    oi_cap_unknown: bool = False,
 ) -> LegMarketInfo:
     iid_map = {
         "HL": f"{symbol}-USD-PERP.HYPERLIQUID",
@@ -81,6 +82,7 @@ def _make_leg(
         fetched_ts=1_800_000_000,
         oi_usd=oi_usd,
         at_oi_cap=at_oi_cap,
+        oi_cap_unknown=oi_cap_unknown,
     )
 
 
@@ -284,18 +286,18 @@ def test_hl_and_lighter_oi_cap_parsing_and_feed_isolation() -> None:
     assert hl_xyz_legs["TSLA"].at_oi_cap is True and hl_xyz_legs["TSLA"].asset_class == "RWA"
     assert hl_xyz_legs["NVDA"].at_oi_cap is False
 
-    # Lighter open_interest vs open_interest_limit
+    # Lighter open_interest (single-sided) vs open_interest_limit (two-sided = 2x)
     lt_details = {
         "order_book_details": [
             {
                 "symbol": "EQ", "market_id": 1, "market_type": "perp", "status": "active", "is_frozen": False,
                 "mark_price": "10.0", "daily_quote_token_volume": "2000000",
-                "open_interest": "500", "open_interest_limit": "500.0",
+                "open_interest": "250", "open_interest_limit": "500.0",
             },
             {
                 "symbol": "OVER", "market_id": 2, "market_type": "perp", "status": "active", "is_frozen": False,
                 "mark_price": "10.0", "daily_quote_token_volume": "2000000",
-                "open_interest": "501.5", "open_interest_limit": "500.0",
+                "open_interest": "251.5", "open_interest_limit": "500.0",
             },
             {
                 "symbol": "ZERO_LIM", "market_id": 3, "market_type": "perp", "status": "active", "is_frozen": False,
@@ -305,7 +307,7 @@ def test_hl_and_lighter_oi_cap_parsing_and_feed_isolation() -> None:
             {
                 "symbol": "OPEN", "market_id": 4, "market_type": "perp", "status": "active", "is_frozen": False,
                 "mark_price": "10.0", "daily_quote_token_volume": "2000000",
-                "open_interest": "250", "open_interest_limit": "500.0",
+                "open_interest": "249", "open_interest_limit": "500.0",
             },
             {
                 "symbol": "NO_LIM", "market_id": 5, "market_type": "perp", "status": "active", "is_frozen": False,
@@ -316,9 +318,11 @@ def test_hl_and_lighter_oi_cap_parsing_and_feed_isolation() -> None:
     }
     lt_legs = parse_lighter_snapshots(lt_details, {"funding_rates": []}, now_s=now_s)
     assert lt_legs["EQ"].at_oi_cap is True
+    assert lt_legs["EQ"].oi_usd == pytest.approx(2500.0)
     assert lt_legs["OVER"].at_oi_cap is True
     assert lt_legs["ZERO_LIM"].at_oi_cap is True
     assert lt_legs["OPEN"].at_oi_cap is False
+    assert lt_legs["OPEN"].oi_usd == pytest.approx(2490.0)
     assert lt_legs["NO_LIM"].at_oi_cap is False
 
     # PublicCarryFeed: mainnet vs testnet, detail-cache refresh propagation, and error/malformed isolation.
@@ -715,3 +719,324 @@ def test_recorder_and_replay_oi_gate_and_cap(tmp_path: Path) -> None:
     assert rep_cap_exit["summary"]["total_trades"] == 1
     assert rep_cap_exit["summary"]["open_positions_count"] == 0
     assert "carry_decay" in rep_cap_exit["by_close_reason"]
+
+
+def test_subsequent_opening_slice_enforces_refreshed_oi_gates_runtime_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_s = 1_800_000_000
+    clock = [float(now_s)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    base_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    gated_pol = replace(base_plan.policy, min_oi_usd=D("500000"))
+    plan = replace(base_plan, policy=gated_pol)
+
+    spec_l = InstrumentSpec("SOL-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.01"), price_increment=D("0.01"))
+    spec_s = InstrumentSpec("SOL-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), contract_multiplier=D("0.1"), price_increment=D("0.01"))
+    specs = {spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}
+    quotes = {spec_l.instrument_id: (99.98, 100.02), spec_s.instrument_id: (100.28, 100.32)}
+    mids = {spec_l.instrument_id: 100.0, spec_s.instrument_id: 100.3}
+
+    # 1. 0-fill OPENING aborts cleanly on refreshed cap / unknown-cap / low-OI snapshots without submitting orders.
+    for case_idx, (pid, hl_leg, expected_reason) in enumerate((
+        ("SOL-Z-CAP", _make_leg("HL", "SOL", oi_usd=1_000_000.0, at_oi_cap=True), "entry_aborted:dex_oi_cap"),
+        ("SOL-Z-UNK", _make_leg("HL", "SOL", oi_usd=1_000_000.0, oi_cap_unknown=True), "entry_aborted:dex_oi_cap_unavailable"),
+        ("SOL-Z-LOW", _make_leg("HL", "SOL", oi_usd=100_000.0), "entry_aborted:low_oi"),
+    )):
+        led = CarryLedger(tmp_path / f"zero_{case_idx}.sqlite3", plan.fingerprint(), ledger_domain="paper")
+        gw = DelayedAsyncVenueGateway()
+        gw.register_spec(spec_l)
+        gw.register_spec(spec_s)
+        ctrl = CarryExecutionController(ledger=led, gateway=gw, risk=plan.risk, runtime=plan.runtime, policy=gated_pol)
+        led.create_position(
+            position_id=pid, symbol="SOL", long_venue="HL", short_venue="OKX",
+            iid_long=spec_l.instrument_id, iid_short=spec_s.instrument_id,
+            opened_ts=now_s - 5, entry_l=100.0, entry_s=100.3, entry_basis_bps=30.0, target_base_qty=D("0.98"),
+        )
+        snap = {"SOL": {"HL": hl_leg, "OKX": _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=2.0, r24=2.0, oi_usd=1_000_000.0)}}
+        assert ctrl.advance_pending_slices(specs=specs, quotes=quotes, mids=mids, now_s=now_s, snapshot=snap) == []
+        assert gw.submitted == []
+        row = dict(led.conn.execute("SELECT status, close_reason FROM positions WHERE position_id=?", (pid,)).fetchone())
+        assert row == {"status": "CLOSED", "close_reason": expected_reason}
+        led.close()
+
+    # 2. Balanced partial-fill OPENING (Codex Round-1 repro): fast timer MUST NOT submit extra opening slices; promotes to OPEN.
+    led_p = CarryLedger(tmp_path / "partial.sqlite3", plan.fingerprint(), ledger_domain="paper")
+    gw_p = DelayedAsyncVenueGateway()
+    gw_p.register_spec(spec_l)
+    gw_p.register_spec(spec_s)
+    strat = _create_carry_strategy(plan, led_p, mode="paper")
+    strat.gateway = gw_p
+    strat.controller.gateway = gw_p
+    strat.reconciled = True
+    strat._specs_from_cache = lambda: specs
+    strat.subscribe_quotes = lambda _iid: None
+    strat.unsubscribe_quotes = lambda _iid: None
+    strat.live_quotes = dict(quotes)
+    strat.live_quote_ts = {k: float(now_s) for k in quotes}
+    strat.live_mids = dict(mids)
+    strat.live_mid_ts = {k: float(now_s) for k in mids}
+
+    led_p.create_position(
+        position_id="SOL-PARTIAL", symbol="SOL", long_venue="HL", short_venue="OKX",
+        iid_long=spec_l.instrument_id, iid_short=spec_s.instrument_id,
+        opened_ts=now_s - 5, entry_l=100.0, entry_s=100.3, entry_basis_bps=30.0, target_base_qty=D("0.98"),
+    )
+    led_p.update_position_status("SOL-PARTIAL", status="OPENING", ts_s=now_s - 4, long_base_qty=D("0.49"), short_base_qty=D("0.49"))
+
+    snap_capped_low = {
+        "SOL": {
+            "HL": _make_leg("HL", "SOL", r8=0.0, r24=0.0, bid=99.98, ask=100.02, oi_usd=50_000.0, at_oi_cap=True),
+            "OKX": _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=2.0, r24=2.0, bid=100.28, ask=100.32, oi_usd=1_000_000.0),
+        }
+    }
+    strat._apply_slow_snapshot(snap_capped_low, poll_ts_s=now_s)
+    strat._on_fast_risk_timer(None)
+    assert gw_p.submitted == []
+    assert led_p.active_positions()["SOL-PARTIAL"]["status"] == "OPEN"
+
+    # 3. Reduce-only close STILL executes when snapshot is capped, oi_cap_unknown, and low OI.
+    assert strat.controller.start_sliced_close(
+        "SOL-PARTIAL", specs=specs, quotes=quotes, mids=mids, reason="carry_decay", now_s=now_s + 1,
+    )
+    assert len(gw_p.submitted) >= 1
+    assert all(o["reduce_only"] is True for o in gw_p.submitted)
+    led_p.close()
+
+    # 4. Imbalanced OPENING hedge is NEVER blocked by refreshed OI / cap gates.
+    led_imb = CarryLedger(tmp_path / "imb.sqlite3", plan.fingerprint(), ledger_domain="paper")
+    gw_imb = DelayedAsyncVenueGateway()
+    gw_imb.register_spec(spec_l)
+    gw_imb.register_spec(spec_s)
+    ctrl_imb = CarryExecutionController(ledger=led_imb, gateway=gw_imb, risk=plan.risk, runtime=plan.runtime, policy=gated_pol)
+    uncapped_cand = EntryCandidate(
+        symbol="SOL",
+        long_venue="HL",
+        short_venue="OKX",
+        long_leg=_make_leg("HL", "SOL", r8=0.0, r24=0.0, bid=99.98, ask=100.02, oi_usd=1_000_000.0),
+        short_leg=_make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=2.0, r24=2.0, bid=100.14, ask=100.18, oi_usd=1_000_000.0),
+        route_cat="DEX-CEX",
+        carry_8h_bps_h=2.0,
+        carry_24h_bps_h=2.0,
+        basis_bps=16.0,
+        rt_cost_bps=15.0,
+        net_score_bps_h=1.375,
+    )
+    pid_imb, err_imb = ctrl_imb.start_entry(uncapped_cand, specs=specs, now_s=now_s)
+    assert pid_imb is not None and err_imb is None
+    mk_coid = gw_imb.submitted[0]["client_order_id"]
+    gw_imb.deliver_fill(mk_coid, filled_base_qty=D("0.49"), avg_fill_price=D("99.98"))
+    # Snapshot gating must not cancel/block hedging an imbalanced maker fill.
+    ctrl_imb.advance_pending_slices(specs=specs, quotes=quotes, mids=mids, now_s=now_s + 1, snapshot=snap_capped_low)
+    ctrl_imb.poll_active_orders(live_mids=mids, now_s=now_s + 1, live_quotes=quotes)
+    hg_coids = [o["client_order_id"] for o in gw_imb.submitted if o["side"] == "SELL" and o["venue"] == "OKX" and o["order_type"] == "IOC"]
+    assert len(hg_coids) == 1
+    # Even if hedge cancels unfilled leaving naked exposure, advance_pending_slices must not abort/promote it and emergency unwind still fires.
+    gw_imb.deliver_cancel(hg_coids[0], filled_base_qty=D("0"))
+    ctrl_imb.poll_active_orders(live_mids=mids, now_s=now_s + 2, live_quotes=quotes)
+    ctrl_imb.advance_pending_slices(specs=specs, quotes=quotes, mids=mids, now_s=now_s + 2, snapshot=snap_capped_low)
+    assert led_imb.active_positions()[pid_imb]["status"] == "OPENING"
+    ctrl_imb.emergency_close_position(pid_imb, specs=specs, reason="unhedged_timeout", now_s=now_s + 15, live_mids=mids)
+    assert led_imb.active_positions()[pid_imb]["status"] == "CLOSING"
+    assert any(o["reduce_only"] is True and o["side"] == "SELL" and o["venue"] == "HL" for o in gw_imb.submitted)
+    led_imb.close()
+
+    # 5. Replay (replay_tape): refreshed slow snapshot gating mid-OPENING blocks slice 2, promotes to OPEN, and still closes cleanly at +7h.
+    t0 = 1_800_050_400
+    hl_iid, okx_iid = spec_l.instrument_id, spec_s.instrument_id
+
+    def _srow(v: str, iid: str, ih: int, ns: int, r8: float, b: float, a: float, *, oi: float, oi_cap: bool = False) -> dict:
+        row = {
+            "s": "SOL", "v": v, "ac": "CRYPTO", "iid": iid, "ih": ih, "ns": ns,
+            "r8": r8, "r24": r8, "cr": r8, "mp": 0.5 * (b + a), "b": b, "a": a,
+            "v24": 2_000_000.0, "v1": 50_000.0, "oi": oi,
+        }
+        if oi_cap:
+            row["oi_cap"] = True
+        return row
+
+    for mode_name, mid_oi, mid_cap, pol_min_oi in (
+        ("oi_cap", 1_000_000.0, True, D("0")),
+        ("low_oi", 50_000.0, False, D("200000")),
+    ):
+        tdir = tmp_path / f"replay_mid_{mode_name}"
+        tdir.mkdir()
+        t_exit = t0 + 7 * HOUR
+        _write_gz(
+            tdir / "slow_snapshots_20270115.jsonl.gz",
+            [
+                {"ts": t0, "legs": [
+                    _srow("HL", hl_iid, 1, t0 + HOUR, 0.0, 99.98, 100.02, oi=1_000_000.0, oi_cap=False),
+                    _srow("OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 100.13, 100.17, oi=1_000_000.0),
+                ]},
+                # Second slow snapshot arrives at t0+5 (before slice 1 fills at t0+6) with mid-entry gate triggered.
+                {"ts": t0 + 5, "legs": [
+                    _srow("HL", hl_iid, 1, t0 + HOUR, 0.0, 99.98, 100.02, oi=mid_oi, oi_cap=mid_cap),
+                    _srow("OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 100.13, 100.17, oi=1_000_000.0),
+                ]},
+            ],
+        )
+        _write_gz(
+            tdir / "fast_bbo_20270115.jsonl.gz",
+            [
+                {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.13, "a": 100.17, "m": 100.15},
+                # Slice 1 fills at t0+6 after t0+5 slow snapshot; slice 2 must NOT be submitted!
+                {"ts": t0 + 6.0, "iid": hl_iid, "b": 99.96, "a": 99.98, "m": 99.97},
+                {"ts": t0 + 7.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+            ],
+        )
+        _write_gz(
+            tdir / "slow_snapshots_20270116.jsonl.gz",
+            [{"ts": t_exit, "legs": [
+                _srow("HL", hl_iid, 1, t_exit + HOUR, 0.0, 99.98, 100.02, oi=mid_oi, oi_cap=mid_cap),
+                _srow("OKX", okx_iid, 8, t_exit + 2 * HOUR, 0.1, 100.00, 100.04, oi=1_000_000.0),
+            ]}],
+        )
+        _write_gz(
+            tdir / "fast_bbo_20270116.jsonl.gz",
+            [
+                {"ts": t_exit + 0.4, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+                {"ts": t_exit + 0.5, "iid": okx_iid, "b": 100.00, "a": 100.04, "m": 100.02},
+                {"ts": t_exit + 1.0, "iid": hl_iid, "b": 100.03, "a": 100.05, "m": 100.04},
+                {"ts": t_exit + 2.0, "iid": hl_iid, "b": 100.05, "a": 100.07, "m": 100.06},
+            ],
+        )
+        rep = replay_tape(tape_dir=tdir, plan=replace(base_plan, policy=replace(base_plan.policy, min_oi_usd=pol_min_oi)), execution_mode="hybrid")
+        assert rep["summary"]["total_trades"] == 1
+        assert rep["summary"]["open_positions_count"] == 0
+        # Only 1 opening slice + 1 closing slice (2 maker + 2 taker), NOT 2 opening slices (4 + 4).
+        assert rep["summary"]["maker_orders_submitted"] == 2
+        assert rep["summary"]["maker_orders_filled"] == 2
+        assert rep["summary"]["taker_orders_submitted"] == 2
+
+
+def test_hl_cold_cache_oi_cap_failure_fails_closed_without_polluting_tape(tmp_path: Path) -> None:
+    now_s = 1_800_000_000
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+
+    cap_behavior: dict[str, object] = {"main": TimeoutError("cold timeout"), "xyz": TimeoutError("xyz cold timeout")}
+
+    def fake_http(url: str, body: dict | None = None, **_kw):
+        if "hyperliquid" in url:
+            rt = (body or {}).get("type")
+            if rt == "metaAndAssetCtxs":
+                if (body or {}).get("dex") == "xyz":
+                    return [
+                        {"universe": [{"name": "xyz:TSLA"}]},
+                        [{"markPx": "250", "midPx": "250", "funding": "0.00001", "dayNtlVlm": "5000000", "openInterest": "1000"}],
+                    ]
+                return [
+                    {"universe": [{"name": "SOL"}]},
+                    [{"markPx": "100", "midPx": "100", "funding": "0.00001", "dayNtlVlm": "5000000", "openInterest": "5000"}],
+                ]
+            if rt == "perpsAtOpenInterestCap":
+                key = "xyz" if (body or {}).get("dex") == "xyz" else "main"
+                val = cap_behavior[key]
+                if isinstance(val, Exception):
+                    raise val
+                return val
+            if rt == "fundingHistory":
+                return [{"time": (now_s - HOUR) * 1000, "fundingRate": "0.0"}]
+            if rt == "candleSnapshot":
+                return [
+                    {"t": (now_s - 7200) * 1000, "c": "100", "v": "100"},
+                    {"t": (now_s - 3600) * 1000, "c": "100", "v": "100"},
+                ]
+        if "okx.com" in url:
+            if "public/instruments" in url:
+                return {"data": [{"instId": "SOL-USDT-SWAP", "state": "live", "settleCcy": "USDT"}, {"instId": "TSLA-USDT-SWAP", "state": "live", "settleCcy": "USDT"}]}
+            if "market/tickers" in url:
+                return {"data": [
+                    {"instId": "SOL-USDT-SWAP", "last": "100.20", "bidPx": "100.18", "askPx": "100.22", "volCcy24h": "200000"},
+                    {"instId": "TSLA-USDT-SWAP", "last": "250.50", "bidPx": "250.45", "askPx": "250.55", "volCcy24h": "200000"},
+                ]}
+            if "instId=ANY" in url:
+                return {"data": [
+                    {"instId": "SOL-USDT-SWAP", "fundingRate": "0.0016", "fundingTime": str((now_s + 2 * HOUR) * 1000), "nextFundingTime": str((now_s + 10 * HOUR) * 1000)},
+                    {"instId": "TSLA-USDT-SWAP", "fundingRate": "0.0016", "fundingTime": str((now_s + 2 * HOUR) * 1000), "nextFundingTime": str((now_s + 10 * HOUR) * 1000)},
+                ]}
+            if "public/open-interest" in url:
+                return {"data": [{"instId": "SOL-USDT-SWAP", "oiUsd": "2000000"}, {"instId": "TSLA-USDT-SWAP", "oiUsd": "2000000"}]}
+            if "funding-rate-history" in url:
+                return {"data": [
+                    {"fundingTime": str((now_s - HOUR) * 1000), "realizedRate": "0.0016"},
+                    {"fundingTime": str((now_s - 9 * HOUR) * 1000), "realizedRate": "0.0016"},
+                    {"fundingTime": str((now_s - 17 * HOUR) * 1000), "realizedRate": "0.0016"},
+                ]}
+            if "market/candles" in url:
+                return {"data": [[str((now_s - 7200) * 1000), "100", "100", "100", "100", "100", "0", "10000"], [str((now_s - 3600) * 1000), "100", "100", "100", "100", "100", "0", "10000"]]}
+        return {}
+
+    # 1. Cold-cache timeout fails closed on new entries without setting at_oi_cap=True or erroring HL.
+    feed = PublicCarryFeed(venues=("HL", "OKX"), environment="mainnet", http_get=fake_http)
+    snap1 = feed.poll_snapshot(now_s=now_s)
+    assert feed.last_venue_errors == {}
+    sol_hl = snap1["SOL"]["HL"]
+    assert sol_hl.at_oi_cap is False
+    assert sol_hl.oi_cap_unknown is True
+    assert snap1["TSLA"]["HL"].oi_cap_unknown is True
+
+    # Recorder does NOT write false "oi_cap": true into slow snapshots.
+    rec_dir = tmp_path / "cold_rec"
+    rec = CarryRecorder(rec_dir)
+    assert rec.record_slow_snapshot(ts_s=now_s, snapshot=snap1, candidates=[], active_count=0, subscribed_count=0)
+    rec.close()
+    raw_rec = gzip.open(next(rec_dir.glob("slow_snapshots_*.jsonl.gz")), "rt", encoding="utf-8").read()
+    assert '"oi_cap"' not in raw_rec
+
+    skips: dict[str, int] = {}
+    assert (
+        evaluate_entry_candidates(
+            snap1, open_symbols=set(), venue_notional_used={}, excluded_symbols=set(),
+            policy=plan.policy, risk=plan.risk, now_s=now_s, skip_reasons_out=skips,
+        )
+        == []
+    )
+    assert skips["dex_oi_cap_unavailable"] == 4
+    assert evaluate_watch_candidates(snap1, strict_candidates=[], open_symbols=set(), excluded_symbols=set(), policy=plan.policy, top_k=10) == []
+
+    # Controller start_entry also rejects dex_oi_cap_unavailable defensively.
+    led = CarryLedger(tmp_path / "cold_ctrl.sqlite3", plan.fingerprint(), ledger_domain="paper")
+    ctrl = CarryExecutionController(ledger=led, gateway=DelayedAsyncVenueGateway(), risk=plan.risk, runtime=plan.runtime, policy=plan.policy)
+    pid_c, err_c = ctrl.start_entry(
+        EntryCandidate(
+            symbol="SOL", long_venue="HL", short_venue="OKX",
+            long_leg=sol_hl, short_leg=snap1["SOL"]["OKX"],
+            route_cat="DEX-CEX", carry_8h_bps_h=2.0, carry_24h_bps_h=2.0,
+            basis_bps=20.0, rt_cost_bps=15.0, net_score_bps_h=1.375,
+        ),
+        specs={
+            sol_hl.instrument_id: InstrumentSpec(sol_hl.instrument_id, "HL", D("0.01"), price_increment=D("0.01")),
+            snap1["SOL"]["OKX"].instrument_id: InstrumentSpec(snap1["SOL"]["OKX"].instrument_id, "OKX", D("0.1"), D("0.1"), price_increment=D("0.01")),
+        },
+        now_s=now_s,
+    )
+    assert pid_c is None and err_c == "dex_oi_cap_unavailable"
+    led.close()
+
+    # Existing open-position carry_decay exit still works while oi_cap_unknown is True.
+    do_exit, rsn = should_exit_carry_decay(
+        opened_ts=now_s - 7 * HOUR,
+        leg_l=sol_hl,
+        leg_s=replace(snap1["SOL"]["OKX"], r8_bps_h=0.1, r24_bps_h=0.1, current_rate_bps_h=0.1),
+        policy=plan.policy,
+        now_s=now_s,
+    )
+    assert do_exit is True and rsn == "carry_decay"
+
+    # 2. Dex isolation: mainnet recovers to [] while xyz stays cold-failed -> SOL clears, TSLA stays oi_cap_unknown=True.
+    cap_behavior["main"] = []
+    cap_behavior["xyz"] = {"error": "malformed_xyz"}
+    snap2 = feed.poll_snapshot(now_s=now_s + 60)
+    assert snap2["SOL"]["HL"].oi_cap_unknown is False
+    assert snap2["TSLA"]["HL"].oi_cap_unknown is True
+    cands2 = evaluate_entry_candidates(
+        {"SOL": snap2["SOL"]}, open_symbols=set(), venue_notional_used={}, excluded_symbols=set(),
+        policy=plan.policy, risk=plan.risk, now_s=now_s + 60,
+    )
+    assert len(cands2) == 1
+    assert evaluate_entry_candidates(
+        {"TSLA": snap2["TSLA"]}, open_symbols=set(), venue_notional_used={}, excluded_symbols=set(),
+        policy=plan.policy, risk=plan.risk, now_s=now_s + 60,
+    ) == []

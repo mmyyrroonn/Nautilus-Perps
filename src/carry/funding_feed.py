@@ -163,6 +163,7 @@ class LegMarketInfo:
     market_id: int | None = None
     oi_usd: float | None = None
     at_oi_cap: bool = False
+    oi_cap_unknown: bool = False
 
     @property
     def mid(self) -> float:
@@ -215,6 +216,7 @@ def parse_hl_meta_and_ctxs(
     is_xyz: bool = False,
     now_s: int = 0,
     oi_cap_coins: Collection[str] | None = None,
+    oi_cap_unknown: bool = False,
 ) -> dict[str, LegMarketInfo]:
     """Normalize HL metaAndAssetCtxs response (sign: + = longs pay shorts)."""
     if not isinstance(payload, list) or len(payload) < 2:
@@ -267,6 +269,7 @@ def parse_hl_meta_and_ctxs(
             fetched_ts=now_s,
             oi_usd=oi_usd,
             at_oi_cap=(sym in capped_syms),
+            oi_cap_unknown=bool(oi_cap_unknown),
         )
     return out
 
@@ -298,11 +301,12 @@ def parse_lighter_snapshots(
         # Lighter open_interest_usd is two-sided (long + short = 2x notional); derive one-sided USD OI from open_interest * mark.
         oi_base = _opt_nonneg_float(d.get("open_interest"))
         oi_usd = _opt_nonneg_float(oi_base * mark) if oi_base is not None else None
+        # Lighter open_interest is single-sided base tokens while open_interest_limit is two-sided (2x).
         oi_base_dec = _opt_nonneg_decimal(d.get("open_interest"))
         oi_limit_dec = _opt_nonneg_decimal(d.get("open_interest_limit"))
         at_oi_cap = bool(
             oi_limit_dec is not None
-            and (oi_limit_dec == 0 or (oi_base_dec is not None and oi_base_dec >= oi_limit_dec))
+            and (oi_limit_dec == 0 or (oi_base_dec is not None and Decimal("2") * oi_base_dec >= oi_limit_dec))
         )
         out[sym] = LegMarketInfo(
             venue="LIGHTER",
@@ -1080,8 +1084,8 @@ class PublicCarryFeed:
             return ()
         return tuple(cached.get("settle_events", ()))
 
-    def _fetch_hl_oi_cap(self, *, is_xyz: bool) -> frozenset[str]:
-        """Fetch Hyperliquid perpsAtOpenInterestCap with cache fallback; failures never fail HL slow poll."""
+    def _fetch_hl_oi_cap(self, *, is_xyz: bool) -> frozenset[str] | None:
+        """Fetch Hyperliquid perpsAtOpenInterestCap with cache fallback; cold-cache failures return None."""
         dex_key = "xyz" if is_xyz else ""
         body: dict[str, Any] = {"type": "perpsAtOpenInterestCap"}
         if is_xyz:
@@ -1094,7 +1098,7 @@ class PublicCarryFeed:
                 return parsed
         except Exception:
             pass
-        return self._hl_oi_cap_cache.get(dex_key, frozenset())
+        return self._hl_oi_cap_cache.get(dex_key)
 
     def poll_snapshot(
         self,
@@ -1129,6 +1133,7 @@ class PublicCarryFeed:
                         is_xyz=False,
                         now_s=ts,
                         oi_cap_coins=hl_main_cap,
+                        oi_cap_unknown=(hl_main_cap is None),
                     )
                 )
                 hl_ok = True
@@ -1144,6 +1149,7 @@ class PublicCarryFeed:
                             is_xyz=True,
                             now_s=ts,
                             oi_cap_coins=hl_xyz_cap,
+                            oi_cap_unknown=(hl_xyz_cap is None),
                         )
                     )
                     hl_ok = True
