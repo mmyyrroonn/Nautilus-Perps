@@ -4,13 +4,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
 import time
-from typing import Mapping, Protocol
+from typing import Any, Mapping, Protocol
 import uuid
 
 from .config import CarryPolicy, CarryRiskPolicy, CarryRuntimePolicy, DEX_VENUES
 from .funding_feed import LegMarketInfo
 from .ledger import CarryLedger, close_reason_priority, is_risk_close_reason, is_sliced_risk_close_reason
-from .signal import EntryCandidate, InstrumentSpec, align_leg_quantities, check_entry_oi_gates
+from .signal import (
+    EntryCandidate,
+    InstrumentSpec,
+    align_leg_quantities,
+    check_entry_oi_gates,
+    compute_basis_harvest_net_gain_bps,
+    should_exit_basis_harvest,
+)
 
 
 @dataclass(frozen=True)
@@ -293,6 +300,7 @@ class ActiveMakerLeg:
     settled_hedged_base_qty: Decimal = Decimal("0")
     cancel_requested: bool = False
     vacuum_canceled: bool = False
+    bounce_canceled: bool = False
 
 
 @dataclass
@@ -568,6 +576,7 @@ class CarryExecutionController:
         if ctx is not None:
             ctx.cancel_requested = False
             ctx.vacuum_canceled = False
+            ctx.bounce_canceled = False
 
     def has_any_in_flight_orders(self) -> bool:
         return bool(
@@ -2077,6 +2086,41 @@ class CarryExecutionController:
                     and (now_s - started_ts) >= self.runtime.close_vacuum_defer_max_secs
                 )
                 close_reason = str(pos.get("close_reason") or "closing")
+                is_balanced_basis_harvest = (
+                    close_reason.strip().lower() == "basis_harvest"
+                    and not is_risk_close_reason(close_reason)
+                    and not imbalanced
+                    and cur_l > Decimal("0")
+                    and cur_s > Decimal("0")
+                )
+                if is_balanced_basis_harvest:
+                    if bbo_l is None or bbo_s is None:
+                        self.abort_basis_harvest_close(
+                            pid,
+                            specs=specs,
+                            live_mids=mids,
+                            live_quotes=quotes,
+                            now_s=now_s,
+                            abort_reason="basis_harvest_missing_bbo",
+                        )
+                        continue
+                    if not self._basis_harvest_edge_qualifies(
+                        pid,
+                        pos=pos,
+                        bbo_l=bbo_l,
+                        bbo_s=bbo_s,
+                        snapshot=snapshot,
+                        now_s=now_s,
+                    ):
+                        self.abort_basis_harvest_close(
+                            pid,
+                            specs=specs,
+                            live_mids=mids,
+                            live_quotes=quotes,
+                            now_s=now_s,
+                            abort_reason="basis_harvest_bounce",
+                        )
+                        continue
                 use_dual_taker = (
                     self._slice_attempts.get(pid, 0) >= self.runtime.maker_max_attempts
                     or vacuum_deadline_expired
@@ -2243,6 +2287,52 @@ class CarryExecutionController:
                         submitted.append(pid)
         return submitted
 
+    def _basis_harvest_edge_qualifies(
+        self,
+        position_id: str,
+        *,
+        pos: Mapping[str, Any],
+        bbo_l: tuple[Decimal, Decimal, Decimal, Decimal],
+        bbo_s: tuple[Decimal, Decimal, Decimal, Decimal],
+        snapshot: Mapping[str, Mapping[str, LegMarketInfo]] | None,
+        now_s: int,
+    ) -> bool:
+        if self.policy.basis_harvest_min_net_bps <= Decimal("0"):
+            return True
+        entry_exec_basis = self.ledger.compute_position_entry_exec_basis_bps(position_id)
+        if entry_exec_basis is None:
+            return False
+        rt_fee = self.policy.fee_pair_rt_bps(str(pos["long_venue"]), str(pos["short_venue"]))
+        net_gain = compute_basis_harvest_net_gain_bps(
+            entry_exec_basis_bps=entry_exec_basis,
+            long_bbo=(float(bbo_l[0]), float(bbo_l[1])),
+            short_bbo=(float(bbo_s[0]), float(bbo_s[1])),
+            rt_fee_bps=rt_fee,
+        )
+        if net_gain is None or net_gain < float(self.policy.basis_harvest_min_net_bps):
+            return False
+        if self.policy.basis_harvest_horizon_h > Decimal("0") and snapshot is not None:
+            max_slow_age_s = max(2 * self.runtime.slow_poll_secs, 180)
+            vmap = snapshot.get(str(pos["symbol"]), {})
+            raw_l = vmap.get(str(pos["long_venue"]))
+            raw_s = vmap.get(str(pos["short_venue"]))
+            ll = raw_l if (raw_l is not None and (raw_l.fetched_ts <= 0 or (now_s - raw_l.fetched_ts) <= max_slow_age_s)) else None
+            ls = raw_s if (raw_s is not None and (raw_s.fetched_ts <= 0 or (now_s - raw_s.fetched_ts) <= max_slow_age_s)) else None
+            if ll is not None and ls is not None:
+                _, h_rsn = should_exit_basis_harvest(
+                    entry_exec_basis_bps=entry_exec_basis,
+                    leg_l=ll,
+                    leg_s=ls,
+                    policy=self.policy,
+                    now_s=now_s,
+                    long_bbo=(float(bbo_l[0]), float(bbo_l[1])),
+                    short_bbo=(float(bbo_s[0]), float(bbo_s[1])),
+                    rt_fee_bps=rt_fee,
+                )
+                if h_rsn == "carry_opportunity_exceeds_harvest":
+                    return False
+        return True
+
     def start_sliced_close(
         self,
         position_id: str,
@@ -2252,6 +2342,7 @@ class CarryExecutionController:
         mids: Mapping[str, float],
         reason: str,
         now_s: int,
+        snapshot: Mapping[str, Mapping[str, LegMarketInfo]] | None = None,
     ) -> bool:
         """Initiate or escalate Maker-First + IOC-Hedge sliced exit without resetting active attempts."""
         if self.ledger.is_reconcile_halted()[0] or position_id in self._active_emergency_closes:
@@ -2298,7 +2389,113 @@ class CarryExecutionController:
             mids=mids,
             now_s=now_s,
             only_position_id=position_id,
+            snapshot=snapshot,
         )
+
+    def _validate_basis_harvest_abort_pos(
+        self,
+        position_id: str,
+        *,
+        specs: Mapping[str, InstrumentSpec],
+        live_mids: Mapping[str, float],
+    ) -> tuple[tuple[InstrumentSpec, InstrumentSpec] | None, str | None]:
+        pos = self.ledger.active_positions().get(position_id)
+        if pos is None or str(pos["status"]) != "CLOSING":
+            return None, "refused:not_closing"
+        reason = str(pos.get("close_reason") or "").strip().lower()
+        if is_risk_close_reason(reason) or reason != "basis_harvest":
+            return None, "refused:close_reason_mismatch"
+        spec_l = specs.get(str(pos["iid_long"]))
+        spec_s = specs.get(str(pos["iid_short"]))
+        if spec_l is None or spec_s is None:
+            return None, "refused:missing_instrument_spec"
+        cur_l = Decimal(str(pos["long_base_qty"]))
+        cur_s = Decimal(str(pos["short_base_qty"]))
+        if cur_l <= Decimal("0") or cur_s <= Decimal("0"):
+            return None, "refused:zero_qty"
+        if self._has_unhedged_exposure(pos, spec_l=spec_l, spec_s=spec_s, live_mids=live_mids) or self._is_position_imbalanced(
+            pos, spec_l, spec_s
+        ):
+            return None, "refused:unhedged_exposure"
+        return (spec_l, spec_s), None
+
+    def abort_basis_harvest_close(
+        self,
+        position_id: str,
+        *,
+        specs: Mapping[str, InstrumentSpec],
+        live_mids: Mapping[str, float],
+        live_quotes: Mapping[str, tuple[float, float]] | None = None,
+        now_s: int,
+        abort_reason: str = "basis_harvest_bounce",
+    ) -> str:
+        """Safely cancel resting basis_harvest closing maker and revert CLOSING -> OPEN only when hedged."""
+        if self.ledger.is_halted()[0]:
+            return "refused:halted"
+        if position_id in self._active_emergency_closes:
+            return "refused:emergency_close_active"
+        if position_id in self._active_dual_takers:
+            return "refused:dual_taker_active"
+        if any(h.position_id == position_id for h in self._active_hedges.values()):
+            return "refused:hedge_in_flight"
+
+        _, err = self._validate_basis_harvest_abort_pos(position_id, specs=specs, live_mids=live_mids)
+        if err is not None:
+            return err
+
+        maker_entries = [
+            (coid, ctx)
+            for coid, ctx in list(self._active_makers.items())
+            if ctx.position_id == position_id
+        ]
+        for _, ctx in maker_entries:
+            if ctx.is_opening or self._maker_unhedged_qty(ctx) > Decimal("0"):
+                return "refused:unhedged_maker_fill"
+
+        tracked_coids = {coid for coid, _ in maker_entries}
+        for ord_row in self.ledger.open_orders_for_position(position_id):
+            if str(ord_row["client_order_id"]) not in tracked_coids:
+                return "refused:untracked_open_orders"
+
+        for coid, ctx in maker_entries:
+            if ctx.cancel_requested:
+                ctx.bounce_canceled = True
+                continue
+            c_ack = self.gateway.cancel_order(
+                client_order_id=coid,
+                venue=ctx.maker_venue,
+                instrument_id=ctx.spec_maker.instrument_id,
+            )
+            ctx.cancel_requested = True
+            ctx.bounce_canceled = True
+            self._update_order_from_ack(coid, c_ack, now_s=now_s)
+            if c_ack.filled_base_qty > ctx.accounted_maker_base_qty or (
+                c_ack.status in TERMINAL_ORDER_STATUSES and self._maker_unhedged_qty(ctx) > Decimal("0")
+            ):
+                h_mid, h_bbo = self._hedge_quote_ctx(ctx, live_mids, live_quotes)
+                self.on_maker_progress(
+                    coid,
+                    filled_base_qty=c_ack.filled_base_qty,
+                    terminal=(c_ack.status in TERMINAL_ORDER_STATUSES),
+                    hedge_mid=h_mid,
+                    now_s=now_s,
+                    hedge_bbo=h_bbo,
+                )
+            if coid in self._active_makers and c_ack.status in TERMINAL_ORDER_STATUSES:
+                self._active_makers.pop(coid, None)
+                self._reconcile_or_finalize_position(position_id, now_s=now_s, live_mids=live_mids)
+
+        if self.has_in_flight_orders(position_id):
+            return "cancel_pending"
+
+        _, err_after = self._validate_basis_harvest_abort_pos(position_id, specs=specs, live_mids=live_mids)
+        if err_after is not None:
+            return err_after
+
+        self.ledger.revert_closing_to_open(position_id, ts_s=now_s, reason=abort_reason)
+        self._slice_attempts.pop(position_id, None)
+        self._close_vacuum_defer_started.pop(position_id, None)
+        return "reverted"
 
     def _increment_slice_attempt_if_phase_matches(self, position_id: str, *, is_opening: bool) -> None:
         pos = self.ledger.active_positions().get(position_id)
@@ -2338,7 +2535,7 @@ class CarryExecutionController:
             if coid in self._active_makers and ack.status in TERMINAL_ORDER_STATUSES:
                 self._active_makers.pop(coid, None)
                 self._reconcile_or_finalize_position(ctx.position_id, now_s=now_s, live_mids=live_mids)
-                if not ctx.vacuum_canceled:
+                if not ctx.vacuum_canceled and not ctx.bounce_canceled:
                     if ctx.cancel_requested and ack.status != "FILLED":
                         self._increment_slice_attempt_if_phase_matches(ctx.position_id, is_opening=ctx.is_opening)
                         timed_out.append(coid)
@@ -2403,7 +2600,7 @@ class CarryExecutionController:
                     if coid in self._active_makers and c_ack.status in TERMINAL_ORDER_STATUSES:
                         self._active_makers.pop(coid, None)
                         self._reconcile_or_finalize_position(ctx.position_id, now_s=now_s, live_mids=live_mids)
-                        if c_ack.status != "FILLED" and not ctx.vacuum_canceled:
+                        if c_ack.status != "FILLED" and not ctx.vacuum_canceled and not ctx.bounce_canceled:
                             self._increment_slice_attempt_if_phase_matches(ctx.position_id, is_opening=ctx.is_opening)
                             timed_out.append(coid)
 
