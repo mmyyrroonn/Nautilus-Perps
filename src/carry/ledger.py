@@ -33,6 +33,8 @@ def close_reason_priority(reason: str | None) -> int:
     r = (reason or "").strip().lower()
     if not r:
         return 0
+    if r.startswith("basis_harvest"):
+        return 5
     if r.startswith("carry_decay"):
         return 10
     if r.startswith("carry_inversion"):
@@ -814,16 +816,19 @@ class CarryLedger:
             out.update(str(r["symbol"]).upper() for r in rows)
         return out
 
-    def revert_closing_to_open(self, position_id: str, *, ts_s: int) -> None:
+    def revert_closing_to_open(self, position_id: str, *, ts_s: int, reason: str | None = None) -> None:
         """Atomically revert non-risk CLOSING to OPEN and clear prior vacuum-defer/exit-defer episode in one commit."""
         with self.conn:
             row = self.conn.execute("SELECT status FROM positions WHERE position_id=?", (position_id,)).fetchone()
             if row is None:
                 raise KeyError(f"unknown position_id {position_id}")
-            self.conn.execute("UPDATE positions SET status='OPEN' WHERE position_id=?", (position_id,))
+            self.conn.execute("UPDATE positions SET status='OPEN', close_reason=NULL WHERE position_id=?", (position_id,))
+            payload: dict[str, Any] = {"position_id": position_id}
+            if reason is not None:
+                payload["reason"] = reason
             self.conn.execute(
                 "INSERT INTO events(ts, kind, payload) VALUES (?, 'closing_reverted_to_open', ?)",
-                (int(ts_s), json.dumps({"position_id": position_id})),
+                (int(ts_s), json.dumps(payload)),
             )
             self._clear_exit_defer_in_tx(position_id, ts_s=ts_s)
 
@@ -933,19 +938,13 @@ class CarryLedger:
             )
             return int(ts_s)
 
-    def compute_position_price_pnl(self, position_id: str) -> Decimal:
-        """Compute realized price PnL in USD from persisted closing fills against actual opening fill VWAP."""
-        pos = self.conn.execute(
-            "SELECT entry_l, entry_s, iid_long, iid_short FROM positions WHERE position_id=?",
-            (position_id,),
-        ).fetchone()
-        if pos is None:
-            return Decimal("0")
-        entry_l = Decimal(str(pos["entry_l"]))
-        entry_s = Decimal(str(pos["entry_s"]))
-        iid_long = str(pos["iid_long"])
-        iid_short = str(pos["iid_short"])
-
+    def _opening_leg_vwaps(
+        self,
+        position_id: str,
+        *,
+        iid_long: str,
+        iid_short: str,
+    ) -> tuple[Decimal | None, Decimal | None]:
         open_rows = self.conn.execute(
             """
             SELECT instrument_id, side, filled_base_qty, price FROM orders
@@ -972,9 +971,44 @@ class CarryLedger:
             elif str(row["instrument_id"]) == iid_short and str(row["side"]) == "SELL":
                 open_s_qty += filled
                 open_s_notional += filled * px
+        cost_l = (open_l_notional / open_l_qty) if open_l_qty > 0 else None
+        cost_s = (open_s_notional / open_s_qty) if open_s_qty > 0 else None
+        return cost_l, cost_s
 
-        cost_l = (open_l_notional / open_l_qty) if open_l_qty > 0 else entry_l
-        cost_s = (open_s_notional / open_s_qty) if open_s_qty > 0 else entry_s
+    def compute_position_entry_exec_basis_bps(self, position_id: str) -> float | None:
+        """Compute realized entry executable basis in bps from opening fill VWAPs, else entry_basis_bps."""
+        pos = self.conn.execute(
+            "SELECT entry_basis_bps, iid_long, iid_short FROM positions WHERE position_id=?",
+            (position_id,),
+        ).fetchone()
+        if pos is None:
+            return None
+        vwap_l, vwap_s = self._opening_leg_vwaps(
+            position_id,
+            iid_long=str(pos["iid_long"]),
+            iid_short=str(pos["iid_short"]),
+        )
+        if vwap_l is not None and vwap_s is not None and vwap_l > 0 and vwap_s > 0:
+            mid = Decimal("0.5") * (vwap_l + vwap_s)
+            if mid > 0:
+                return float((vwap_s - vwap_l) / mid * Decimal("10000"))
+        return float(pos["entry_basis_bps"])
+
+    def compute_position_price_pnl(self, position_id: str) -> Decimal:
+        """Compute realized price PnL in USD from persisted closing fills against actual opening fill VWAP."""
+        pos = self.conn.execute(
+            "SELECT entry_l, entry_s, iid_long, iid_short FROM positions WHERE position_id=?",
+            (position_id,),
+        ).fetchone()
+        if pos is None:
+            return Decimal("0")
+        entry_l = Decimal(str(pos["entry_l"]))
+        entry_s = Decimal(str(pos["entry_s"]))
+        iid_long = str(pos["iid_long"])
+        iid_short = str(pos["iid_short"])
+        vwap_l, vwap_s = self._opening_leg_vwaps(position_id, iid_long=iid_long, iid_short=iid_short)
+        cost_l = vwap_l if vwap_l is not None else entry_l
+        cost_s = vwap_s if vwap_s is not None else entry_s
 
         rows = self.conn.execute(
             """

@@ -83,6 +83,8 @@ class CarryPolicy:
     cex_entry_blackout_before_settle_mins: int = 30
     cex_exit_defer_before_settle_mins: int = 20
     cex_exit_defer_dual_leg_net: bool = False
+    basis_harvest_min_net_bps: Decimal = Decimal("0")
+    basis_harvest_horizon_h: Decimal = Decimal("0")
     maker_fee_bps_by_venue: tuple[tuple[str, Decimal], ...] = (
         ("BYBIT", Decimal("2.0")),
         ("HL", Decimal("1.5")),
@@ -207,6 +209,10 @@ class CarryPlan:
             doc["policy"].pop("min_oi_usd", None)
         if not self.policy.cex_exit_defer_dual_leg_net:
             doc["policy"].pop("cex_exit_defer_dual_leg_net", None)
+        if self.policy.basis_harvest_min_net_bps == Decimal("0"):
+            doc["policy"].pop("basis_harvest_min_net_bps", None)
+        if self.policy.basis_harvest_horizon_h == Decimal("0"):
+            doc["policy"].pop("basis_harvest_horizon_h", None)
         if self.risk.soft_margin_guard_pct == Decimal("0"):
             doc["risk"].pop("soft_margin_guard_pct", None)
         if not self.risk.basis_stop_via_closing:
@@ -305,6 +311,7 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
             "max_leg_spread_bps", "max_price_ratio_deviation", "max_1h_split_divergence",
             "cex_entry_blackout_before_settle_mins", "cex_exit_defer_before_settle_mins",
             "cex_exit_defer_dual_leg_net",
+            "basis_harvest_min_net_bps", "basis_harvest_horizon_h",
             "maker_fee_bps_by_venue", "taker_fee_bps_by_venue",
         },
         "policy",
@@ -369,6 +376,21 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
     if exit_c >= clamped.min_entry_carry_bps_h:
         raise CarryConfigError("policy.exit_carry_8h_bps_h must be < clamped entry_carry_bps_h")
 
+    bh_min_net = exact_decimal(
+        pol_raw.get("basis_harvest_min_net_bps", "0"),
+        "policy.basis_harvest_min_net_bps",
+        nonnegative=True,
+    )
+    bh_horizon_h = exact_decimal(
+        pol_raw.get("basis_harvest_horizon_h", "0"),
+        "policy.basis_harvest_horizon_h",
+        nonnegative=True,
+    )
+    if bh_min_net == Decimal("0") and bh_horizon_h > Decimal("0"):
+        raise CarryConfigError(
+            "policy.basis_harvest_horizon_h > 0 requires policy.basis_harvest_min_net_bps > 0"
+        )
+
     policy = CarryPolicy(
         route_scope=route_scope,
         asset_classes=tuple(sorted(set(ac_raw))),
@@ -387,6 +409,8 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         cex_entry_blackout_before_settle_mins=_int_val(pol_raw.get("cex_entry_blackout_before_settle_mins", 30), "policy.cex_entry_blackout_before_settle_mins", 0, 120),
         cex_exit_defer_before_settle_mins=_int_val(pol_raw.get("cex_exit_defer_before_settle_mins", 20), "policy.cex_exit_defer_before_settle_mins", 0, 120),
         cex_exit_defer_dual_leg_net=_bool_val(pol_raw.get("cex_exit_defer_dual_leg_net", False), "policy.cex_exit_defer_dual_leg_net"),
+        basis_harvest_min_net_bps=bh_min_net,
+        basis_harvest_horizon_h=bh_horizon_h,
         maker_fee_bps_by_venue=_parse_fee_map(
             pol_raw.get("maker_fee_bps_by_venue"),
             "policy.maker_fee_bps_by_venue",

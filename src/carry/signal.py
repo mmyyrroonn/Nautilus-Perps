@@ -599,6 +599,148 @@ def should_exit_carry_decay(
     return True, "carry_decay"
 
 
+def _extract_valid_bbo(
+    bbo: tuple[float, float] | None,
+    leg: LegMarketInfo | None,
+) -> tuple[float, float] | None:
+    raw = bbo if bbo is not None else ((leg.bid, leg.ask) if leg is not None else None)
+    if raw is None or len(raw) != 2:
+        return None
+    try:
+        bid = float(raw[0])
+        ask = float(raw[1])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask >= bid):
+        return None
+    return bid, ask
+
+
+def estimate_exec_close_basis_bps(
+    long_bid: float | Decimal | None,
+    short_ask: float | Decimal | None,
+) -> float | None:
+    """Compute executable close basis (short_ask - long_bid) / mid * 1e4 matching entry basis sign."""
+    if long_bid is None or short_ask is None:
+        return None
+    try:
+        lb = float(long_bid)
+        sa = float(short_ask)
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lb) and math.isfinite(sa) and lb > 0.0 and sa > 0.0):
+        return None
+    mid = 0.5 * (lb + sa)
+    if not (math.isfinite(mid) and mid > 0.0):
+        return None
+    return (sa - lb) / mid * 1e4
+
+
+def compute_basis_harvest_net_gain_bps(
+    *,
+    entry_exec_basis_bps: float,
+    long_bbo: tuple[float, float] | None = None,
+    short_bbo: tuple[float, float] | None = None,
+    leg_l: LegMarketInfo | None = None,
+    leg_s: LegMarketInfo | None = None,
+    policy: CarryPolicy | None = None,
+    rt_fee_bps: float | Decimal | None = None,
+) -> float | None:
+    """Compute net basis convergence gain in bps from live executable close BBO minus round-trip fees."""
+    try:
+        entry_val = float(entry_exec_basis_bps)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(entry_val):
+        return None
+    bbo_l = _extract_valid_bbo(long_bbo, leg_l)
+    bbo_s = _extract_valid_bbo(short_bbo, leg_s)
+    if bbo_l is None or bbo_s is None:
+        return None
+    close_basis_bps = estimate_exec_close_basis_bps(bbo_l[0], bbo_s[1])
+    if close_basis_bps is None or not math.isfinite(close_basis_bps):
+        return None
+    if rt_fee_bps is not None:
+        try:
+            fee_bps = float(rt_fee_bps)
+        except (TypeError, ValueError):
+            return None
+    elif policy is not None and leg_l is not None and leg_s is not None:
+        fee_bps = float(policy.fee_pair_rt_bps(leg_l.venue, leg_s.venue))
+    else:
+        return None
+    if not (math.isfinite(fee_bps) and fee_bps >= 0.0):
+        return None
+    return entry_val - close_basis_bps - fee_bps
+
+
+def should_exit_basis_harvest(
+    *,
+    entry_exec_basis_bps: float,
+    leg_l: LegMarketInfo | None,
+    leg_s: LegMarketInfo | None,
+    policy: CarryPolicy,
+    now_s: int,
+    long_bbo: tuple[float, float] | None = None,
+    short_bbo: tuple[float, float] | None = None,
+    rt_fee_bps: float | Decimal | None = None,
+    pinned_defer_ts: int | None = None,
+) -> tuple[bool, str]:
+    """Check executable-BBO basis convergence harvest exit, carry hurdle, and CEX settlement deferral."""
+    min_net_bps = float(policy.basis_harvest_min_net_bps)
+    if not math.isfinite(min_net_bps) or min_net_bps <= 0.0:
+        return False, "basis_harvest_disabled"
+
+    net_gain_bps = compute_basis_harvest_net_gain_bps(
+        entry_exec_basis_bps=entry_exec_basis_bps,
+        long_bbo=long_bbo,
+        short_bbo=short_bbo,
+        leg_l=leg_l,
+        leg_s=leg_s,
+        policy=policy,
+        rt_fee_bps=rt_fee_bps,
+    )
+    if net_gain_bps is None:
+        return False, "invalid_close_bbo"
+    if net_gain_bps < min_net_bps:
+        return False, "basis_gain_below_min"
+
+    horizon_h = float(policy.basis_harvest_horizon_h)
+    if math.isfinite(horizon_h) and horizon_h > 0.0:
+        carry_vals: list[float] = []
+        if leg_l is not None and leg_s is not None:
+            if leg_l.r8_bps_h is not None and leg_s.r8_bps_h is not None:
+                c8 = float(leg_s.r8_bps_h) - float(leg_l.r8_bps_h)
+                if math.isfinite(c8):
+                    carry_vals.append(c8)
+            rate_l = leg_l.current_rate_bps_h if leg_l.current_rate_bps_h is not None else leg_l.r8_bps_h
+            rate_s = leg_s.current_rate_bps_h if leg_s.current_rate_bps_h is not None else leg_s.r8_bps_h
+            if rate_l is not None and rate_s is not None:
+                live_c = float(rate_s) - float(rate_l)
+                if math.isfinite(live_c):
+                    carry_vals.append(live_c)
+        if not carry_vals:
+            return False, "missing_carry_rate"
+        expected_carry_bps = max(0.0, max(carry_vals)) * horizon_h
+        if not (net_gain_bps > expected_carry_bps):
+            return False, "carry_opportunity_exceeds_harvest"
+
+    if leg_l is not None and leg_s is not None:
+        defer_ts = select_cex_exit_defer_ts(
+            leg_l,
+            leg_s,
+            policy,
+            now_s,
+            pinned_defer_ts=pinned_defer_ts,
+        )
+        if defer_ts is not None:
+            net_win = _dual_leg_window_net_funding_bps(leg_l, leg_s, now_s, defer_ts)
+            if net_win is None or net_win > 1e-12:
+                return False, "defer_collect_cex_settlement"
+
+    return True, "basis_harvest"
+
+
 class SubscriptionManager:
     """Dynamically maintains Fast-Layer BBO subscriptions with hysteresis to keep memory <300MB."""
 
