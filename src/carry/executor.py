@@ -996,6 +996,8 @@ class CarryExecutionController:
             return None, "missing_instrument_spec"
         if spec_l.close_only or spec_s.close_only:
             return None, "close_only_contract"
+        if candidate.long_leg.at_oi_cap or candidate.short_leg.at_oi_cap:
+            return None, "dex_oi_cap"
 
         mid = Decimal(str(0.5 * (candidate.long_leg.mid + candidate.short_leg.mid)))
         aligned_full, err = align_leg_quantities(

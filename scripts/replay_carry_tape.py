@@ -28,6 +28,7 @@ from carry.config import (  # noqa: E402
 )
 from carry.funding_feed import LegMarketInfo, _opt_nonneg_float  # noqa: E402
 from carry.ledger import close_reason_priority  # noqa: E402
+from carry.limits import LimitValidationError, exact_decimal  # noqa: E402
 from carry.risk import BasisStopTracker, CarryInversionTracker, FastRiskEvaluator  # noqa: E402
 from carry.signal import (  # noqa: E402
     EntryCandidate,
@@ -181,6 +182,7 @@ def _decode_slow_snapshot(row: Mapping[str, Any], ts_s: int) -> dict[str, dict[s
             vol1h_usd=float(leg["v1"]) if leg.get("v1") is not None else None,
             fetched_ts=ts_s,
             oi_usd=_opt_nonneg_float(leg.get("oi")),
+            at_oi_cap=(leg.get("oi_cap") is True),
         )
         snap.setdefault(sym, {})[venue] = info
     return snap
@@ -328,6 +330,9 @@ def replay_tape(
         "candidates_would_block_d": 0,
         "vetoed_window_recv_within_h_plus_defer": 0,
         "close_vacuum_defers": 0,
+        "skip_dex_oi_cap": 0,
+        "skip_oi_missing": 0,
+        "skip_low_oi": 0,
     }
 
     live_quotes: dict[str, tuple[float, float, float]] = {}
@@ -1072,6 +1077,7 @@ def replay_tape(
         cooldown_syms = {sym for sym, until in cooldown_until_by_sym.items() if ts_s < until}
 
         vetoed_window_pairs: list[tuple[LegMarketInfo, LegMarketInfo]] = []
+        skip_reasons: dict[str, int] = {}
         candidates = evaluate_entry_candidates(
             snap,
             open_symbols=open_syms,
@@ -1082,7 +1088,11 @@ def replay_tape(
             now_s=ts_s,
             respect_capacity=True,
             vetoed_window_pairs_out=vetoed_window_pairs,
+            skip_reasons_out=skip_reasons,
         )
+        diagnostics["skip_dex_oi_cap"] += skip_reasons.get("dex_oi_cap", 0)
+        diagnostics["skip_oi_missing"] += skip_reasons.get("oi_missing", 0)
+        diagnostics["skip_low_oi"] += skip_reasons.get("low_oi", 0)
         defer_pad_s = int(effective_policy.cex_exit_defer_before_settle_mins) * 60
         if defer_pad_s > 0 and vetoed_window_pairs:
             horizon_s = ts_s + int(effective_policy.min_hold_h) * _HOUR_SECS
@@ -1260,6 +1270,7 @@ def replay_tape(
             "min_exec_basis_bps": str(effective_policy.min_exec_basis_bps),
             "taker_fast_entry_basis_bps": str(effective_policy.taker_fast_entry_basis_bps),
             "max_entry_basis_bps": str(effective_policy.max_entry_basis_bps),
+            "min_oi_usd": str(effective_policy.min_oi_usd),
         },
         "summary": {
             "total_trades": n_trades,
@@ -1336,6 +1347,12 @@ def _apply_policy_overrides(policy: CarryPolicy, args: argparse.Namespace) -> Ca
         val = getattr(args, attr, None)
         if val is not None:
             updates[attr] = Decimal(str(val))
+    min_oi_raw = getattr(args, "min_oi_usd", None)
+    if min_oi_raw is not None:
+        try:
+            updates["min_oi_usd"] = exact_decimal(str(min_oi_raw), "policy.min_oi_usd", nonnegative=True)
+        except LimitValidationError as exc:
+            raise CarryConfigError(str(exc)) from exc
     if getattr(args, "min_hold_h", None) is not None:
         updates["min_hold_h"] = int(args.min_hold_h)
     return replace(policy, **updates) if updates else policy
@@ -1352,6 +1369,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-exec-basis-bps", type=str, default=None, help="Override policy.min_exec_basis_bps")
     parser.add_argument("--taker-fast-entry-basis-bps", type=str, default=None, help="Override policy.taker_fast_entry_basis_bps")
     parser.add_argument("--max-entry-basis-bps", type=str, default=None, help="Override policy.max_entry_basis_bps")
+    parser.add_argument("--min-oi-usd", type=str, default=None, help="Override policy.min_oi_usd")
     parser.add_argument("--execution-mode", choices=("hybrid", "maker_ioc", "dual_taker"), default="hybrid")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional output path for JSON replay summary")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
@@ -1362,11 +1380,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         plan = load_carry_plan(args.config)
+        policy = _apply_policy_overrides(plan.policy, args)
     except CarryConfigError as exc:
         print(f"[replay_carry_tape] ConfigError: {exc}", file=sys.stderr)
         return 2
 
-    policy = _apply_policy_overrides(plan.policy, args)
     report = replay_tape(
         tape_dir=args.tape_dir,
         plan=plan,

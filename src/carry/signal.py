@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN
+import math
 from typing import Mapping, Sequence
 
 from .config import CEX_VENUES, CarryPolicy, CarryRiskPolicy, DEX_VENUES
@@ -173,8 +174,21 @@ def _passes_split_and_market_sanity(leg_l: LegMarketInfo, leg_s: LegMarketInfo, 
     max_sp = float(policy.max_leg_spread_bps)
     if sp_l is None or sp_s is None or sp_l > max_sp or sp_s > max_sp:
         return False, "spread_too_wide"
+    if leg_l.at_oi_cap or leg_s.at_oi_cap:
+        return False, "dex_oi_cap"
     if leg_l.vol24_usd < float(policy.min_24h_vol_usd) or leg_s.vol24_usd < float(policy.min_24h_vol_usd):
         return False, "low_24h_vol"
+    min_oi = float(policy.min_oi_usd)
+    if min_oi > 0.0:
+        if (
+            leg_l.oi_usd is None
+            or leg_s.oi_usd is None
+            or not math.isfinite(leg_l.oi_usd)
+            or not math.isfinite(leg_s.oi_usd)
+        ):
+            return False, "oi_missing"
+        if leg_l.oi_usd < min_oi or leg_s.oi_usd < min_oi:
+            return False, "low_oi"
     if leg_l.vol1h_usd is not None and leg_l.vol1h_usd <= 0:
         return False, "zero_1h_vol_long"
     if leg_s.vol1h_usd is not None and leg_s.vol1h_usd <= 0:
@@ -294,6 +308,7 @@ def evaluate_entry_candidates(
     now_s: int,
     respect_capacity: bool = True,
     vetoed_window_pairs_out: list[tuple[LegMarketInfo, LegMarketInfo]] | None = None,
+    skip_reasons_out: dict[str, int] | None = None,
 ) -> list[EntryCandidate]:
     """Evaluate all ordered multi-venue pairs deterministically and rank by net carry score."""
     if respect_capacity:
@@ -330,8 +345,10 @@ def evaluate_entry_candidates(
                             continue
                         if venue_notional_used.get(sv, Decimal("0")) + risk.leg_notional_usd > risk.max_venue_notional_usd:
                             continue
-                    ok, _ = _passes_split_and_market_sanity(leg_l, leg_s, policy)
+                    ok, skip_reason = _passes_split_and_market_sanity(leg_l, leg_s, policy)
                     if not ok:
+                        if skip_reasons_out is not None and skip_reason is not None:
+                            skip_reasons_out[skip_reason] = skip_reasons_out.get(skip_reason, 0) + 1
                         continue
                     if leg_l.r8_bps_h is None or leg_s.r8_bps_h is None or leg_l.r24_bps_h is None or leg_s.r24_bps_h is None:
                         continue

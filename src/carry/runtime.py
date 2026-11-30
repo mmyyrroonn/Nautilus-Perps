@@ -1189,6 +1189,7 @@ def _create_carry_strategy(
                 margin_guard_cooldown_hours=self.plan.risk.margin_guard_cooldown_hours,
             )
             base_excl = set(self.plan.excluded_symbols)
+            skip_reasons: dict[str, int] = {}
             strict_cands = evaluate_entry_candidates(
                 entry_snapshot,
                 open_symbols=open_syms,
@@ -1198,6 +1199,7 @@ def _create_carry_strategy(
                 risk=self.plan.risk,
                 now_s=now_s,
                 respect_capacity=False,
+                skip_reasons_out=skip_reasons,
             )
             watch_cands = evaluate_watch_candidates(
                 self.snapshot,
@@ -1247,8 +1249,10 @@ def _create_carry_strategy(
                     subscribed_count=len(self.subs.active_instruments),
                 )
 
+            oi_skips = {k: skip_reasons[k] for k in ("dex_oi_cap", "oi_missing", "low_oi") if skip_reasons.get(k)}
+            oi_suffix = f" oi_skip=({','.join(f'{k}:{v}' for k, v in oi_skips.items())})" if oi_skips else ""
             self.log.info(
-                f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)})"
+                f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)}){oi_suffix}"
             )
             if not self._can_trade():
                 return
