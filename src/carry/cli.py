@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import sys
 
-from .config import CarryConfigError, ledger_domain_for_mode, load_carry_plan
+from .config import CarryConfigError, ledger_domain_for_mode, load_carry_plan, validate_mode_venues
 from .ledger import LedgerOwnershipError
 
 
@@ -74,6 +74,11 @@ def main(argv: list[str] | None = None) -> int:
             f"on state_path {plan.state_path}; use the matching mode config file.",
             file=sys.stderr,
         )
+        return 2
+    try:
+        validate_mode_venues(plan.venues, mode)
+    except CarryConfigError as exc:
+        print(f"[carry] ConfigError: {exc}", file=sys.stderr)
         return 2
 
     if mode == "live" and not args.execute_live and not args.dry_run:

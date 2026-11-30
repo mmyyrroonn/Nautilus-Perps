@@ -23,9 +23,10 @@ from .bitget_gateway import (
     BitgetVenueGateway,
     RoutingVenueGateway,
 )
-from .config import CarryPlan, CarryPolicy, ledger_domain_for_mode
+from .config import CarryPlan, CarryPolicy, ledger_domain_for_mode, validate_mode_venues
 from .executor import CarryExecutionController, OrderAck, PaperVenueGateway
 from .funding_feed import LegMarketInfo, PublicCarryFeed
+from .gate_feed import GatePublicQuoteFeed
 from .ledger import CarryLedger, LedgerOwnershipError
 from .recorder import CarryRecorder
 from .risk import BasisStopTracker, CarryInversionTracker, FastRiskEvaluator
@@ -289,7 +290,7 @@ def build_data_clients(plan: CarryPlan) -> list[tuple[str, Any, Any]]:
                     update_instruments_interval_mins=iv_mins,
                 ),
             ))
-        elif venue == "BITGET":
+        elif venue in ("BITGET", "GATE"):
             continue
         else:
             raise ValueError(f"unsupported venue {venue}")
@@ -305,6 +306,7 @@ def _require_env(env: Mapping[str, str], keys: tuple[str, ...], venue: str) -> d
 
 def build_execution_clients(plan: CarryPlan, *, environ: Mapping[str, str] | None = None) -> list[tuple[str, Any, Any]]:
     """Build native ExecutionClient configs for readonly / live modes with strict env resolution."""
+    validate_mode_venues(plan.venues, "live")
     env = os.environ if environ is None else environ
     is_main = plan.environment == "mainnet"
     from nautilus_trader import model as nt_model
@@ -400,7 +402,9 @@ def _create_carry_strategy(
     account_reader: CarryStartupAccountReader | None = None,
     bitget_quote_feed: BitgetPublicQuoteFeed | None = None,
     bitget_gateway: BitgetVenueGateway | None = None,
+    gate_quote_feed: GatePublicQuoteFeed | None = None,
 ):
+    validate_mode_venues(plan.venues, mode)
     from nautilus_trader.model import InstrumentId
     from nautilus_trader.trading import Strategy, StrategyConfig
 
@@ -412,6 +416,7 @@ def _create_carry_strategy(
             self.mode = mode
             self.recorder = recorder
             self.has_bitget = "BITGET" in plan.venues
+            self.has_gate = "GATE" in plan.venues
             self.account_reader = (
                 account_reader
                 if account_reader is not None
@@ -445,6 +450,11 @@ def _create_carry_strategy(
                 if bitget_gateway is not None
                 else (BitgetVenueGateway(environment=plan.environment, environ=environ) if (self.has_bitget and mode == "live") else None)
             )
+            self.gate_quote_feed: GatePublicQuoteFeed | None = (
+                gate_quote_feed
+                if gate_quote_feed is not None
+                else (GatePublicQuoteFeed(environment=plan.environment) if self.has_gate else None)
+            )
             self.paper_gateway = PaperVenueGateway(fill_maker_immediately=False, use_realistic_bbo=True) if mode == "paper" else None
             if self.paper_gateway is not None:
                 self.gateway = self.paper_gateway
@@ -466,6 +476,7 @@ def _create_carry_strategy(
             self.live_mid_ts: dict[str, float] = {}
             self.live_quotes: dict[str, tuple[float, float]] = {}
             self.live_quote_ts: dict[str, float] = {}
+            self._quote_invalidated_ts: dict[str, float] = {}
             self.snapshot: dict[str, dict[str, LegMarketInfo]] = {}
             self.reconciled = mode == "paper"
             self._shutdown_requested = threading.Event()
@@ -499,18 +510,16 @@ def _create_carry_strategy(
                 executor.shutdown(wait=(wait or not inflight), cancel_futures=True)
 
         def close_external_gateways(self, *, timeout: float = 2.0) -> None:
-            bitget_feed = getattr(self, "bitget_quote_feed", None)
-            if bitget_feed is not None:
-                try:
-                    bitget_feed.stop(timeout=timeout)
-                except Exception:
-                    pass
-            bitget_gw = getattr(self, "bitget_gateway", None)
-            if bitget_gw is not None:
-                try:
-                    bitget_gw.stop(timeout=timeout)
-                except Exception:
-                    pass
+            for ext in (
+                getattr(self, "bitget_quote_feed", None),
+                getattr(self, "bitget_gateway", None),
+                getattr(self, "gate_quote_feed", None),
+            ):
+                if ext is not None:
+                    try:
+                        ext.stop(timeout=timeout)
+                    except Exception:
+                        pass
 
         def _can_trade(self) -> bool:
             if self.mode not in ("paper", "live") or not self.reconciled:
@@ -605,7 +614,10 @@ def _create_carry_strategy(
             bitget_gw = getattr(self, "bitget_gateway", None)
             if bitget_gw is not None and self._can_trade():
                 bitget_gw.start()
-            if bitget_feed is not None or bitget_gw is not None:
+            gate_feed = getattr(self, "gate_quote_feed", None)
+            if gate_feed is not None:
+                gate_feed.start()
+            if bitget_feed is not None or bitget_gw is not None or gate_feed is not None:
                 self.clock.set_timer(
                     "carry_external_drain",
                     timedelta(milliseconds=50),
@@ -643,11 +655,14 @@ def _create_carry_strategy(
                     self.log.info(msg)
 
         def _drain_external_events(self, _event: Any = None) -> None:
-            bitget_feed = getattr(self, "bitget_quote_feed", None)
-            if bitget_feed is not None:
-                self._emit_queued_logs(bitget_feed)
-                for iid, bid, ask, ts_ns in bitget_feed.drain_quotes():
-                    self._ingest_quote(iid, bid, ask, ts_ns)
+            for quote_feed in (
+                getattr(self, "bitget_quote_feed", None),
+                getattr(self, "gate_quote_feed", None),
+            ):
+                if quote_feed is not None:
+                    self._emit_queued_logs(quote_feed)
+                    for iid, bid, ask, ts_ns in quote_feed.drain_quotes():
+                        self._ingest_quote(iid, bid, ask, ts_ns)
 
             bitget_gw = getattr(self, "bitget_gateway", None)
             if bitget_gw is not None:
@@ -706,42 +721,57 @@ def _create_carry_strategy(
                             self._drive_graceful_shutdown(now_s)
 
         def _ingest_quote(self, iid: str, bid: float, ask: float, ts_event_ns: int | None) -> None:
-            if bid > 0 and ask >= bid:
-                ts_now = time.time()
-                quote_ts = _resolve_quote_event_ts_ns(ts_event_ns, ts_now)
-                stale_s = float(self.plan.runtime.quote_stale_secs)
-                if ts_now - quote_ts > stale_s:
-                    existing_ts = self.live_quote_ts.get(iid)
-                    if existing_ts is not None and ts_now - existing_ts > stale_s:
-                        self.live_quotes.pop(iid, None)
-                        self.live_quote_ts.pop(iid, None)
-                    return
-                prev_ts = self.live_quote_ts.get(iid)
+            ts_now = time.time()
+            quote_ts = _resolve_quote_event_ts_ns(ts_event_ns, ts_now)
+            prev_valid_ts = self.live_quote_ts.get(iid)
+            prev_inval_ts = self._quote_invalidated_ts.get(iid)
+            prev_ts = max((t for t in (prev_valid_ts, prev_inval_ts) if t is not None), default=None)
+
+            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask >= bid):
                 if prev_ts is not None and quote_ts < prev_ts:
                     return
-                mid = float((Decimal(str(bid)) + Decimal(str(ask))) * Decimal("0.5"))
-                self.live_quotes[iid] = (bid, ask)
-                self.live_quote_ts[iid] = quote_ts
-                self.live_mids[iid] = mid
-                self.live_mid_ts[iid] = quote_ts
+                self._quote_invalidated_ts[iid] = quote_ts
+                self.live_quotes.pop(iid, None)
+                self.live_quote_ts.pop(iid, None)
+                self.live_mids.pop(iid, None)
+                self.live_mid_ts.pop(iid, None)
                 if self.paper_gateway is not None:
-                    filled_coids = self.paper_gateway.update_quote(iid, Decimal(str(bid)), Decimal(str(ask)))
-                    if filled_coids and self._can_book_in_flight_orders():
-                        self._prune_stale_quotes(ts_now)
-                        self.controller.poll_active_orders(
-                            live_mids=self._exec_fresh_mids(ts_now),
-                            now_s=int(ts_now),
-                            live_quotes=self.live_quotes,
-                        )
-                if self.recorder is not None:
-                    self.recorder.record_bbo(
-                        instrument_id=iid,
-                        bid=bid,
-                        ask=ask,
-                        mid=mid,
-                        now_s=ts_now,
-                        event_ts_ns=ts_event_ns,
+                    self.paper_gateway.evict_quote(iid)
+                return
+
+            stale_s = float(self.plan.runtime.quote_stale_secs)
+            if ts_now - quote_ts > stale_s:
+                existing_ts = self.live_quote_ts.get(iid)
+                if existing_ts is not None and ts_now - existing_ts > stale_s:
+                    self.live_quotes.pop(iid, None)
+                    self.live_quote_ts.pop(iid, None)
+                return
+            if prev_ts is not None and quote_ts < prev_ts:
+                return
+            self._quote_invalidated_ts.pop(iid, None)
+            mid = float((Decimal(str(bid)) + Decimal(str(ask))) * Decimal("0.5"))
+            self.live_quotes[iid] = (bid, ask)
+            self.live_quote_ts[iid] = quote_ts
+            self.live_mids[iid] = mid
+            self.live_mid_ts[iid] = quote_ts
+            if self.paper_gateway is not None:
+                filled_coids = self.paper_gateway.update_quote(iid, Decimal(str(bid)), Decimal(str(ask)))
+                if filled_coids and self._can_book_in_flight_orders():
+                    self._prune_stale_quotes(ts_now)
+                    self.controller.poll_active_orders(
+                        live_mids=self._exec_fresh_mids(ts_now),
+                        now_s=int(ts_now),
+                        live_quotes=self.live_quotes,
                     )
+            if self.recorder is not None:
+                self.recorder.record_bbo(
+                    instrument_id=iid,
+                    bid=bid,
+                    ask=ask,
+                    mid=mid,
+                    now_s=ts_now,
+                    event_ts_ns=ts_event_ns,
+                )
 
         def on_quote(self, tick: Any) -> None:
             self._ingest_quote(
@@ -752,10 +782,13 @@ def _create_carry_strategy(
             )
 
         def _evict_quote(self, iid: str) -> None:
+            self._quote_invalidated_ts.pop(iid, None)
             self.live_quotes.pop(iid, None)
             self.live_quote_ts.pop(iid, None)
             self.live_mids.pop(iid, None)
             self.live_mid_ts.pop(iid, None)
+            if self.paper_gateway is not None:
+                self.paper_gateway.evict_quote(iid)
 
         def _fresh_mid_max_age_secs(self) -> float:
             return max(float(self.plan.runtime.quote_stale_secs), float(self.plan.runtime.slow_poll_secs) + 15.0)
@@ -787,7 +820,11 @@ def _create_carry_strategy(
                         vmap[v] = LegMarketInfo(**{**leg.__dict__, "bid": q[0], "ask": q[1]})
                     else:
                         rest_ts = min(float(now_s), float(leg.fetched_ts)) if leg.fetched_ts > 0 else float(now_s)
-                        if rest_ts >= self.live_mid_ts.get(leg.instrument_id, 0.0):
+                        min_ts = max(
+                            self.live_mid_ts.get(leg.instrument_id, 0.0),
+                            self._quote_invalidated_ts.get(leg.instrument_id, 0.0),
+                        )
+                        if rest_ts >= min_ts:
                             self.live_mids[leg.instrument_id] = leg.mid
                             self.live_mid_ts[leg.instrument_id] = rest_ts
                             if self.paper_gateway is not None:
@@ -931,14 +968,16 @@ def _create_carry_strategy(
                 if self.paper_gateway is not None and iid in self.live_mids:
                     self.paper_gateway.register_spec(spec, Decimal(str(self.live_mids[iid])))
             feed = getattr(self, "feed", None)
-            bitget_specs_fn = getattr(feed, "bitget_instrument_specs", None)
-            if callable(bitget_specs_fn):
-                bg_specs = bitget_specs_fn()
-                if bg_specs:
-                    for iid, spec in bg_specs.items():
-                        specs[iid] = spec
-                        if self.paper_gateway is not None and iid in self.live_mids:
-                            self.paper_gateway.register_spec(spec, Decimal(str(self.live_mids[iid])))
+            for spec_getter in ("bitget_instrument_specs", "gate_instrument_specs"):
+                fn = getattr(feed, spec_getter, None)
+                if callable(fn):
+                    extra_specs = fn()
+                    if extra_specs:
+                        for iid, spec in extra_specs.items():
+                            specs[iid] = spec
+                            if self.paper_gateway is not None:
+                                mid_dec = Decimal(str(self.live_mids[iid])) if iid in self.live_mids else None
+                                self.paper_gateway.register_spec(spec, mid_dec)
             return specs
 
         def _on_fast_risk_timer(self, _event: Any) -> None:
@@ -1297,11 +1336,19 @@ def _create_carry_strategy(
             open_iids = {str(p["iid_long"]) for p in active.values()} | {str(p["iid_short"]) for p in active.values()}
             to_sub, to_unsub = self.subs.reconcile(open_instrument_ids=open_iids, ranked_candidates=watch_cands, now_s=now_s)
             bitget_feed = getattr(self, "bitget_quote_feed", None)
+            gate_feed = getattr(self, "gate_quote_feed", None)
             for iid in to_sub:
                 if iid.endswith(".BITGET"):
                     if bitget_feed is not None:
                         try:
                             bitget_feed.subscribe(iid)
+                        except Exception:
+                            pass
+                    continue
+                if iid.endswith(".GATE"):
+                    if gate_feed is not None:
+                        try:
+                            gate_feed.subscribe(iid)
                         except Exception:
                             pass
                     continue
@@ -1315,6 +1362,13 @@ def _create_carry_strategy(
                     if bitget_feed is not None:
                         try:
                             bitget_feed.unsubscribe(iid)
+                        except Exception:
+                            pass
+                    continue
+                if iid.endswith(".GATE"):
+                    if gate_feed is not None:
+                        try:
+                            gate_feed.unsubscribe(iid)
                         except Exception:
                             pass
                     continue
@@ -1499,6 +1553,7 @@ def _live_exec_engine_config(mode: str):
 
 def build_live_node(plan: CarryPlan, *, mode: str, environ: Mapping[str, str] | None = None):
     """Build Nautilus LiveNode for paper (no exec clients) or readonly/live (with exec clients)."""
+    validate_mode_venues(plan.venues, mode)
     from nautilus_trader.common import CacheConfig, Environment, LoggerConfig, LogLevel
     from nautilus_trader.live import LiveDataEngineConfig, LiveNode
     from nautilus_trader.model import TraderId
@@ -1556,6 +1611,7 @@ def run_node(
     duration_secs: int | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> int:
+    validate_mode_venues(plan.venues, mode)
     plan_domain = ledger_domain_for_mode(plan.mode)
     run_domain = ledger_domain_for_mode(mode)
     if plan_domain != run_domain:

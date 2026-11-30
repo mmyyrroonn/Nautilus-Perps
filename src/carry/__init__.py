@@ -6,6 +6,7 @@ __all__ = [
     "config",
     "executor",
     "funding_feed",
+    "gate_feed",
     "ledger",
     "limits",
     "notifier",

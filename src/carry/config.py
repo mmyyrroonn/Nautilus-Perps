@@ -11,19 +11,37 @@ from typing import Mapping, Sequence
 
 from .limits import LimitValidationError, clamp_limits, exact_decimal
 
-SUPPORTED_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET"})
+SUPPORTED_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "GATE"})
 DEX_VENUES = frozenset({"HL", "LIGHTER"})
-CEX_VENUES = frozenset({"OKX", "BYBIT", "BITGET"})
+CEX_VENUES = frozenset({"OKX", "BYBIT", "BITGET", "GATE"})
+PAPER_ONLY_VENUES = frozenset({"GATE"})
 ROUTE_SCOPES = frozenset({"ALL", "ALL_4V", "DEX_CEX_ONLY", "DEX_ONLY", "CEX_ONLY"})
 ASSET_CLASSES = frozenset({"CRYPTO", "RWA"})
 MODES = frozenset({"paper", "readonly", "live"})
 
-_EXTRA_DEFAULT_MAKER_FEE_BPS: dict[str, Decimal] = {"BITGET": Decimal("2.0")}
-_EXTRA_DEFAULT_TAKER_FEE_BPS: dict[str, Decimal] = {"BITGET": Decimal("6.0")}
+_EXTRA_DEFAULT_MAKER_FEE_BPS: dict[str, Decimal] = {
+    "BITGET": Decimal("2.0"),
+    "GATE": Decimal("2.0"),
+}
+_EXTRA_DEFAULT_TAKER_FEE_BPS: dict[str, Decimal] = {
+    "BITGET": Decimal("6.0"),
+    "GATE": Decimal("5.0"),
+}
 
 
 class CarryConfigError(ValueError):
     """Raised on malformed, incomplete, or unknown Carry config values."""
+
+
+def validate_mode_venues(venues: Sequence[str], mode: str) -> None:
+    """Reject paper-only venues when running in readonly or live mode."""
+    if mode in ("live", "readonly"):
+        unsupported = sorted(set(venues) & PAPER_ONLY_VENUES)
+        if unsupported:
+            raise CarryConfigError(
+                f"venue(s) {', '.join(unsupported)} are supported in paper mode only "
+                f"(private execution/account reader not implemented for mode={mode!r})"
+            )
 
 
 def _check_keys(mapping: dict, allowed: set[str], scope: str) -> None:
