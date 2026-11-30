@@ -745,7 +745,7 @@ def test_notifier_equity_delta_margin_imbalance_and_funding_deviation_alerts(tmp
     res_empty = notifier.poll_once(now_s=t_day0)
     assert res_empty.error is None
     assert res_empty.daily_report_sent is True
-    assert "no equity snapshots recorded yet" in sender.sent[0][1]
+    assert "暂无权益快照记录" in sender.sent[0][1]
 
     # 2. Seed day0 and day1 equity snapshots: HL healthy (idle), OKX tight (imbalance!)
     led.record_equity_snapshot(
@@ -788,19 +788,19 @@ def test_notifier_equity_delta_margin_imbalance_and_funding_deviation_alerts(tmp
     assert rep_baseline["equity_summary"]["equity_delta_usd"] == "20.0000"
 
     subj_daily, body_daily = render_daily_report_email(rep_data)
-    assert "Daily Report 2026-11-29" in subj_daily
-    assert "Total Equity: $1020.00" in body_daily
-    assert "delta vs prev_day=+20.0000 USD (+2.00%)" in body_daily
-    assert "Rebalance hint: OKX tight" in body_daily
+    assert "每日播报 2026-11-29" in subj_daily
+    assert "总权益：$1020.00" in body_daily
+    assert "较前日变动=+20.0000 USD (+2.00%)" in body_daily
+    assert "调仓建议：OKX 保证金偏紧" in body_daily
 
     # Poll on day1 -> sends funding deviation alert, margin imbalance alert, and day1 daily report
     res_day1 = notifier.poll_once(now_s=t_day1)
     assert res_day1.error is None
     assert res_day1.daily_report_sent is True
     subjects = "\n".join(s for s, _ in sender.sent)
-    assert "Funding Bill Deviation (OKX SOL | SOL-DEV-1)" in subjects
-    assert "Cross-Venue Margin Imbalance (OKX tight vs HL idle)" in subjects
-    assert "Daily Report 2026-11-29" in subjects
+    assert "实盘资费对账偏差 (OKX SOL | SOL-DEV-1)" in subjects
+    assert "跨所保证金失衡（OKX 偏紧 vs HL 闲置）" in subjects
+    assert "每日播报 2026-11-29" in subjects
 
     # Re-poll within cooldown -> 0 new alerts
     res_cooldown = notifier.poll_once(now_s=t_day1 + 60)
@@ -817,7 +817,7 @@ def test_notifier_equity_delta_margin_imbalance_and_funding_deviation_alerts(tmp
     notifier_single = CarryNotifier(state_path=db_single, config=cfg, plan=plan, sender=sender_single, skip_existing_on_first_run=True)
     res_single = notifier_single.poll_once(now_s=t_day1)
     assert res_single.error is None
-    assert any("BYBIT Low Available Margin" in s for s, _ in sender_single.sent)
+    assert any("BYBIT 可用保证金偏低" in s for s, _ in sender_single.sent)
     led_single.close()
     led.close()
 
@@ -1334,8 +1334,10 @@ def test_r2_f10_legacy_equity_snapshots_null_wallet_balance_fallback(tmp_path: P
     daily = build_daily_report_data(db_path, plan=plan, now_s=t0 + 60)
     assert daily["equity_summary"]["total_wallet_balance_usd"] == "500.0000"
     _, daily_body = render_daily_report_email(daily)
-    assert "wallet=$500.00" in daily_body
-    assert "wallet=$0.00" not in daily_body
+    assert "钱包余额=$500.00" in daily_body
+    assert "钱包=$500.00" in daily_body
+    assert "钱包余额=$0.00" not in daily_body
+    assert "钱包=$0.00" not in daily_body
 
 
 def test_r2_f11_daily_report_equity_delta_coverage(tmp_path: Path) -> None:
@@ -1362,7 +1364,7 @@ def test_r2_f11_daily_report_equity_delta_coverage(tmp_path: Path) -> None:
     assert es_p["delta_partial"] is True
     assert es_p["equity_delta_usd"] == "5.0000"
     _, body_partial = render_daily_report_email(rep_partial)
-    assert "delta vs prev_day=+5.0000 USD (+1.00%) (1/5 venues)" in body_partial
+    assert "较前日变动=+5.0000 USD (+1.00%)（覆盖 1/5 家交易所）" in body_partial
 
     # Adding baseline history for remaining 4 venues switches delta to full 5/5 coverage baseline
     for venue in ("LIGHTER", "OKX", "BYBIT", "BITGET"):
@@ -1376,8 +1378,8 @@ def test_r2_f11_daily_report_equity_delta_coverage(tmp_path: Path) -> None:
     assert es_f["delta_partial"] is False
     assert es_f["equity_delta_usd"] == "45.0000"
     _, body_full = render_daily_report_email(rep_full)
-    assert "5/5 venues" not in body_full
-    assert "delta vs baseline=+45.0000 USD" in body_full
+    assert "5/5" not in body_full
+    assert "较基线变动=+45.0000 USD" in body_full
     led.close()
 
 
@@ -1390,7 +1392,7 @@ def test_r2_f12_depleted_zero_negative_equity_alerts(tmp_path: Path) -> None:
         leg_notional_usd=100.0,
     )
     assert len(hints_single) == 1
-    assert hints_single[0].startswith("CRITICAL: HL collateral depleted")
+    assert hints_single[0].startswith("严重预警：HL 保证金已耗尽")
 
     # Negative equity + zero available + idle counterpart
     hints_multi = _compute_rebalance_hints(
@@ -1401,8 +1403,8 @@ def test_r2_f12_depleted_zero_negative_equity_alerts(tmp_path: Path) -> None:
         leg_notional_usd=100.0,
     )
     assert len(hints_multi) == 1
-    assert hints_multi[0].startswith("CRITICAL: OKX collateral depleted")
-    assert "from idle BYBIT" in hints_multi[0]
+    assert hints_multi[0].startswith("严重预警：OKX 保证金已耗尽")
+    assert "从闲置的 BYBIT" in hints_multi[0]
 
     plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
     db_path = tmp_path / "f12_depleted.sqlite3"
@@ -1425,7 +1427,7 @@ def test_r2_f12_depleted_zero_negative_equity_alerts(tmp_path: Path) -> None:
     assert res.error is None
     assert res.emails_sent == 3
     subjects = [s for s, _ in sender.sent]
-    assert any("[ALERT][CRITICAL] HL Equity Depleted" in s for s in subjects)
-    assert any("[ALERT][CRITICAL] OKX Equity Depleted" in s for s in subjects)
-    assert any("[ALERT][CRITICAL] BYBIT Low Available Margin" in s for s in subjects)
+    assert any("[告警][严重] HL 账户权益耗尽" in s for s in subjects)
+    assert any("[告警][严重] OKX 账户权益耗尽" in s for s in subjects)
+    assert any("[告警][严重] BYBIT 可用保证金偏低" in s for s in subjects)
     led.close()

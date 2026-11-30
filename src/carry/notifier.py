@@ -69,6 +69,46 @@ _NON_NOTIFIABLE_EVENTS = frozenset(
     }
 )
 
+_SEVERITY_LABELS: dict[str, str] = {
+    "CRITICAL": "严重",
+    "HIGH": "高危",
+    "MEDIUM": "中危",
+    "LOW": "低危",
+    "INFO": "信息",
+}
+_ALERT_TYPE_LABELS: dict[str, str] = {
+    "HALTED_KILL": "风控熔断停机",
+    "HALTED_RECONCILE": "对账异常停机",
+    "manual_takeover": "人工接管平仓",
+    "unhedged": "单腿未对冲敞口",
+    "soft_margin_guard": "软保证金保护",
+    "margin_guard": "保证金保护",
+    "soft_margin_guard_approaching": "接近软保证金保护阈值",
+    "margin_guard_approaching": "接近保证金保护阈值",
+    "risk_closing": "风控触发平仓",
+    "slow_poll_failed": "慢轮询连续失败",
+    "stale_metadata": "交易所合约元数据过期",
+    "graceful_shutdown_timeout": "优雅停机排空超时",
+    "funding_reconcile_deviation": "实盘资费对账偏差",
+    "margin_imbalance": "跨所保证金失衡",
+    "margin_watermark": "保证金水位告警",
+}
+_GUARD_LABELS: dict[str, str] = {
+    "soft_margin_guard": "软保证金保护 (soft_margin_guard)",
+    "margin_guard": "保证金保护 (margin_guard)",
+}
+_POSITION_STATUS_LABELS: dict[str, str] = {
+    "OPENING": "开仓中",
+    "OPEN": "持仓中",
+    "CLOSING": "平仓中",
+    "CLOSED": "已平仓",
+}
+
+
+def _fmt_alert_type(alert_type: str) -> str:
+    label = _ALERT_TYPE_LABELS.get(alert_type)
+    return f"{label} ({alert_type})" if label else alert_type
+
 _SENSITIVE_ENV_KEY_RE = re.compile(
     r"(?:api[_-]?key|access[_-]?key|consumer[_-]?key|private[_-]?key|"
     r"pass(?:word|phrase)?|secret|token|authorization|credential|(?:^|_)(?:keys?|pass)(?:$|_))",
@@ -526,7 +566,7 @@ class SmtpEmailSender:
         self.config = config
 
     def build_subject(self, subject: str) -> str:
-        clean_sub = _strip_crlf(subject) or "Notification"
+        clean_sub = _strip_crlf(subject) or "通知"
         prefix = _strip_crlf(self.config.subject_prefix)
         if not prefix:
             return clean_sub
@@ -563,7 +603,7 @@ class SmtpEmailSender:
         msg["From"] = _strip_crlf(cfg.from_addr)
         msg["To"] = ", ".join(target_recipients)
         msg["Subject"] = self.build_subject(subject)
-        msg.set_content(body, charset="utf-8")
+        msg.set_content(body, charset="utf-8", cte="base64")
 
         eff_timeout = cfg.timeout_secs if timeout_secs is None else max(0.1, float(timeout_secs))
         ssl_ctx = ssl.create_default_context()
@@ -800,7 +840,7 @@ def _safe_float(raw: Any) -> float | None:
 
 def _fmt_opt_float(val: float | None, fmt: str = "{:.2f}", suffix: str = "") -> str:
     if val is None:
-        return "N/A"
+        return "暂无"
     return f"{fmt.format(val)}{suffix}"
 
 
@@ -1112,33 +1152,32 @@ def render_open_email(
     notional_l = (float(qty_l) * px_l) if px_l is not None else None
     notional_s = (float(qty_s) * px_s) if px_s is not None else None
 
-    subject = f"OPEN {sym} {lv}->{sv}"
+    subject = f"开仓通知 {sym} {lv}->{sv}"
     lines = [
-        f"Position OPEN: {sym} ({lv} -> {sv})",
-        f"Position ID: {pid}",
-        f"Opened UTC: {_fmt_utc(opened_ts)}",
+        f"持仓已开仓：{sym} ({lv} -> {sv})",
+        f"持仓 ID：{pid}",
+        f"开仓时间（UTC）：{_fmt_utc(opened_ts)}",
         "",
-        "Legs & Fill VWAP:",
-        f"  Long  {lv:<8} qty={qty_l}  vwap={_fmt_opt_float(px_l, '{:.6f}')}  notional={_fmt_opt_float(notional_l, '{:.2f}', ' USD')}",
-        f"  Short {sv:<8} qty={qty_s}  vwap={_fmt_opt_float(px_s, '{:.6f}')}  notional={_fmt_opt_float(notional_s, '{:.2f}', ' USD')}",
+        "双腿成交与均价（VWAP）：",
+        f"  多腿 {lv:<8} 数量={qty_l}  均价={_fmt_opt_float(px_l, '{:.6f}')}  名义价值={_fmt_opt_float(notional_l, '{:.2f}', ' USD')}",
+        f"  空腿 {sv:<8} 数量={qty_s}  均价={_fmt_opt_float(px_s, '{:.6f}')}  名义价值={_fmt_opt_float(notional_s, '{:.2f}', ' USD')}",
         "",
-        "Basis & Carry Snapshot:",
+        "基差与资费快照：",
         (
-            f"  Locked Entry Basis: {_fmt_opt_float(locked_basis, '{:+.2f}', ' bps')} "
-            f"(Signal Expected: {_fmt_opt_float(signal_basis, '{:+.2f}', ' bps')}, "
-            f"Diff: {_fmt_opt_float(basis_diff, '{:+.2f}', ' bps')})"
+            f"  锁定入场基差：{_fmt_opt_float(locked_basis, '{:+.2f}', ' bps')} "
+            f"（信号预期：{_fmt_opt_float(signal_basis, '{:+.2f}', ' bps')}，偏差：{_fmt_opt_float(basis_diff, '{:+.2f}', ' bps')}）"
         ),
         (
-            f"  Carry (bps/h): c8={_fmt_opt_float(c8, '{:+.3f}')}  "
-            f"c24={_fmt_opt_float(c24, '{:+.3f}')}  live_carry={_fmt_opt_float(live_c, '{:+.3f}')}"
+            f"  资费差（bps/h）：c8={_fmt_opt_float(c8, '{:+.3f}')}  "
+            f"c24={_fmt_opt_float(c24, '{:+.3f}')}  实时资费差={_fmt_opt_float(live_c, '{:+.3f}')}"
         ),
         (
-            f"  Est. Fee Payback: {_fmt_opt_float(payback_h, '{:.1f}', 'h')} "
-            f"(RT cost={_fmt_opt_float(rt_cost_bps, '{:.2f}', ' bps')}, ref carry={_fmt_opt_float(ref_carry, '{:+.3f}', ' bps/h')})"
+            f"  预计手续费回本：{_fmt_opt_float(payback_h, '{:.1f}', 'h')} "
+            f"（双边成本={_fmt_opt_float(rt_cost_bps, '{:.2f}', ' bps')}，参考资费差={_fmt_opt_float(ref_carry, '{:+.3f}', ' bps/h')}）"
         ),
     ]
     if entry_tax_bps is not None and entry_tax_bps > 0:
-        lines.append(f"  First-Settle Entry Tax Est.: {entry_tax_bps:.2f} bps")
+        lines.append(f"  首次结算入场税估算：{entry_tax_bps:.2f} bps")
     return subject, "\n".join(lines)
 
 
@@ -1156,7 +1195,7 @@ def render_closed_email(
     opened_ts = int(pos.get("opened_ts") or 0)
     closed_ts = int(pos.get("closed_ts") or 0)
     hold_hours = ((closed_ts - opened_ts) / 3600.0) if (closed_ts >= opened_ts > 0) else 0.0
-    reason = str(pos.get("close_reason") or "unknown")
+    reason = str(pos.get("close_reason") or "未知")
 
     price_pnl = _safe_dec(pos.get("price_pnl_usd")).quantize(_PNL_QUANT)
     funding_pnl = _safe_dec(pos.get("funding_pnl_usd")).quantize(_PNL_QUANT)
@@ -1170,24 +1209,24 @@ def render_closed_email(
     open_l = vwaps["open_long_vwap"] if vwaps["open_long_vwap"] is not None else _safe_float(pos.get("entry_l"))
     open_s = vwaps["open_short_vwap"] if vwaps["open_short_vwap"] is not None else _safe_float(pos.get("entry_s"))
 
-    subject = f"CLOSED {sym} {lv}->{sv} ({net_pnl:+} USD | {reason})"
+    subject = f"平仓通知 {sym} {lv}->{sv} ({net_pnl:+} USD | {reason})"
     lines = [
-        f"Position CLOSED: {sym} ({lv} -> {sv})",
-        f"Position ID: {pid}",
-        f"Close Trigger Reason: {reason}",
-        f"Opened UTC: {_fmt_utc(opened_ts)}",
-        f"Closed UTC: {_fmt_utc(closed_ts)}",
-        f"Hold Duration: {hold_hours:.2f}h",
+        f"持仓已平仓：{sym} ({lv} -> {sv})",
+        f"持仓 ID：{pid}",
+        f"平仓触发原因：{reason}",
+        f"开仓时间（UTC）：{_fmt_utc(opened_ts)}",
+        f"平仓时间（UTC）：{_fmt_utc(closed_ts)}",
+        f"持仓时长：{hold_hours:.2f}h",
         "",
-        "4-Part Net PnL Breakdown (USD):",
-        f"  price_pnl_usd ({price_pnl:+}) + funding_pnl_usd ({funding_pnl:+}) - fee_usd ({fee_usd}) = net_pnl_usd ({net_pnl:+})",
+        "四项净盈亏明细（USD）：",
+        f"  价差盈亏 ({price_pnl:+}) + 资金费盈亏 ({funding_pnl:+}) - 手续费 ({fee_usd}) = 净盈亏 ({net_pnl:+})",
         "",
-        "Execution Prices:",
-        f"  Long  {lv:<8} open={_fmt_opt_float(open_l, '{:.6f}')}  close={_fmt_opt_float(vwaps['close_long_vwap'], '{:.6f}')} (qty={vwaps['close_long_qty']})",
-        f"  Short {sv:<8} open={_fmt_opt_float(open_s, '{:.6f}')}  close={_fmt_opt_float(vwaps['close_short_vwap'], '{:.6f}')} (qty={vwaps['close_short_qty']})",
+        "成交价格：",
+        f"  多腿 {lv:<8} 开仓={_fmt_opt_float(open_l, '{:.6f}')}  平仓={_fmt_opt_float(vwaps['close_long_vwap'], '{:.6f}')} (数量={vwaps['close_long_qty']})",
+        f"  空腿 {sv:<8} 开仓={_fmt_opt_float(open_s, '{:.6f}')}  平仓={_fmt_opt_float(vwaps['close_short_vwap'], '{:.6f}')} (数量={vwaps['close_short_qty']})",
     ]
     if daily_pnl_usd is not None:
-        lines.append(f"  Day Realized PnL ({_utc_day(closed_ts or int(time.time()))} UTC): {daily_pnl_usd.quantize(_PNL_QUANT):+} USD")
+        lines.append(f"  当日已实现盈亏（{_utc_day(closed_ts or int(time.time()))} UTC）：{daily_pnl_usd.quantize(_PNL_QUANT):+} USD")
     return subject, "\n".join(lines)
 
 
@@ -1204,20 +1243,21 @@ def render_risk_alert_email(
     action_hint: str | None = None,
 ) -> tuple[str, str]:
     """Render high-priority risk/operational alert email."""
-    sev = severity.upper()
-    subject = f"[ALERT][{sev}] {title}"
-    halt_text = ", ".join(f"{k}={v}" for k, v in sorted((halts or {}).items())) or "NONE"
+    sev_raw = severity.upper()
+    sev = _SEVERITY_LABELS.get(sev_raw, sev_raw)
+    subject = f"[告警][{sev}] {title}"
+    halt_text = "、".join(f"{k}={v}" for k, v in sorted((halts or {}).items())) or "无"
     lines = [
-        f"Risk Alert [{sev}]: {title}",
-        f"Alert Type: {alert_type}",
-        f"Timestamp UTC: {_fmt_utc(ts_s)}",
-        f"Event Seq: {seq if seq is not None else '-'}",
-        f"Details: {sanitize_error(details, max_length=500)}",
+        f"风险告警 [{sev}]：{title}",
+        f"告警类型：{_fmt_alert_type(alert_type)}",
+        f"时间（UTC）：{_fmt_utc(ts_s)}",
+        f"事件序号：{seq if seq is not None else '-'}",
+        f"详情：{sanitize_error(details, max_length=500)}",
         "",
-        f"System State: active_positions={open_positions_count} | active_halts={halt_text}",
+        f"系统状态：活跃持仓={open_positions_count} | 活跃停机标记={halt_text}",
     ]
     if action_hint:
-        lines.append(f"Recommended Action: {action_hint}")
+        lines.append(f"建议操作：{action_hint}")
     return subject, "\n".join(lines)
 
 
@@ -1431,7 +1471,7 @@ def _compute_rebalance_hints(
 
     hints: list[str] = []
     for t_venue, t_avail, t_eq, t_mr in tight:
-        mr_str = f", margin_ratio={t_mr:.1%}" if t_mr is not None else ""
+        mr_str = f"，保证金率={t_mr:.1%}" if t_mr is not None else ""
         best_idle = max(idle, key=lambda item: item[1], default=None) if len(venue_margins) >= 2 else None
         if t_eq <= 0 or t_avail <= 0:
             need = max(0.0, (1.5 * leg_notional_usd) - max(0.0, t_avail))
@@ -1440,12 +1480,12 @@ def _compute_rebalance_hints(
                 transfer = min(need, max(0.0, i_avail - max(leg_notional_usd, 50.0)))
                 if transfer >= 10.0:
                     hints.append(
-                        f"CRITICAL: {t_venue} collateral depleted (equity=${t_eq:.2f}, avail=${t_avail:.2f}{mr_str}); "
-                        f"consider transferring ~${transfer:.0f} USDT from idle {i_venue} (avail=${i_avail:.2f})."
+                        f"严重预警：{t_venue} 保证金已耗尽（权益=${t_eq:.2f}，可用=${t_avail:.2f}{mr_str}）；"
+                        f"建议立即核查或从闲置的 {i_venue}（可用=${i_avail:.2f}）划转约 ${transfer:.0f} USDT。"
                     )
                     continue
             hints.append(
-                f"CRITICAL: {t_venue} collateral depleted (equity=${t_eq:.2f}, avail=${t_avail:.2f}{mr_str}); review collateral immediately."
+                f"严重预警：{t_venue} 保证金已耗尽（权益=${t_eq:.2f}，可用=${t_avail:.2f}{mr_str}），请立即检查抵押品水位。"
             )
             continue
         target_avail = max(0.35 * t_eq, 1.5 * leg_notional_usd)
@@ -1455,12 +1495,12 @@ def _compute_rebalance_hints(
             transfer = min(need, max(0.0, i_avail - max(leg_notional_usd, 50.0)))
             if transfer >= 10.0:
                 hints.append(
-                    f"Rebalance hint: {t_venue} tight (avail=${t_avail:.2f}/{t_eq:.2f}{mr_str}); "
-                    f"consider transferring ~${transfer:.0f} USDT from idle {i_venue} (avail=${i_avail:.2f})."
+                    f"调仓建议：{t_venue} 保证金偏紧（可用=${t_avail:.2f}/${t_eq:.2f}{mr_str}）；"
+                    f"建议从闲置的 {i_venue}（可用=${i_avail:.2f}）划转约 ${transfer:.0f} USDT。"
                 )
                 continue
         hints.append(
-            f"Margin warning: {t_venue} available margin low (${t_avail:.2f}/{t_eq:.2f}{mr_str}); review collateral."
+            f"保证金预警：{t_venue} 可用保证金偏低（${t_avail:.2f}/${t_eq:.2f}{mr_str}），请检查抵押品水位。"
         )
     return hints
 
@@ -1664,14 +1704,15 @@ def build_daily_report_data(
                 worst_adv_pct = max(0.0, adv_s_pct)
             margin_headroom_pct = (guard_pct - worst_adv_pct) if worst_adv_pct is not None else None
 
+            guard_cn = _GUARD_LABELS.get(guard_label, guard_label)
             warnings: list[str] = []
             if basis_headroom is not None and basis_headroom <= 0.30 * basis_stop_bps:
-                warnings.append(f"basis_stop headroom={basis_headroom:.1f}bps (limit={basis_stop_bps:.0f}bps)")
+                warnings.append(f"基差止损 (basis_stop) 剩余空间={basis_headroom:.1f}bps（上限={basis_stop_bps:.0f}bps）")
             if inv_stop_bps_h > 0 and live_c is not None:
                 if live_c <= 0 or (inv_headroom is not None and inv_headroom <= 0.30 * inv_stop_bps_h):
-                    warnings.append(f"carry_inversion live_carry={live_c:+.2f}bps/h headroom={inv_headroom:.2f}bps/h")
+                    warnings.append(f"资费倒挂 (carry_inversion) 实时资费差={live_c:+.2f}bps/h，剩余空间={inv_headroom:.2f}bps/h")
             if margin_headroom_pct is not None and margin_headroom_pct <= 0.30 * guard_pct:
-                warnings.append(f"{guard_label} headroom={margin_headroom_pct:.2f}% (adv={worst_adv_pct:.2f}%)")
+                warnings.append(f"{guard_cn} 剩余空间={margin_headroom_pct:.2f}%（不利波动={worst_adv_pct:.2f}%）")
 
             open_positions.append(
                 {
@@ -1763,76 +1804,78 @@ def render_daily_report_email(report: Mapping[str, Any]) -> tuple[str, str]:
     c = report["cumulative"]
     open_list = report["open_positions"]
     halts = report.get("halts") or {}
-    halt_str = ", ".join(f"{k}={v}" for k, v in sorted(halts.items())) if halts else "NONE"
+    halt_str = "、".join(f"{k}={v}" for k, v in sorted(halts.items())) if halts else "无"
 
     y_net = _safe_dec(y["net_pnl_usd"]).quantize(_PNL_QUANT)
     c_net = _safe_dec(c["net_pnl_usd"]).quantize(_PNL_QUANT)
     subject = (
-        f"Daily Report {report['report_utc_day']} | "
-        f"Yesterday {y_net:+} USD | Cum {c_net:+} USD | Open {len(open_list)}"
+        f"每日播报 {report['report_utc_day']} | "
+        f"昨日 {y_net:+} USD | 累计 {c_net:+} USD | 在持 {len(open_list)}"
     )
 
     lines = [
-        f"Carry Daily Portfolio & Risk Report ({report['report_utc_day']} UTC)",
-        f"Generated UTC: {_fmt_utc(int(report['generated_ts']))} | Halts: {halt_str}",
+        f"Carry 每日组合与风险报告（{report['report_utc_day']} UTC）",
+        f"生成时间（UTC）：{_fmt_utc(int(report['generated_ts']))} | 停机标记：{halt_str}",
         "",
-        "1. Realized PnL Summary:",
+        "1. 已实现盈亏汇总：",
         (
-            f"  Yesterday ({y['utc_day']}): closed={y['closed_count']} win_rate={y['win_rate_pct']:.1f}% | "
-            f"price={y['price_pnl_usd']} funding={y['funding_pnl_usd']} fee=-{y['fee_usd']} "
-            f"net={y_net:+} USD | unhedged_streak={y['consecutive_unhedged']}"
+            f"  昨日（{y['utc_day']}）：已平仓={y['closed_count']} 胜率={y['win_rate_pct']:.1f}% | "
+            f"价差={y['price_pnl_usd']} 资金费={y['funding_pnl_usd']} 手续费=-{y['fee_usd']} "
+            f"净盈亏={y_net:+} USD | 连续未对冲={y['consecutive_unhedged']}"
         ),
         (
-            f"  Cumulative: closed={c['closed_count']} win_rate={c['win_rate_pct']:.1f}% | "
-            f"price={c['price_pnl_usd']} funding={c['funding_pnl_usd']} fee=-{c['fee_usd']} "
-            f"net={c_net:+} USD"
+            f"  累计：已平仓={c['closed_count']} 胜率={c['win_rate_pct']:.1f}% | "
+            f"价差={c['price_pnl_usd']} 资金费={c['funding_pnl_usd']} 手续费=-{c['fee_usd']} "
+            f"净盈亏={c_net:+} USD"
         ),
         "",
-        "2. Per-Route Win Rate Summary:",
+        "2. 各路径胜率统计：",
     ]
     routes = report.get("routes") or []
     if not routes:
-        lines.append("  No closed positions recorded.")
+        lines.append("  暂无已平仓记录。")
     else:
         for r in routes:
             lines.append(
-                f"  {r['route']:<14} closed={r['closed_count']} wins={r['wins']} ({r['win_rate_pct']:.1f}%) "
-                f"avg_hold={r['avg_hold_hours']:.2f}h funding={r['funding_pnl_usd']} "
-                f"fee=-{r['fee_usd']} net={_safe_dec(r['net_pnl_usd']):+}"
+                f"  {r['route']:<14} 平仓={r['closed_count']} 胜场={r['wins']} ({r['win_rate_pct']:.1f}%) "
+                f"均持仓={r['avg_hold_hours']:.2f}h 资金费={r['funding_pnl_usd']} "
+                f"手续费=-{r['fee_usd']} 净盈亏={_safe_dec(r['net_pnl_usd']):+}"
             )
 
-    lines.extend(["", f"3. Open Positions & Risk Warnings ({len(open_list)} active):"])
+    lines.extend(["", f"3. 当前持仓与风险预警（共 {len(open_list)} 笔活跃）："])
     if not open_list:
-        lines.append("  No open positions.")
+        lines.append("  当前无在持仓位。")
     else:
         for p in open_list:
-            mtm_str = p["mtm_net_pnl_usd"] if p["mtm_net_pnl_usd"] is not None else "N/A (no quote)"
-            mtm_px_str = p["mtm_price_pnl_usd"] if p["mtm_price_pnl_usd"] is not None else "N/A"
+            mtm_str = p["mtm_net_pnl_usd"] if p["mtm_net_pnl_usd"] is not None else "暂无（无报价）"
+            mtm_px_str = p["mtm_price_pnl_usd"] if p["mtm_price_pnl_usd"] is not None else "暂无"
+            status_label = _POSITION_STATUS_LABELS.get(str(p["status"]), str(p["status"]))
+            guard_cn = _GUARD_LABELS.get(str(p["guard_label"]), str(p["guard_label"]))
             lines.append(
-                f"  {p['symbol']} {p['route']} [{p['status']}] hold={p['hold_hours']:.2f}h "
-                f"basis={p['entry_basis_bps']:+.1f}->{_fmt_opt_float(p['basis_now_bps'], '{:+.1f}')}bps | "
-                f"c8={_fmt_opt_float(p['c8_bps_h'], '{:+.2f}')} live_c={_fmt_opt_float(p['live_carry_bps_h'], '{:+.2f}')} | "
-                f"MTM net={mtm_str} (px={mtm_px_str} fund={p['funding_pnl_usd']} fee=-{p['fee_usd']})"
+                f"  {p['symbol']} {p['route']} [{status_label}] 持仓={p['hold_hours']:.2f}h "
+                f"基差={p['entry_basis_bps']:+.1f}->{_fmt_opt_float(p['basis_now_bps'], '{:+.1f}')}bps | "
+                f"c8={_fmt_opt_float(p['c8_bps_h'], '{:+.2f}')} 实时资费差={_fmt_opt_float(p['live_carry_bps_h'], '{:+.2f}')} | "
+                f"浮盈净值={mtm_str}（价差={mtm_px_str} 资金费={p['funding_pnl_usd']} 手续费=-{p['fee_usd']}）"
             )
             lines.append(
-                f"    Safety Margins: basis_stop_rem={_fmt_opt_float(p['basis_headroom_bps'], '{:.1f}', 'bps')} | "
-                f"inv_rem={_fmt_opt_float(p['inv_headroom_bps_h'], '{:.2f}', 'bps/h')} | "
-                f"{p['guard_label']}_rem={_fmt_opt_float(p['margin_headroom_pct'], '{:.2f}', '%')}"
+                f"    安全边际：基差止损剩余={_fmt_opt_float(p['basis_headroom_bps'], '{:.1f}', 'bps')} | "
+                f"倒挂止损剩余={_fmt_opt_float(p['inv_headroom_bps_h'], '{:.2f}', 'bps/h')} | "
+                f"{guard_cn}剩余={_fmt_opt_float(p['margin_headroom_pct'], '{:.2f}', '%')}"
             )
             for warn in p.get("warnings") or []:
-                lines.append(f"    [WARN] {p['symbol']} ({p['position_id']}): {warn}")
+                lines.append(f"    [预警] {p['symbol']} ({p['position_id']})：{warn}")
 
-    lines.extend(["", "4. Venue Exposure, Margin Watermark & Rebalance Hints:"])
+    lines.extend(["", "4. 各交易所敞口、保证金水位与调仓建议："])
     used_map = report.get("venue_used_notional_usd") or {}
     cap_v = float(report.get("max_venue_notional_usd") or 0.0)
     if used_map:
         usage_parts = [f"{v}=${used_map[v]:.0f}/${cap_v:.0f}" for v in sorted(used_map)]
-        lines.append(f"  Active Notional Exposure: {', '.join(usage_parts)}")
+        lines.append(f"  活跃名义敞口：{', '.join(usage_parts)}")
 
     margins = report.get("venue_margins") or []
     eq_sum = report.get("equity_summary") or {}
     if not margins:
-        lines.append("  Account Equity / Available Margin: no equity snapshots recorded yet (paper mode or awaiting first poll).")
+        lines.append("  账户权益 / 可用保证金：暂无权益快照记录（纸盘模式或等待首次采集）。")
     else:
         tot_eq_f = _safe_float(eq_sum.get("total_equity_usd"))
         tot_wb_f = _safe_float(eq_sum.get("total_wallet_balance_usd"))
@@ -1853,16 +1896,17 @@ def render_daily_report_email(report: Mapping[str, Any]) -> tuple[str, str]:
         if eq_sum.get("equity_delta_usd") is not None:
             d_usd = _safe_dec(eq_sum["equity_delta_usd"]).quantize(_PNL_QUANT)
             d_kind = eq_sum.get("delta_kind") or "baseline"
+            kind_cn = "较前日" if d_kind == "prev_day" else "较基线"
             d_pct = eq_sum.get("equity_delta_pct")
             pct_part = f" ({d_pct:+.2f}%)" if d_pct is not None else ""
             v_cnt = int(eq_sum.get("venue_count") or len(margins))
             dv_raw = eq_sum.get("delta_venue_count")
             dv_cnt = int(dv_raw) if dv_raw is not None else v_cnt
-            cov_part = f" ({dv_cnt}/{v_cnt} venues)" if v_cnt > 0 and dv_cnt < v_cnt else ""
-            delta_s = f" | delta vs {d_kind}={d_usd:+} USD{pct_part}{cov_part}"
+            cov_part = f"（覆盖 {dv_cnt}/{v_cnt} 家交易所）" if v_cnt > 0 and dv_cnt < v_cnt else ""
+            delta_s = f" | {kind_cn}变动={d_usd:+} USD{pct_part}{cov_part}"
         lines.append(
-            f"  Total Equity: ${tot_eq_f:.2f} (wallet=${(tot_wb_f if tot_wb_f is not None else tot_eq_f):.2f}, "
-            f"avail_margin=${(tot_av_f if tot_av_f is not None else 0.0):.2f}{delta_s})"
+            f"  总权益：${tot_eq_f:.2f}（钱包余额=${(tot_wb_f if tot_wb_f is not None else tot_eq_f):.2f}，"
+            f"可用保证金=${(tot_av_f if tot_av_f is not None else 0.0):.2f}{delta_s}）"
         )
         for vm in margins:
             venue = str(vm.get("venue") or "?")
@@ -1871,14 +1915,14 @@ def render_daily_report_email(report: Mapping[str, Any]) -> tuple[str, str]:
             wb = wb_opt if wb_opt is not None else eq
             avail = _safe_float(vm.get("available_margin_usd"))
             mratio = _safe_float(vm.get("margin_ratio"))
-            mr_s = f"{mratio:.1%}" if mratio is not None else "N/A"
-            wb_part = f"wallet={_fmt_opt_float(wb, '${:.2f}')} " if wb is not None else ""
+            mr_s = f"{mratio:.1%}" if mratio is not None else "暂无"
+            wb_part = f"钱包={_fmt_opt_float(wb, '${:.2f}')} " if wb is not None else ""
             lines.append(
-                f"  {venue:<8} {wb_part}equity={_fmt_opt_float(eq, '${:.2f}')} "
-                f"avail_margin={_fmt_opt_float(avail, '${:.2f}')} margin_ratio={mr_s}"
+                f"  {venue:<8} {wb_part}权益={_fmt_opt_float(eq, '${:.2f}')} "
+                f"可用保证金={_fmt_opt_float(avail, '${:.2f}')} 保证金率={mr_s}"
             )
     for hint in report.get("rebalance_hints") or []:
-        lines.append(f"  [REBALANCE] {hint}")
+        lines.append(f"  [调仓] {hint}")
     return subject, "\n".join(lines)
 
 
@@ -2061,15 +2105,15 @@ class CarryNotifier:
 
     def send_test_email(self, *, config_label: str = "carry", now_s: int | None = None) -> None:
         ts_now = int(time.time()) if now_s is None else int(now_s)
-        subject = "Test Email — SMTP Connectivity Verified"
+        subject = "测试邮件 — SMTP 连通性验证通过"
         body = "\n".join(
             [
-                "Route A Carry Out-of-Band Email Notifier Test",
-                f"Timestamp UTC: {_fmt_utc(ts_now)}",
-                f"Target Config: {config_label}",
-                f"State Path: {self.state_path}",
-                f"SMTP Endpoint: {self.config.host}:{self.config.port} (secure={self.config.secure})",
-                f"Recipients: {', '.join(self.config.recipients)}",
+                "Route A Carry 带外邮件告警测试",
+                f"时间（UTC）：{_fmt_utc(ts_now)}",
+                f"目标配置：{config_label}",
+                f"状态文件路径：{self.state_path}",
+                f"SMTP 地址：{self.config.host}:{self.config.port}（SSL={'开启' if self.config.secure else '关闭'}）",
+                f"收件人：{', '.join(self.config.recipients)}",
             ]
         )
         self.sender.send(subject, body)
@@ -2175,17 +2219,18 @@ class CarryNotifier:
     ) -> tuple[str, str, str] | None:
         if kind.startswith("halt:"):
             key = kind.split(":", 1)[1]
-            reason = str(payload.get("reason") or halts.get(key) or "unknown")
+            reason = str(payload.get("reason") or halts.get(key) or "未知")
+            key_label = _ALERT_TYPE_LABELS.get(key, "系统停机")
             subj, body = render_risk_alert_email(
                 severity="CRITICAL",
                 alert_type=key,
-                title=f"{key}: {reason[:80]}",
+                title=f"{key_label} ({key}): {reason[:80]}",
                 ts_s=evt_ts,
-                details=f"System entered {key} ({reason})",
+                details=f"系统进入停机状态 {key}（原因：{reason}）",
                 halts=halts,
                 open_positions_count=open_cnt,
                 seq=seq,
-                action_hint="Inspect open positions, exchange balances, and logs before clearing halt.",
+                action_hint="请检查未平仓持仓、交易所余额及运行日志，确认无误后再清除停机标记。",
             )
             return f"halt:{key}:{reason}", subj, body
 
@@ -2194,17 +2239,17 @@ class CarryNotifier:
             subj, body = render_risk_alert_email(
                 severity="CRITICAL",
                 alert_type="manual_takeover",
-                title=f"Manual Takeover Required ({pid})",
+                title=f"需人工接管平仓 ({pid})",
                 ts_s=evt_ts,
                 details=(
-                    f"Emergency close exhausted retries for {pid}: reason={payload.get('reason')} "
-                    f"rem_long={payload.get('remaining_long')} rem_short={payload.get('remaining_short')} "
-                    f"failures=(L={payload.get('long_failures')}, S={payload.get('short_failures')})"
+                    f"持仓 {pid} 紧急平仓重试已耗尽：原因={payload.get('reason')}，"
+                    f"剩余多腿={payload.get('remaining_long')}，剩余空腿={payload.get('remaining_short')}，"
+                    f"失败次数=(多腿={payload.get('long_failures')}, 空腿={payload.get('short_failures')})"
                 ),
                 halts=halts,
                 open_positions_count=open_cnt,
                 seq=seq,
-                action_hint="Manually flatten residual exposure on exchange and reconcile ledger.",
+                action_hint="请在交易所手动平掉残余敞口，并完成账本对账。",
             )
             return f"manual_takeover:{pid}", subj, body
 
@@ -2213,13 +2258,13 @@ class CarryNotifier:
             subj, body = render_risk_alert_email(
                 severity="HIGH",
                 alert_type="unhedged",
-                title=f"Unhedged Exposure ({kind} | {pid})",
+                title=f"单腿未对冲敞口 ({kind} | {pid})",
                 ts_s=evt_ts,
-                details=f"Execution hedge mismatch on {pid}: {json.dumps(payload, sort_keys=True)}",
+                details=f"持仓 {pid} 执行对冲不匹配：{json.dumps(payload, sort_keys=True, ensure_ascii=False)}",
                 halts=halts,
                 open_positions_count=open_cnt,
                 seq=seq,
-                action_hint="Verify single-leg residual exposure and unhedged streak.",
+                action_hint="请核查单腿残余敞口及连续未对冲次数。",
             )
             return f"unhedged:{kind}:{pid}", subj, body
 
@@ -2240,14 +2285,15 @@ class CarryNotifier:
             else:
                 atype, sev = "risk_closing", "HIGH"
                 tkey = f"risk_closing:{reason}:{pid}"
+            atype_label = _ALERT_TYPE_LABELS.get(atype, atype)
             subj, body = render_risk_alert_email(
                 severity=sev,
                 alert_type=atype,
-                title=f"{atype} triggered for {sym} ({pid})",
+                title=f"{sym} ({pid}) 触发{atype_label} ({atype})",
                 ts_s=evt_ts,
                 details=(
-                    f"Position {pid} ({sym} {payload.get('long_venue')}->{payload.get('short_venue')}) "
-                    f"entered CLOSING due to {reason} (L={payload.get('long_base_qty')}, S={payload.get('short_base_qty')})"
+                    f"持仓 {pid}（{sym} {payload.get('long_venue')}->{payload.get('short_venue')}）"
+                    f"因 {reason} 进入平仓中（CLOSING），当前多腿={payload.get('long_base_qty')}，空腿={payload.get('short_base_qty')}"
                 ),
                 halts=halts,
                 open_positions_count=open_cnt,
@@ -2262,13 +2308,13 @@ class CarryNotifier:
             subj, body = render_risk_alert_email(
                 severity="HIGH",
                 alert_type="slow_poll_failed",
-                title=f"Slow Poll Failing ({consec} consecutive errors)",
+                title=f"慢轮询连续失败（已连续 {consec} 次错误）",
                 ts_s=evt_ts,
-                details=f"Slow snapshot poll failed {consec} times consecutively: {payload.get('error')}",
+                details=f"慢速快照轮询已连续失败 {consec} 次：{payload.get('error')}",
                 halts=halts,
                 open_positions_count=open_cnt,
                 seq=seq,
-                action_hint="Check network/proxy connectivity and venue REST endpoints.",
+                action_hint="请检查网络/代理连通性及各交易所 REST 接口状态。",
             )
             return "slow_poll_failed", subj, body
 
@@ -2277,13 +2323,13 @@ class CarryNotifier:
             subj, body = render_risk_alert_email(
                 severity="HIGH",
                 alert_type="stale_metadata",
-                title=f"{venue} Metadata Stale — New Entries Paused",
+                title=f"{venue} 合约元数据过期 — 已暂停新开仓",
                 ts_s=evt_ts,
-                details=f"Venue {venue} contract metadata refresh failed and expired: {payload.get('reason')}",
+                details=f"交易所 {venue} 合约元数据刷新失败且已过期：{payload.get('reason')}",
                 halts=halts,
                 open_positions_count=open_cnt,
                 seq=seq,
-                action_hint=f"Inspect {venue} contracts endpoint health; existing positions remain close-only.",
+                action_hint=f"请检查 {venue} 合约接口健康状态；现有持仓仍可正常平仓。",
             )
             return f"venue_metadata_stale:{venue}", subj, body
 
@@ -2291,9 +2337,9 @@ class CarryNotifier:
             subj, body = render_risk_alert_email(
                 severity="CRITICAL",
                 alert_type="graceful_shutdown_timeout",
-                title="Graceful Shutdown Drain Timed Out",
+                title="优雅停机排空超时",
                 ts_s=evt_ts,
-                details=f"Shutdown drain timed out after {payload.get('elapsed_secs')}s; blockers={payload.get('blockers')}",
+                details=f"停机排空等待 {payload.get('elapsed_secs')}s 后超时；阻塞项={payload.get('blockers')}",
                 halts=halts,
                 open_positions_count=open_cnt,
                 seq=seq,
@@ -2313,17 +2359,17 @@ class CarryNotifier:
             subj, body = render_risk_alert_email(
                 severity="HIGH",
                 alert_type="funding_reconcile_deviation",
-                title=f"Funding Bill Deviation ({venue} {sym} | {pid})",
+                title=f"实盘资费对账偏差 ({venue} {sym} | {pid})",
                 ts_s=evt_ts,
                 details=(
-                    f"Position {pid} ({sym} on {venue}, settle_ts={settle_ts}) funding mismatch: "
-                    f"inferred={inferred} USD vs actual={actual} USD "
-                    f"(diff={diff} USD, rel={rel_pct}%, bill_id={bill_id})"
+                    f"持仓 {pid}（{venue} {sym}，结算时间戳={settle_ts}）资费流水核对不一致："
+                    f"本地估算={inferred} USD，实盘账单={actual} USD"
+                    f"（差额={diff} USD，偏差={rel_pct}%，账单 ID={bill_id}）"
                 ),
                 halts=halts,
                 open_positions_count=open_cnt,
                 seq=seq,
-                action_hint="Inspect exchange funding bill history vs public funding rate snapshot.",
+                action_hint="请核对交易所实盘资费流水与公开资金费率快照。",
             )
             return f"funding_reconcile_deviation:{pid}:{venue}:{settle_ts}", subj, body
 
@@ -2362,15 +2408,16 @@ class CarryNotifier:
                 continue
             if _throttled(tkey):
                 continue
+            hkey_label = _ALERT_TYPE_LABELS.get(hkey, "系统停机")
             subj, body = render_risk_alert_email(
                 severity="CRITICAL",
                 alert_type=hkey,
-                title=f"{hkey}: {hreason[:80]}",
+                title=f"{hkey_label} ({hkey}): {hreason[:80]}",
                 ts_s=now_s,
-                details=f"Active runtime_flags halt detected: {hkey}={hreason}",
+                details=f"检测到活跃停机标记 runtime_flags：{hkey}={hreason}",
                 halts=halts,
                 open_positions_count=open_cnt,
-                action_hint="Inspect runtime_flags and reconcile before clearing halt.",
+                action_hint="请检查 runtime_flags 并完成对账后再清除停机标记。",
             )
             ok, err = self._deliver_for_key(
                 state=state,
@@ -2436,14 +2483,15 @@ class CarryNotifier:
                     if _throttled(tkey):
                         throttled += 1
                         continue
+                    guard_cn = _GUARD_LABELS.get(guard_label, guard_label)
                     subj, body = render_risk_alert_email(
                         severity="HIGH",
                         alert_type=f"{guard_label}_approaching",
-                        title=f"{sym} ({pid}) Approaching {guard_label} ({worst:.2f}% / {guard_pct:.2f}%)",
+                        title=f"{sym} ({pid}) 接近{guard_cn} ({worst:.2f}% / {guard_pct:.2f}%)",
                         ts_s=now_s,
                         details=(
-                            f"Position {pid} ({sym} {lv}->{sv}) single-leg adverse move={worst:.2f}% "
-                            f"(L_adv={adv_l:.2f}%, S_adv={adv_s:.2f}%) vs threshold={guard_pct:.2f}%"
+                            f"持仓 {pid}（{sym} {lv}->{sv}）单腿不利波动={worst:.2f}% "
+                            f"（多腿不利={adv_l:.2f}%，空腿不利={adv_s:.2f}%），阈值={guard_pct:.2f}%"
                         ),
                         halts=halts,
                         open_positions_count=open_cnt,
@@ -2504,7 +2552,7 @@ class CarryNotifier:
                     idle.append((venue, avail, eq))
 
             for t_venue, t_avail, t_eq, t_mr in tight:
-                mr_str = f", margin_ratio={t_mr:.1%}" if t_mr is not None else ""
+                mr_str = f"，保证金率={t_mr:.1%}" if t_mr is not None else ""
                 best_idle = max(idle, key=lambda item: item[1], default=None) if len(fresh_margins) >= 2 else None
                 transfer = 0.0
                 if t_eq <= 0:
@@ -2515,19 +2563,17 @@ class CarryNotifier:
                         transfer = min(need, max(0.0, best_idle[1] - max(leg_notional, 50.0)))
                     tkey = f"margin_watermark:{t_venue}"
                     alert_type = "margin_watermark"
-                    title = f"{t_venue} Equity Depleted (equity=${t_eq:.2f}, avail=${t_avail:.2f})"
+                    title = f"{t_venue} 账户权益耗尽（权益=${t_eq:.2f}，可用=${t_avail:.2f}）"
                     if best_idle is not None and transfer >= 10.0:
                         details = (
-                            f"{t_venue} equity depleted (equity=${t_eq:.2f}, avail=${t_avail:.2f}{mr_str}) while "
-                            f"{best_idle[0]} holds idle collateral (avail=${best_idle[1]:.2f}); "
-                            f"consider transferring ~${transfer:.0f} USDT from {best_idle[0]} to {t_venue}."
+                            f"{t_venue} 账户权益已耗尽（权益=${t_eq:.2f}，可用=${t_avail:.2f}{mr_str}），"
+                            f"而 {best_idle[0]} 仍有闲置抵押品（可用=${best_idle[1]:.2f}）；"
+                            f"建议从 {best_idle[0]} 向 {t_venue} 划转约 ${transfer:.0f} USDT。"
                         )
-                        action_hint = (
-                            f"Inspect {t_venue} immediately or rebalance ~${transfer:.0f} USDT from {best_idle[0]}."
-                        )
+                        action_hint = f"请立即核查 {t_venue} 风险，或从 {best_idle[0]} 划转约 ${transfer:.0f} USDT。"
                     else:
-                        details = f"{t_venue} equity depleted: avail=${t_avail:.2f}, equity=${t_eq:.2f}{mr_str}."
-                        action_hint = f"Inspect {t_venue} collateral and open exposure immediately."
+                        details = f"{t_venue} 账户权益已耗尽：可用=${t_avail:.2f}，权益=${t_eq:.2f}{mr_str}。"
+                        action_hint = f"请立即检查 {t_venue} 抵押品与在持敞口。"
                 else:
                     avail_ratio = t_avail / t_eq
                     sev = (
@@ -2543,22 +2589,22 @@ class CarryNotifier:
                     if best_idle is not None and transfer >= 10.0:
                         tkey = f"margin_imbalance:{t_venue}"
                         alert_type = "margin_imbalance"
-                        title = f"Cross-Venue Margin Imbalance ({t_venue} tight vs {best_idle[0]} idle)"
+                        title = f"跨所保证金失衡（{t_venue} 偏紧 vs {best_idle[0]} 闲置）"
                         details = (
-                            f"{t_venue} available margin low (${t_avail:.2f}/${t_eq:.2f}{mr_str}) while "
-                            f"{best_idle[0]} holds idle collateral (avail=${best_idle[1]:.2f}); "
-                            f"consider transferring ~${transfer:.0f} USDT from {best_idle[0]} to {t_venue}."
+                            f"{t_venue} 可用保证金偏低（${t_avail:.2f}/${t_eq:.2f}{mr_str}），"
+                            f"而 {best_idle[0]} 仍有闲置抵押品（可用=${best_idle[1]:.2f}）；"
+                            f"建议从 {best_idle[0]} 向 {t_venue} 划转约 ${transfer:.0f} USDT。"
                         )
-                        action_hint = f"Rebalance ~${transfer:.0f} USDT from {best_idle[0]} to {t_venue}."
+                        action_hint = f"建议从 {best_idle[0]} 向 {t_venue} 划转约 ${transfer:.0f} USDT。"
                     else:
                         tkey = f"margin_watermark:{t_venue}"
                         alert_type = "margin_watermark"
-                        title = f"{t_venue} Low Available Margin (${t_avail:.2f}/${t_eq:.2f})"
+                        title = f"{t_venue} 可用保证金偏低（${t_avail:.2f}/${t_eq:.2f}）"
                         details = (
-                            f"{t_venue} margin watermark breached: avail=${t_avail:.2f}, "
-                            f"equity=${t_eq:.2f} ({avail_ratio:.1%} free{mr_str})."
+                            f"{t_venue} 触发保证金水位告警：可用=${t_avail:.2f}，"
+                            f"权益=${t_eq:.2f}（可用占比 {avail_ratio:.1%}{mr_str}）。"
                         )
-                        action_hint = f"Inspect {t_venue} collateral and open exposure."
+                        action_hint = f"请检查 {t_venue} 抵押品水位与在持敞口。"
 
                 if _throttled(tkey):
                     throttled += 1
