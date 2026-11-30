@@ -20,10 +20,16 @@ BINANCE_WS_PUBLIC_MAINNET = "wss://fstream.binance.com/ws"
 BINANCE_WS_PUBLIC_TESTNET = "wss://stream.binancefuture.com/ws"
 
 
+def _is_valid_binance_symbol(sym: str) -> bool:
+    return bool(sym) and not any(
+        ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "./:" for ch in sym
+    )
+
+
 def binance_instrument_id(raw_symbol: str) -> str:
     """Convert raw Binance USDT-M symbol (e.g. 'BTCUSDT') to Carry instrument_id."""
     sym = str(raw_symbol or "").strip().upper()
-    if not sym or not sym.isascii() or any(ch.isspace() or ch in "./:" for ch in sym):
+    if not _is_valid_binance_symbol(sym):
         raise ValueError(f"invalid Binance symbol: {raw_symbol!r}")
     return f"{sym}-PERP.BINANCE"
 
@@ -35,9 +41,21 @@ def binance_raw_symbol(instrument_id: str) -> str:
     if not iid.endswith(suffix):
         raise ValueError(f"invalid Binance instrument_id: {instrument_id!r}")
     raw = iid[: -len(suffix)]
-    if not raw or not raw.isascii() or any(ch.isspace() or ch in "./:" for ch in raw):
+    if not _is_valid_binance_symbol(raw):
         raise ValueError(f"invalid Binance instrument_id: {instrument_id!r}")
     return raw
+
+
+def _pos_quote_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        num = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(num) or num <= 0.0:
+        return None
+    return num
 
 
 def _parse_filter_decimal(
@@ -379,14 +397,6 @@ class BinancePublicQuoteFeed:
         if pending_subs is not None:
             pending_subs.pop(raw_sym, None)
 
-        try:
-            bid = float(msg["b"])
-            ask = float(msg["a"])
-        except Exception:
-            return
-        if not (math.isfinite(bid) and math.isfinite(ask)) or bid <= 0.0 or ask < bid:
-            return
-
         raw_ts = msg.get("E")
         if raw_ts in (None, ""):
             raw_ts = msg.get("T")
@@ -399,6 +409,14 @@ class BinancePublicQuoteFeed:
         if int_ts <= 0:
             return
         ts_ns = int_ts * 1_000_000
+
+        bid = _pos_quote_float(msg.get("b"))
+        ask = _pos_quote_float(msg.get("a"))
+        bid_qty_ok = ("B" not in msg) or (_pos_quote_float(msg.get("B")) is not None)
+        ask_qty_ok = ("A" not in msg) or (_pos_quote_float(msg.get("A")) is not None)
+        if bid is None or ask is None or ask < bid or not bid_qty_ok or not ask_qty_ok:
+            self._enqueue_quote((iid, 0.0, 0.0, ts_ns))
+            return
         self._enqueue_quote((iid, bid, ask, ts_ns))
 
     async def _main_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -415,14 +433,48 @@ class BinancePublicQuoteFeed:
         attempt = 0
         while not stop_evt.is_set():
             try:
-                async with websockets.connect(
+                conn = websockets.connect(
                     self.ws_url,
                     ping_interval=self.ping_interval_secs,
                     ping_timeout=self.recv_timeout_secs,
                     open_timeout=10.0,
                     close_timeout=3.0,
                     max_queue=256,
-                ) as ws:
+                )
+                connect_task: asyncio.Task[Any] = asyncio.create_task(conn.__aenter__())
+                stop_connect_task: asyncio.Task[Any] = asyncio.create_task(stop_evt.wait())
+                ws: Any = None
+                try:
+                    done, _ = await asyncio.wait(
+                        {connect_task, stop_connect_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if stop_connect_task in done or stop_evt.is_set():
+                        if connect_task.done():
+                            if not connect_task.cancelled() and connect_task.exception() is None:
+                                ws = connect_task.result()
+                        else:
+                            connect_task.cancel()
+                            try:
+                                ws = await connect_task
+                            except BaseException:
+                                ws = None
+                        if ws is not None:
+                            try:
+                                await conn.__aexit__(None, None, None)
+                            except BaseException:
+                                pass
+                        break
+                    ws = connect_task.result()
+                finally:
+                    if not stop_connect_task.done():
+                        stop_connect_task.cancel()
+                    try:
+                        await stop_connect_task
+                    except BaseException:
+                        pass
+
+                try:
                     attempt = 0
                     self._enqueue_log("INFO", f"[binance.ws.pub] connected ({self.environment})")
                     active_subs: dict[str, str] = {}
@@ -447,11 +499,13 @@ class BinancePublicQuoteFeed:
                                 "params": [f"{sym.lower()}@bookTicker" for sym in chunk],
                                 "id": req_id,
                             }
-                            await ws.send(json.dumps(payload, separators=(",", ":")))
+                            await ws.send(json.dumps(payload, separators=(",", ":"), ensure_ascii=False))
 
                     wake_evt.clear()
                     with self._lock:
                         desired = dict(self._desired_subs)
+                    if stop_evt.is_set():
+                        break
                     if desired:
                         init_syms = sorted(desired.values())
                         await _send_sub_op("SUBSCRIBE", init_syms)
@@ -539,6 +593,11 @@ class BinancePublicQuoteFeed:
                                     await task
                                 except BaseException:
                                     pass
+                finally:
+                    try:
+                        await conn.__aexit__(None, None, None)
+                    except BaseException:
+                        pass
             except asyncio.CancelledError:
                 break
             except Exception as exc:

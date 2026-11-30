@@ -484,6 +484,7 @@ def _create_carry_strategy(
             self.live_mid_ts: dict[str, float] = {}
             self.live_quotes: dict[str, tuple[float, float]] = {}
             self.live_quote_ts: dict[str, float] = {}
+            self._quote_invalidated_ts: dict[str, float] = {}
             self.snapshot: dict[str, dict[str, LegMarketInfo]] = {}
             self.reconciled = mode == "paper"
             self._shutdown_requested = threading.Event()
@@ -718,42 +719,51 @@ def _create_carry_strategy(
                             self._drive_graceful_shutdown(now_s)
 
         def _ingest_quote(self, iid: str, bid: float, ask: float, ts_event_ns: int | None) -> None:
-            if bid > 0 and ask >= bid:
-                ts_now = time.time()
-                quote_ts = _resolve_quote_event_ts_ns(ts_event_ns, ts_now)
-                stale_s = float(self.plan.runtime.quote_stale_secs)
-                if ts_now - quote_ts > stale_s:
-                    existing_ts = self.live_quote_ts.get(iid)
-                    if existing_ts is not None and ts_now - existing_ts > stale_s:
-                        self.live_quotes.pop(iid, None)
-                        self.live_quote_ts.pop(iid, None)
+            ts_now = time.time()
+            quote_ts = _resolve_quote_event_ts_ns(ts_event_ns, ts_now)
+            prev_ts = max(
+                self.live_quote_ts.get(iid, -math.inf),
+                self._quote_invalidated_ts.get(iid, -math.inf),
+            )
+            if not (math.isfinite(bid) and math.isfinite(ask)) or bid <= 0.0 or ask <= 0.0 or ask < bid:
+                if quote_ts < prev_ts:
                     return
-                prev_ts = self.live_quote_ts.get(iid)
-                if prev_ts is not None and quote_ts < prev_ts:
-                    return
-                mid = float((Decimal(str(bid)) + Decimal(str(ask))) * Decimal("0.5"))
-                self.live_quotes[iid] = (bid, ask)
-                self.live_quote_ts[iid] = quote_ts
-                self.live_mids[iid] = mid
-                self.live_mid_ts[iid] = quote_ts
-                if self.paper_gateway is not None:
-                    filled_coids = self.paper_gateway.update_quote(iid, Decimal(str(bid)), Decimal(str(ask)))
-                    if filled_coids and self._can_book_in_flight_orders():
-                        self._prune_stale_quotes(ts_now)
-                        self.controller.poll_active_orders(
-                            live_mids=self._exec_fresh_mids(ts_now),
-                            now_s=int(ts_now),
-                            live_quotes=self.live_quotes,
-                        )
-                if self.recorder is not None:
-                    self.recorder.record_bbo(
-                        instrument_id=iid,
-                        bid=bid,
-                        ask=ask,
-                        mid=mid,
-                        now_s=ts_now,
-                        event_ts_ns=ts_event_ns,
+                self._evict_quote(iid)
+                self._quote_invalidated_ts[iid] = quote_ts
+                return
+            stale_s = float(self.plan.runtime.quote_stale_secs)
+            if ts_now - quote_ts > stale_s:
+                existing_ts = self.live_quote_ts.get(iid)
+                if existing_ts is not None and ts_now - existing_ts > stale_s:
+                    self.live_quotes.pop(iid, None)
+                    self.live_quote_ts.pop(iid, None)
+                return
+            if quote_ts < prev_ts:
+                return
+            self._quote_invalidated_ts.pop(iid, None)
+            mid = float((Decimal(str(bid)) + Decimal(str(ask))) * Decimal("0.5"))
+            self.live_quotes[iid] = (bid, ask)
+            self.live_quote_ts[iid] = quote_ts
+            self.live_mids[iid] = mid
+            self.live_mid_ts[iid] = quote_ts
+            if self.paper_gateway is not None:
+                filled_coids = self.paper_gateway.update_quote(iid, Decimal(str(bid)), Decimal(str(ask)))
+                if filled_coids and self._can_book_in_flight_orders():
+                    self._prune_stale_quotes(ts_now)
+                    self.controller.poll_active_orders(
+                        live_mids=self._exec_fresh_mids(ts_now),
+                        now_s=int(ts_now),
+                        live_quotes=self.live_quotes,
                     )
+            if self.recorder is not None:
+                self.recorder.record_bbo(
+                    instrument_id=iid,
+                    bid=bid,
+                    ask=ask,
+                    mid=mid,
+                    now_s=ts_now,
+                    event_ts_ns=ts_event_ns,
+                )
 
         def on_quote(self, tick: Any) -> None:
             self._ingest_quote(
@@ -768,6 +778,9 @@ def _create_carry_strategy(
             self.live_quote_ts.pop(iid, None)
             self.live_mids.pop(iid, None)
             self.live_mid_ts.pop(iid, None)
+            self._quote_invalidated_ts.pop(iid, None)
+            if self.paper_gateway is not None:
+                self.paper_gateway.evict_quote(iid)
 
         def _fresh_mid_max_age_secs(self) -> float:
             return max(float(self.plan.runtime.quote_stale_secs), float(self.plan.runtime.slow_poll_secs) + 15.0)
@@ -799,7 +812,10 @@ def _create_carry_strategy(
                         vmap[v] = LegMarketInfo(**{**leg.__dict__, "bid": q[0], "ask": q[1]})
                     else:
                         rest_ts = min(float(now_s), float(leg.fetched_ts)) if leg.fetched_ts > 0 else float(now_s)
-                        if rest_ts >= self.live_mid_ts.get(leg.instrument_id, 0.0):
+                        if (
+                            rest_ts >= self.live_mid_ts.get(leg.instrument_id, 0.0)
+                            and rest_ts > self._quote_invalidated_ts.get(leg.instrument_id, 0.0)
+                        ):
                             self.live_mids[leg.instrument_id] = leg.mid
                             self.live_mid_ts[leg.instrument_id] = rest_ts
                             if self.paper_gateway is not None:

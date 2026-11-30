@@ -595,6 +595,30 @@ def _validate_binance_exchange_info_resp(resp: Any) -> dict[str, Any]:
     return resp
 
 
+class _BinanceRateLimitError(RuntimeError):
+    """Raised when Binance Futures REST returns HTTP 418/429, -1003, or is in cooldown."""
+
+
+def _parse_retry_after_secs(exc: urllib.error.HTTPError) -> int:
+    hdrs = getattr(exc, "headers", None)
+    if hdrs is None:
+        return 0
+    val: Any = None
+    for k, v in hdrs.items():
+        if str(k).lower() == "retry-after":
+            val = v
+            break
+    if val is None or isinstance(val, bool):
+        return 0
+    try:
+        num = float(str(val).strip())
+    except (TypeError, ValueError):
+        return 0
+    if not math.isfinite(num) or num <= 0.0:
+        return 0
+    return int(math.ceil(num))
+
+
 def parse_binance_snapshots(
     exchange_info_payload: Any,
     ticker24_payload: Any,
@@ -616,8 +640,9 @@ def parse_binance_snapshots(
     if not contracts_map:
         return {}
 
+    has_live_fi = isinstance(funding_info_payload, list)
     fi_map: dict[str, int] = {}
-    if isinstance(funding_info_payload, list):
+    if has_live_fi:
         for row in funding_info_payload:
             if not isinstance(row, dict):
                 continue
@@ -630,7 +655,8 @@ def parse_binance_snapshots(
                     cand_iv = 0
                 if cand_iv > 0:
                     fi_map[raw_sym] = cand_iv
-    if info_iv_out is not None and fi_map:
+    if info_iv_out is not None and has_live_fi:
+        info_iv_out.clear()
         info_iv_out.update(fi_map)
 
     t24_by_raw: dict[str, dict[str, Any]] = {}
@@ -665,20 +691,18 @@ def parse_binance_snapshots(
         if mark is None or mark <= 0.0:
             continue
 
-        bid = _opt_nonneg_float(bt.get("bidPrice"))
-        if bid is None or bid <= 0.0:
-            bid = mark
-        ask = _opt_nonneg_float(bt.get("askPrice"))
-        if ask is None or ask <= 0.0:
-            ask = mark
-        if bid <= 0.0 or ask <= 0.0:
-            continue
+        bid = _opt_nonneg_float(bt.get("bidPrice")) or 0.0
+        if "bidQty" in bt and (_opt_nonneg_float(bt.get("bidQty")) or 0.0) <= 0.0:
+            bid = 0.0
+        ask = _opt_nonneg_float(bt.get("askPrice")) or 0.0
+        if "askQty" in bt and (_opt_nonneg_float(bt.get("askQty")) or 0.0) <= 0.0:
+            ask = 0.0
 
         if raw_sym in fi_map:
             iv = fi_map[raw_sym]
             if explicit_iv_out is not None:
                 explicit_iv_out.add(raw_sym)
-        elif raw_sym in iv_cache:
+        elif not has_live_fi and raw_sym in iv_cache:
             iv = max(1, int(iv_cache[raw_sym]))
             if explicit_iv_out is not None:
                 explicit_iv_out.add(raw_sym)
@@ -821,7 +845,8 @@ class PublicCarryFeed:
         self._binance_explicit_nxt_raw: set[str] = set()
         self._binance_oi_cache: dict[str, tuple[int, float]] = {}
         self._last_binance_oi_attempt_ts: dict[str, int] = {}
-        self._binance_oi_backoff_until_ts: int = 0
+        self._binance_cooldown_lock = threading.Lock()
+        self._binance_cooldown_until_ts: int = 0
         self._detail_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._last_detail_attempt_ts: dict[str, int] = {}
         self._byb_explicit_iv_raw: set[str] = set()
@@ -858,6 +883,52 @@ class PublicCarryFeed:
         if headers and self._http_accepts_headers:
             return self._http(url, body, headers=dict(headers))
         return self._http(url, body)
+
+    def _binance_in_cooldown(self, now_s: int) -> int | None:
+        with self._binance_cooldown_lock:
+            if now_s < self._binance_cooldown_until_ts:
+                return self._binance_cooldown_until_ts
+            return None
+
+    def _record_binance_rate_limit(
+        self,
+        *,
+        status_code: int | None,
+        retry_after_secs: int,
+        now_s: int,
+    ) -> int:
+        floor_s = 300 if status_code == 418 else 120
+        wait_s = max(int(retry_after_secs), floor_s)
+        until_ts = int(now_s) + wait_s
+        with self._binance_cooldown_lock:
+            if until_ts > self._binance_cooldown_until_ts:
+                self._binance_cooldown_until_ts = until_ts
+            return self._binance_cooldown_until_ts
+
+    def _binance_request(self, path_and_query: str, *, now_s: int) -> Any:
+        until_ts = self._binance_in_cooldown(now_s)
+        if until_ts is not None:
+            raise _BinanceRateLimitError(f"rate_limit_cooldown_until:{until_ts}")
+        try:
+            payload = self._request(f"{self._binance_base}{path_and_query}", None)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (418, 429):
+                until_ts = self._record_binance_rate_limit(
+                    status_code=int(exc.code),
+                    retry_after_secs=_parse_retry_after_secs(exc),
+                    now_s=now_s,
+                )
+                raise _BinanceRateLimitError(f"rate_limit_cooldown_until:{until_ts}") from None
+            raise
+        if isinstance(payload, dict) and payload.get("code") in (-1003, 418, 429):
+            code_val = int(payload["code"])
+            until_ts = self._record_binance_rate_limit(
+                status_code=(code_val if code_val in (418, 429) else None),
+                retry_after_secs=0,
+                now_s=now_s,
+            )
+            raise _BinanceRateLimitError(f"rate_limit_cooldown_until:{until_ts}")
+        return payload
 
     def _refresh_venue_metadata(self, now_s: int) -> None:
         if "OKX" in self.venues and (self._okx_inst_cache is None or now_s - self._okx_inst_ts >= 3600):
@@ -910,7 +981,7 @@ class PublicCarryFeed:
                         if self._bitget_contracts_cache is not None and (now_s - self._bitget_contracts_ts) >= 3600:
                             self._bitget_contracts_expired = True
                             self._bitget_entry_paused = True
-        if "BINANCE" in self.venues:
+        if "BINANCE" in self.venues and self._binance_in_cooldown(now_s) is None:
             with self._binance_meta_lock:
                 needs_refresh = (
                     self._binance_exchange_info_cache is None
@@ -921,7 +992,7 @@ class PublicCarryFeed:
                     from .binance_public import parse_binance_exchange_info
 
                     ex_info_payload = _validate_binance_exchange_info_resp(
-                        self._request(f"{self._binance_base}/fapi/v1/exchangeInfo", None)
+                        self._binance_request("/fapi/v1/exchangeInfo", now_s=now_s)
                     )
                     parsed = parse_binance_exchange_info(ex_info_payload)
                     with self._binance_meta_lock:
@@ -1215,11 +1286,11 @@ class PublicCarryFeed:
         elif leg.venue == "BINANCE":
             if self._binance_has_explicit_interval(leg):
                 live_iv = max(1, int(leg.interval_h))
-            q = urllib.parse.quote(leg.raw_symbol)
+            q = urllib.parse.quote(leg.raw_symbol, safe="")
             fh_rows = _validate_binance_list_resp(
-                self._request(
-                    f"{self._binance_base}/fapi/v1/fundingRate?symbol={q}&startTime={start_s * 1000}&endTime={now_s * 1000}&limit=40",
-                    None,
+                self._binance_request(
+                    f"/fapi/v1/fundingRate?symbol={q}&startTime={start_s * 1000}&endTime={now_s * 1000}&limit=40",
+                    now_s=now_s,
                 ),
                 "fundingRate",
             )
@@ -1229,17 +1300,34 @@ class PublicCarryFeed:
                 ts = ((int(r["fundingTime"]) + 60_000) // HOUR_MS) * HOUR
                 settle_events.append((ts, float(r["fundingRate"]) * 1e4))
             cd = _validate_binance_list_resp(
-                self._request(
-                    f"{self._binance_base}/fapi/v1/klines?symbol={q}&interval=1h&limit=3",
-                    None,
+                self._binance_request(
+                    f"/fapi/v1/klines?symbol={q}&interval=1h&limit=4",
+                    now_s=now_s,
                 ),
                 "klines",
             )
+            cd = [r for r in cd if isinstance(r, (list, tuple)) and len(r) >= 6]
             if cd:
                 cd = sorted(cd, key=lambda r: int(r[0]))
-                vol1h = float(cd[-1][7]) if len(cd[-1]) > 7 else float(cd[-1][5]) * float(cd[-1][4])
-                if len(cd) >= 2:
-                    prev_1h = float(cd[-2][4])
+                if now_s > 0 and any(len(r) > 6 and r[6] not in (None, "") for r in cd):
+                    completed = [
+                        r
+                        for r in cd
+                        if len(r) > 6 and r[6] not in (None, "") and int(r[6]) <= now_s * 1000
+                    ]
+                else:
+                    completed = cd
+                if completed:
+                    vol1h = (
+                        float(completed[-1][7])
+                        if len(completed[-1]) > 7
+                        else float(completed[-1][5]) * float(completed[-1][4])
+                    )
+                    prev_1h = (
+                        float(completed[-2][4])
+                        if len(completed) >= 2
+                        else float(completed[-1][4])
+                    )
 
         r8, r24, iv = compute_trailing_rates(settle_events, now_s, live_iv or leg.interval_h)
         if live_iv is not None:
@@ -1320,7 +1408,7 @@ class PublicCarryFeed:
                     oi_usd=_opt_nonneg_float(cached[1] * leg.mark_price),
                 )
 
-        if ts < self._binance_oi_backoff_until_ts or self._max_binance_oi_refreshes <= 0:
+        if self._binance_in_cooldown(ts) is not None or self._max_binance_oi_refreshes <= 0:
             return
 
         is_multi_venue = len(self.venues) >= 2
@@ -1357,19 +1445,14 @@ class PublicCarryFeed:
         def _fetch_one(sym: str, raw_sym: str) -> tuple[str, str, float | None, bool]:
             if rate_limited.is_set():
                 return sym, raw_sym, None, False
-            q = urllib.parse.quote(raw_sym)
+            q = urllib.parse.quote(raw_sym, safe="")
             try:
-                payload = self._request(f"{self._binance_base}/fapi/v1/openInterest?symbol={q}", None)
-            except urllib.error.HTTPError as exc:
-                if exc.code in (418, 429):
-                    rate_limited.set()
-                    return sym, raw_sym, None, True
-                return sym, raw_sym, None, False
-            except Exception:
-                return sym, raw_sym, None, False
-            if isinstance(payload, dict) and payload.get("code") in (-1003, 418, 429):
+                payload = self._binance_request(f"/fapi/v1/openInterest?symbol={q}", now_s=ts)
+            except _BinanceRateLimitError:
                 rate_limited.set()
                 return sym, raw_sym, None, True
+            except Exception:
+                return sym, raw_sym, None, False
             if not isinstance(payload, dict):
                 return sym, raw_sym, None, False
             oi_base = _opt_nonneg_float(payload.get("openInterest"))
@@ -1392,10 +1475,7 @@ class PublicCarryFeed:
                     except Exception:
                         pass
 
-        hit_rate_limit = False
-        for sym, raw_sym, oi_base, is_rl in results:
-            if is_rl:
-                hit_rate_limit = True
+        for sym, raw_sym, oi_base, _is_rl in results:
             if oi_base is not None:
                 self._binance_oi_cache[raw_sym] = (ts, oi_base)
                 cur_leg = by_sym.get(sym, {}).get("BINANCE")
@@ -1404,8 +1484,6 @@ class PublicCarryFeed:
                         cur_leg,
                         oi_usd=_opt_nonneg_float(oi_base * cur_leg.mark_price),
                     )
-        if hit_rate_limit:
-            self._binance_oi_backoff_until_ts = ts + 120
 
     def poll_snapshot(
         self,
@@ -1593,81 +1671,94 @@ class PublicCarryFeed:
             except Exception as exc:
                 venue_errors["BITGET"] = f"{type(exc).__name__}: {exc}"
         if "BINANCE" in self.venues:
-            try:
-                with self._binance_meta_lock:
-                    ex_info_payload = self._binance_exchange_info_cache
-                    ex_info_expired = (
-                        ex_info_payload is not None
-                        and self._binance_exchange_info_expired
-                        and (ts - self._binance_exchange_info_ts) >= 3600
-                        and self._binance_exchange_info_refresh_error is not None
-                    )
-                    ex_info_err = self._binance_exchange_info_refresh_error
-                if ex_info_payload is None:
-                    from .binance_public import parse_binance_exchange_info
-
-                    ex_info_payload = _validate_binance_exchange_info_resp(
-                        self._request(f"{self._binance_base}/fapi/v1/exchangeInfo", None)
-                    )
-                    parsed = parse_binance_exchange_info(ex_info_payload)
-                    with self._binance_meta_lock:
-                        self._binance_exchange_info_cache = ex_info_payload
-                        self._binance_exchange_info_ts = ts
-                        self._binance_specs = {spec.instrument_id: spec for spec, _ in parsed.values()}
-                        self._binance_exchange_info_refresh_error = None
-                        self._binance_exchange_info_expired = False
-                        self._binance_entry_paused = False
-                    ex_info_expired = False
-                    ex_info_err = None
-                t24 = _validate_binance_list_resp(
-                    self._request(f"{self._binance_base}/fapi/v1/ticker/24hr", None),
-                    "ticker/24hr",
-                )
-                bt = _validate_binance_list_resp(
-                    self._request(f"{self._binance_base}/fapi/v1/ticker/bookTicker", None),
-                    "ticker/bookTicker",
-                )
-                pi = _validate_binance_list_resp(
-                    self._request(f"{self._binance_base}/fapi/v1/premiumIndex", None),
-                    "premiumIndex",
-                )
-                fi_payload: Any = None
+            cooldown_until = self._binance_in_cooldown(ts)
+            if cooldown_until is not None:
+                venue_errors["BINANCE"] = f"rate_limit_cooldown_until:{cooldown_until}"
+            else:
                 try:
-                    fi_payload = _validate_binance_list_resp(
-                        self._request(f"{self._binance_base}/fapi/v1/fundingInfo", None),
-                        "fundingInfo",
+                    with self._binance_meta_lock:
+                        ex_info_payload = self._binance_exchange_info_cache
+                        ex_info_expired = (
+                            ex_info_payload is not None
+                            and self._binance_exchange_info_expired
+                            and (ts - self._binance_exchange_info_ts) >= 3600
+                            and self._binance_exchange_info_refresh_error is not None
+                        )
+                        ex_info_err = self._binance_exchange_info_refresh_error
+                    if ex_info_payload is None:
+                        from .binance_public import parse_binance_exchange_info
+
+                        ex_info_payload = _validate_binance_exchange_info_resp(
+                            self._binance_request("/fapi/v1/exchangeInfo", now_s=ts)
+                        )
+                        parsed = parse_binance_exchange_info(ex_info_payload)
+                        with self._binance_meta_lock:
+                            self._binance_exchange_info_cache = ex_info_payload
+                            self._binance_exchange_info_ts = ts
+                            self._binance_specs = {spec.instrument_id: spec for spec, _ in parsed.values()}
+                            self._binance_exchange_info_refresh_error = None
+                            self._binance_exchange_info_expired = False
+                            self._binance_entry_paused = False
+                        ex_info_expired = False
+                        ex_info_err = None
+                    t24 = _validate_binance_list_resp(
+                        self._binance_request("/fapi/v1/ticker/24hr", now_s=ts),
+                        "ticker/24hr",
                     )
-                except Exception:
-                    fi_payload = None
-                bn_explicit_iv: set[str] = set()
-                bn_explicit_nxt: set[str] = set()
-                bn_info_iv: dict[str, int] = {}
-                bn_legs = parse_binance_snapshots(
-                    ex_info_payload,
-                    t24,
-                    bt,
-                    pi,
-                    fi_payload,
-                    now_s=ts,
-                    intervals_by_raw=self._binance_funding_info_cache,
-                    explicit_iv_out=bn_explicit_iv,
-                    explicit_nxt_out=bn_explicit_nxt,
-                    info_iv_out=bn_info_iv,
-                )
-                self._binance_funding_info_cache.update(bn_info_iv)
-                self._binance_explicit_iv_raw = bn_explicit_iv
-                self._binance_explicit_nxt_raw = bn_explicit_nxt
-                if ex_info_expired:
-                    venue_errors["BINANCE"] = ex_info_err or "exchange_info_metadata_expired"
-                    bn_legs = {sym: leg for sym, leg in bn_legs.items() if sym in prio}
-                    if bn_legs:
+                    bt = _validate_binance_list_resp(
+                        self._binance_request("/fapi/v1/ticker/bookTicker", now_s=ts),
+                        "ticker/bookTicker",
+                    )
+                    pi = _validate_binance_list_resp(
+                        self._binance_request("/fapi/v1/premiumIndex", now_s=ts),
+                        "premiumIndex",
+                    )
+                    fi_payload: Any = None
+                    try:
+                        fi_payload = _validate_binance_list_resp(
+                            self._binance_request("/fapi/v1/fundingInfo", now_s=ts),
+                            "fundingInfo",
+                        )
+                    except _BinanceRateLimitError:
+                        raise
+                    except Exception:
+                        fi_payload = None
+                    bn_explicit_iv: set[str] = set()
+                    bn_explicit_nxt: set[str] = set()
+                    bn_info_iv: dict[str, int] = {}
+                    bn_legs = parse_binance_snapshots(
+                        ex_info_payload,
+                        t24,
+                        bt,
+                        pi,
+                        fi_payload,
+                        now_s=ts,
+                        intervals_by_raw=(None if fi_payload is not None else self._binance_funding_info_cache),
+                        explicit_iv_out=bn_explicit_iv,
+                        explicit_nxt_out=bn_explicit_nxt,
+                        info_iv_out=bn_info_iv,
+                    )
+                    if fi_payload is not None:
+                        removed_raw = set(self._binance_funding_info_cache) - set(bn_info_iv)
+                        self._binance_funding_info_cache = dict(bn_info_iv)
+                        for raw_s in removed_raw:
+                            sym_key = raw_s[:-4] if raw_s.endswith("USDT") else raw_s
+                            self._detail_cache.pop(("BINANCE", sym_key), None)
+                    self._binance_explicit_iv_raw = bn_explicit_iv
+                    self._binance_explicit_nxt_raw = bn_explicit_nxt
+                    if ex_info_expired:
+                        venue_errors["BINANCE"] = ex_info_err or "exchange_info_metadata_expired"
+                        bn_legs = {sym: leg for sym, leg in bn_legs.items() if sym in prio}
+                        if bn_legs:
+                            _merge(bn_legs)
+                            succeeded_venues.append("BINANCE")
+                    else:
                         _merge(bn_legs)
                         succeeded_venues.append("BINANCE")
-                else:
-                    _merge(bn_legs)
-                    succeeded_venues.append("BINANCE")
-            except Exception as exc:
-                venue_errors["BINANCE"] = f"{type(exc).__name__}: {exc}"
+                except _BinanceRateLimitError as exc:
+                    venue_errors["BINANCE"] = str(exc)
+                except Exception as exc:
+                    venue_errors["BINANCE"] = f"{type(exc).__name__}: {exc}"
 
         self.last_venue_errors = dict(venue_errors)
         if self.venues and not succeeded_venues:

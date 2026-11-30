@@ -82,6 +82,10 @@ class PaperVenueGateway:
             self.quotes[instrument_id] = (bid, ask)
             self.mids.setdefault(instrument_id, Decimal("0.5") * (bid + ask))
 
+    def evict_quote(self, instrument_id: str) -> None:
+        self.quotes.pop(instrument_id, None)
+        self.mids.pop(instrument_id, None)
+
     def update_quote(self, instrument_id: str, bid: Decimal, ask: Decimal) -> list[str]:
         if bid <= 0 or ask < bid:
             return []
@@ -138,9 +142,13 @@ class PaperVenueGateway:
         vid = f"PAPER-{uuid.uuid4().hex[:10]}"
         if ioc:
             if self.use_realistic_bbo:
-                mid_fb = self.mids.get(instrument_id, price)
-                bid, ask = self.quotes.get(instrument_id, (mid_fb, mid_fb))
-                can_fill = (price >= ask and ask > 0) if side == "BUY" else (price <= bid and bid > 0)
+                quote = self.quotes.get(instrument_id)
+                if quote is not None:
+                    bid, ask = quote
+                    can_fill = (price >= ask and ask > 0) if side == "BUY" else (price <= bid and bid > 0)
+                else:
+                    bid, ask = Decimal("0"), Decimal("0")
+                    can_fill = False
                 if can_fill:
                     fill_px = ask if side == "BUY" else bid
                     self.orders[client_order_id] = {

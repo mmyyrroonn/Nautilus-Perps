@@ -9,11 +9,13 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Callable
 import urllib.error
+import urllib.parse
 
 import pytest
 import websockets
@@ -36,6 +38,7 @@ from src.carry.config import (
     CarryPolicy,
     load_carry_plan,
 )
+from src.carry.executor import PaperVenueGateway
 from src.carry.funding_feed import (
     HOUR,
     LegMarketInfo,
@@ -650,7 +653,7 @@ def test_binance_oi_collection_caching_rate_limit_and_error_isolation() -> None:
     assert snap2["BTC"]["BINANCE"].oi_usd == pytest.approx(100.5 * 61000.0)
     assert "BTCUSDT" not in oi_calls and "ETHUSDT" not in oi_calls and "ZEROUSDT" not in oi_calls
 
-    # Cache expiry + HTTP 429 rate-limit short-circuits remaining batch and applies backoff cooldown
+    # Cache expiry + HTTP 429 rate-limit short-circuits remaining batch and triggers shared cooldown
     oi_calls.clear()
     rate_limit_on_eth[0] = True
     snap3 = feed.poll_snapshot(now_s=now_s + 400, include_details=False)
@@ -658,10 +661,12 @@ def test_binance_oi_collection_caching_rate_limit_and_error_isolation() -> None:
     assert snap3["BTC"]["BINANCE"].oi_usd == pytest.approx(100.5 * 61000.0)
     assert oi_calls == ["BTCUSDT", "ETHUSDT"]
 
-    # Within backoff cooldown, no OI HTTP calls are attempted
+    # Within shared cooldown, ALL Binance REST requests (including bulk) are skipped cleanly
     oi_calls.clear()
-    feed.poll_snapshot(now_s=now_s + 450, include_details=False)
+    with pytest.raises(SlowPollError, match="rate_limit_cooldown_until"):
+        feed.poll_snapshot(now_s=now_s + 450, include_details=False)
     assert oi_calls == []
+    assert "rate_limit_cooldown_until" in feed.last_venue_errors.get("BINANCE", "")
 
     # Testnet URL check
     testnet_urls: list[str] = []
@@ -708,16 +713,17 @@ def test_binance_public_quote_feed_loopback_ws_dynamic_subs_and_reconnect() -> N
         assert sub_requests[0]["method"] == "SUBSCRIBE"
         assert sub_requests[0]["params"] == ["btcusdt@bookTicker"]
 
-        # Raw bookTicker event + combined stream envelope + invalid ticks dropped
+        # Raw bookTicker event + combined stream envelope + crossed invalidation + bad ts dropped
         srv.send_json({"e": "bookTicker", "s": "BTCUSDT", "b": "61000.5", "a": "61001.5", "T": 1700000000123, "E": 1700000000124})
         srv.send_json({"stream": "btcusdt@bookTicker", "data": {"e": "bookTicker", "s": "BTCUSDT", "b": "61002.0", "a": "61003.0", "T": 1700000000200}})
-        srv.send_json({"e": "bookTicker", "s": "BTCUSDT", "b": "61005.0", "a": "61004.0", "E": 1700000000300})  # crossed
-        srv.send_json({"e": "bookTicker", "s": "BTCUSDT", "b": "61000.0", "a": "61001.0", "E": True})  # bad ts
-        _wait_until(lambda: len(feed._quote_queue.queue) >= 2)
+        srv.send_json({"e": "bookTicker", "s": "BTCUSDT", "b": "61005.0", "a": "61004.0", "E": 1700000000300})  # crossed -> invalidation
+        srv.send_json({"e": "bookTicker", "s": "BTCUSDT", "b": "61000.0", "a": "61001.0", "E": True})  # bad ts -> dropped
+        _wait_until(lambda: len(feed._quote_queue.queue) >= 3)
         quotes = feed.drain_quotes()
         assert quotes == [
             ("BTCUSDT-PERP.BINANCE", 61000.5, 61001.5, 1700000000124 * 1_000_000),
             ("BTCUSDT-PERP.BINANCE", 61002.0, 61003.0, 1700000000200 * 1_000_000),
+            ("BTCUSDT-PERP.BINANCE", 0.0, 0.0, 1700000000300 * 1_000_000),
         ]
 
         # Dynamic subscribe with initial error triggers retry; dynamic unsubscribe sends UNSUBSCRIBE
@@ -923,3 +929,481 @@ def test_binance_rejected_in_live_and_readonly_boundaries(tmp_path: Path, capsys
 
     with pytest.raises(StartupSnapshotError, match="BINANCE"):
         CarryStartupAccountReader().fetch_startup_snapshot(["HL", "BINANCE"])
+
+
+def test_binance_withdrawn_book_side_invalidation_and_rest_missing_side(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_s = 1_800_000_000
+    clock = [float(now_s)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    # 1. REST missing/zero-qty book side stays 0.0 (mid=mark_price, spread_bps=None, seed_quote skips)
+    ex_info = {
+        "symbols": [
+            {
+                "symbol": sym,
+                "contractType": "PERPETUAL",
+                "status": "TRADING",
+                "quoteAsset": "USDT",
+                "marginAsset": "USDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                ],
+            }
+            for sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT")
+        ]
+    }
+    t24 = [
+        {"symbol": "BTCUSDT", "lastPrice": "100.0", "quoteVolume": "5000000"},
+        {"symbol": "ETHUSDT", "lastPrice": "200.0", "quoteVolume": "5000000"},
+        {"symbol": "SOLUSDT", "lastPrice": "50.0", "quoteVolume": "5000000"},
+    ]
+    bt = [
+        {"symbol": "BTCUSDT", "bidPrice": "99.0", "bidQty": "5", "askPrice": "101.0", "askQty": "0"},
+        {"symbol": "ETHUSDT", "bidPrice": "199.0", "askPrice": "0"},
+        {"symbol": "SOLUSDT", "bidPrice": "0", "bidQty": "0", "askPrice": "50.5", "askQty": "2"},
+    ]
+    pi = [
+        {"symbol": "BTCUSDT", "markPrice": "100.0", "lastFundingRate": "0.0001"},
+        {"symbol": "ETHUSDT", "markPrice": "200.0", "lastFundingRate": "0.0001"},
+        {"symbol": "SOLUSDT", "markPrice": "50.0", "lastFundingRate": "0.0001"},
+    ]
+    rest_legs = parse_binance_snapshots(ex_info, t24, bt, pi, [], now_s=now_s)
+    assert rest_legs["BTC"].bid == 99.0 and rest_legs["BTC"].ask == 0.0
+    assert rest_legs["BTC"].mid == 100.0 and rest_legs["BTC"].spread_bps is None
+    assert rest_legs["ETH"].ask == 0.0 and rest_legs["ETH"].spread_bps is None
+    assert rest_legs["SOL"].bid == 0.0 and rest_legs["SOL"].spread_bps is None
+
+    pgw_direct = PaperVenueGateway(fill_maker_immediately=False, use_realistic_bbo=True)
+    pgw_direct.seed_quote("BTCUSDT-PERP.BINANCE", D(str(rest_legs["BTC"].bid)), D(str(rest_legs["BTC"].ask)))
+    assert "BTCUSDT-PERP.BINANCE" not in pgw_direct.quotes
+    no_quote_ack = pgw_direct.submit_limit(
+        client_order_id="ioc-no-quote",
+        venue="BINANCE",
+        instrument_id="BTCUSDT-PERP.BINANCE",
+        side="BUY",
+        qty_contracts=D("1"),
+        price=D("101"),
+        post_only=False,
+        ioc=True,
+        reduce_only=False,
+    )
+    assert no_quote_ack.status == "CANCELED" and no_quote_ack.reason == "ioc_unfilled"
+
+    # 2. WS zero-qty / zero-price withdrawal evicts strategy + PaperVenueGateway quotes with timestamp ordering
+    cfg_path = tmp_path / "carry-paper-inval.toml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'mode = "paper"',
+                'environment = "mainnet"',
+                f'state_path = "{(tmp_path / "inval.sqlite3").as_posix()}"',
+                'venues = ["HL", "BINANCE"]',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    plan = load_carry_plan(cfg_path)
+    led = CarryLedger(plan.state_path, plan.fingerprint(), ledger_domain="paper")
+    bn_ws = BinancePublicQuoteFeed(ws_url="ws://127.0.0.1:9")
+    strat = _create_carry_strategy(plan, led, mode="paper", binance_quote_feed=bn_ws)
+    try:
+        iid = "BTCUSDT-PERP.BINANCE"
+        assert strat.paper_gateway is not None
+        spec_bn = InstrumentSpec(iid, "BINANCE", size_increment=D("0.001"), price_increment=D("0.1"))
+        strat.paper_gateway.register_spec(spec_bn)
+
+        # Valid quote admitted
+        bn_ws._handle_public_message(
+            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "99", "B": "5", "a": "101", "A": "4", "E": now_s * 1000})
+        )
+        strat._drain_external_events()
+        assert strat.live_quotes[iid] == (99.0, 101.0)
+        assert strat.paper_gateway.quotes[iid] == (D("99.0"), D("101.0"))
+
+        # Zero-qty ask invalidates quote; PaperVenueGateway IOC buy refuses to fill
+        clock[0] = float(now_s + 1)
+        bn_ws._handle_public_message(
+            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "99", "B": "5", "a": "101", "A": "0", "E": (now_s + 1) * 1000})
+        )
+        strat._drain_external_events()
+        assert iid not in strat.live_quotes
+        assert iid not in strat.live_mids
+        assert iid not in strat.paper_gateway.quotes
+        ack1 = strat.paper_gateway.submit_limit(
+            client_order_id="ioc-after-zero-qty",
+            venue="BINANCE",
+            instrument_id=iid,
+            side="BUY",
+            qty_contracts=D("0.1"),
+            price=D("101"),
+            post_only=False,
+            ioc=True,
+            reduce_only=False,
+        )
+        assert ack1.status == "CANCELED" and ack1.reason == "ioc_unfilled"
+
+        # Stale out-of-order valid quote (ts=now_s) cannot resurrect newer invalidation (ts=now_s+1)
+        strat._ingest_quote(iid, 99.0, 101.0, now_s * 1_000_000_000)
+        assert iid not in strat.live_quotes and iid not in strat.paper_gateway.quotes
+
+        # Older REST snapshot (fetched_ts=now_s+1 <= invalidated_ts) cannot re-seed paper_gateway
+        strat.snapshot = {"BTC": {"BINANCE": LegMarketInfo(**{**rest_legs["BTC"].__dict__, "bid": 99.0, "ask": 101.0, "fetched_ts": now_s + 1})}}
+        strat._overlay_fresh_quotes(clock[0])
+        assert iid not in strat.paper_gateway.quotes
+
+        # Newer valid quote recovers, and subsequent zero-price ask invalidates again
+        clock[0] = float(now_s + 3)
+        bn_ws._handle_public_message(
+            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "99", "B": "2", "a": "101", "A": "2", "E": (now_s + 3) * 1000})
+        )
+        strat._drain_external_events()
+        assert strat.paper_gateway.quotes[iid] == (D("99.0"), D("101.0"))
+
+        # Stale invalidation (ts=now_s+2 < live_quote_ts=now_s+3) cannot clobber newer valid quote
+        strat._ingest_quote(iid, 0.0, 0.0, (now_s + 2) * 1_000_000_000)
+        assert strat.live_quotes[iid] == (99.0, 101.0) and strat.paper_gateway.quotes[iid] == (D("99.0"), D("101.0"))
+
+        # Fresh zero-price ask (ts=now_s+4) evicts cleanly
+        clock[0] = float(now_s + 4)
+        bn_ws._handle_public_message(
+            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "99", "B": "2", "a": "0", "A": "0", "E": (now_s + 4) * 1000})
+        )
+        strat._drain_external_events()
+        assert iid not in strat.live_quotes and iid not in strat.paper_gateway.quotes
+    finally:
+        led.close()
+
+
+def test_binance_removed_funding_info_override_expires_and_resolves_from_history() -> None:
+    now_s = 1_800_000_000
+    ex_info = {
+        "symbols": [
+            {
+                "symbol": "SOLUSDT",
+                "contractType": "PERPETUAL",
+                "status": "TRADING",
+                "quoteAsset": "USDT",
+                "marginAsset": "USDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.01", "minQty": "0.01"},
+                ],
+            }
+        ]
+    }
+    t24 = [{"symbol": "SOLUSDT", "lastPrice": "100", "quoteVolume": "20000000"}]
+    bt = [{"symbol": "SOLUSDT", "bidPrice": "99.9", "askPrice": "100.1"}]
+    pi = [{"symbol": "SOLUSDT", "markPrice": "100", "lastFundingRate": "0.0008", "nextFundingTime": str((now_s + 3600) * 1000)}]
+    fi_state: list[list[dict[str, Any]]] = [[{"symbol": "SOLUSDT", "fundingIntervalHours": 1}]]
+
+    def fake_http(url: str, body: dict | None = None):
+        if "hyperliquid.xyz" in url:
+            if (body or {}).get("dex") == "xyz":
+                return [{"universe": []}, []]
+            rt = (body or {}).get("type")
+            if rt == "metaAndAssetCtxs":
+                return [{"universe": [{"name": "SOL"}]}, [{"markPx": "100", "midPx": "100", "funding": "0.00001", "dayNtlVlm": "5000000"}]]
+            if rt == "fundingHistory":
+                return [{"time": (now_s - HOUR) * 1000, "fundingRate": "0.00001"}]
+            return [{"t": (now_s - 2 * HOUR) * 1000, "c": "100", "v": "10"}, {"t": (now_s - HOUR) * 1000, "c": "100", "v": "10"}]
+        if "/fapi/v1/exchangeInfo" in url:
+            return ex_info
+        if "/fapi/v1/ticker/24hr" in url:
+            return t24
+        if "/fapi/v1/ticker/bookTicker" in url:
+            return bt
+        if "/fapi/v1/premiumIndex" in url:
+            return pi
+        if "/fapi/v1/fundingInfo" in url:
+            return fi_state[0]
+        if "/fapi/v1/fundingRate" in url:
+            return [
+                {"symbol": "SOLUSDT", "fundingTime": (now_s - 25 * HOUR) * 1000, "fundingRate": "0.0008"},
+                {"symbol": "SOLUSDT", "fundingTime": (now_s - 17 * HOUR) * 1000, "fundingRate": "0.0008"},
+                {"symbol": "SOLUSDT", "fundingTime": (now_s - 9 * HOUR) * 1000, "fundingRate": "0.0008"},
+                {"symbol": "SOLUSDT", "fundingTime": (now_s - 1 * HOUR) * 1000, "fundingRate": "0.0008"},
+            ]
+        if "/fapi/v1/klines" in url:
+            return [
+                [(now_s - 2 * HOUR) * 1000, "99", "100", "98", "99.5", "100", (now_s - HOUR) * 1000 - 1, "9950"],
+                [(now_s - HOUR) * 1000, "99.5", "101", "99", "100", "120", now_s * 1000 - 1, "12000"],
+            ]
+        if "/fapi/v1/openInterest" in url:
+            return {"symbol": "SOLUSDT", "openInterest": "1000"}
+        raise AssertionError(f"unexpected url {url}")
+
+    feed = PublicCarryFeed(venues=("HL", "BINANCE"), http_get=fake_http)
+    snap1 = feed.poll_snapshot(now_s=now_s)
+    assert snap1["SOL"]["BINANCE"].interval_h == 1
+    assert snap1["SOL"]["BINANCE"].current_rate_bps_h == pytest.approx(8.0)
+
+    # Later valid fundingInfo omits SOLUSDT -> override expires immediately and 8h settlement history resolves 1.0 bp/h
+    fi_state[0] = []
+    snap2 = feed.poll_snapshot(now_s=now_s + 60)
+    assert snap2["SOL"]["BINANCE"].interval_h == 8
+    assert snap2["SOL"]["BINANCE"].current_rate_bps_h == pytest.approx(1.0)
+
+    snap3 = feed.poll_snapshot(now_s=now_s + 400)
+    assert snap3["SOL"]["BINANCE"].interval_h == 8
+    assert snap3["SOL"]["BINANCE"].current_rate_bps_h == pytest.approx(1.0)
+
+
+def test_binance_non_ascii_symbol_parsing_rest_encoding_and_ws_subscription() -> None:
+    now_s = 1_800_000_000
+    raw_sym = "币安人生USDT"
+    expected_iid = "币安人生USDT-PERP.BINANCE"
+    assert binance_instrument_id(raw_sym) == expected_iid
+    assert binance_raw_symbol(expected_iid) == raw_sym
+
+    ex_info = {
+        "symbols": [
+            {
+                "symbol": raw_sym,
+                "contractType": "PERPETUAL",
+                "status": "TRADING",
+                "baseAsset": "币安人生",
+                "quoteAsset": "USDT",
+                "marginAsset": "USDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.0001"},
+                    {"filterType": "LOT_SIZE", "stepSize": "1", "minQty": "1"},
+                    {"filterType": "MIN_NOTIONAL", "notional": "5"},
+                ],
+            }
+        ]
+    }
+    parsed = parse_binance_exchange_info(ex_info)
+    assert raw_sym in parsed and parsed[raw_sym][0].instrument_id == expected_iid
+
+    seen_urls: list[str] = []
+    encoded_q = urllib.parse.quote(raw_sym, safe="")
+
+    def fake_http(url: str, body: dict | None = None):
+        seen_urls.append(url)
+        if "/fapi/v1/exchangeInfo" in url:
+            return ex_info
+        if "/fapi/v1/ticker/24hr" in url:
+            return [{"symbol": raw_sym, "lastPrice": "0.15", "quoteVolume": "8000000"}]
+        if "/fapi/v1/ticker/bookTicker" in url:
+            return [{"symbol": raw_sym, "bidPrice": "0.1499", "bidQty": "100", "askPrice": "0.1501", "askQty": "100"}]
+        if "/fapi/v1/premiumIndex" in url:
+            return [{"symbol": raw_sym, "markPrice": "0.15", "lastFundingRate": "0.0001", "nextFundingTime": str((now_s + 3600) * 1000)}]
+        if "/fapi/v1/fundingInfo" in url:
+            return [{"symbol": raw_sym, "fundingIntervalHours": 4}]
+        if "/fapi/v1/fundingRate" in url:
+            return [{"symbol": raw_sym, "fundingTime": (now_s - 4 * HOUR) * 1000, "fundingRate": "0.0002"}]
+        if "/fapi/v1/klines" in url:
+            return [
+                [(now_s - 2 * HOUR) * 1000, "0.14", "0.15", "0.13", "0.145", "1000", (now_s - HOUR) * 1000 - 1, "145"],
+                [(now_s - HOUR) * 1000, "0.145", "0.16", "0.14", "0.15", "2000", now_s * 1000 - 1, "300"],
+            ]
+        if "/fapi/v1/openInterest" in url:
+            return {"symbol": raw_sym, "openInterest": "70000000"}
+        raise AssertionError(f"unexpected url {url}")
+
+    feed = PublicCarryFeed(venues=("BINANCE",), http_get=fake_http)
+    snap = feed.poll_snapshot(now_s=now_s)
+    assert "币安人生" in snap and snap["币安人生"]["BINANCE"].oi_usd == pytest.approx(70_000_000.0 * 0.15)
+    # Trigger _fetch_leg_detail_uncached explicitly for non-ASCII REST detail encoding
+    enriched, _ = feed._fetch_leg_detail_uncached(snap["币安人生"]["BINANCE"], now_s)
+    assert enriched.vol1h_usd == pytest.approx(300.0)
+    for ep in ("fundingRate", "klines", "openInterest"):
+        matched = [u for u in seen_urls if f"/fapi/v1/{ep}" in u]
+        assert matched and all(f"symbol={encoded_q}" in u for u in matched)
+
+    # WS subscribe & quote parse for non-ASCII symbol
+    raw_frames: list[str] = []
+
+    def on_msg(ws: Any, msg: str | bytes) -> Any:
+        raw_text = msg.decode("utf-8") if isinstance(msg, bytes) else msg
+        raw_frames.append(raw_text)
+        obj = json.loads(raw_text)
+        return ws.send(json.dumps({"result": None, "id": obj["id"]}))
+
+    srv = _LoopbackBinanceWsServer(on_message=on_msg)
+    srv.start()
+    ws_feed = BinancePublicQuoteFeed(ws_url=srv.url)
+    try:
+        ws_feed.subscribe(expected_iid)
+        ws_feed.start()
+        _wait_until(lambda: len(raw_frames) >= 1)
+        assert f"{raw_sym.lower()}@bookTicker" in raw_frames[0]
+        assert "\\u" not in raw_frames[0]
+        srv.send_json({"e": "bookTicker", "s": raw_sym, "b": "0.1499", "B": "100", "a": "0.1501", "A": "200", "E": now_s * 1000})
+        _wait_until(lambda: len(ws_feed._quote_queue.queue) >= 1)
+        assert ws_feed.drain_quotes() == [(expected_iid, 0.1499, 0.1501, now_s * 1_000_000_000)]
+    finally:
+        ws_feed.stop(timeout=2.0)
+        srv.stop()
+
+
+def test_binance_klines_selects_completed_1h_bars_relative_to_now_s() -> None:
+    # 15 minutes into current hour: bar 4 is open (closeTime > now_s * 1000)
+    now_s = 1_800_000_900
+    base_hour_ms = 1_800_000_000 * 1000
+    kline_urls: list[str] = []
+
+    def fake_http(url: str, body: dict | None = None):
+        if "/fapi/v1/fundingRate" in url:
+            return []
+        if "/fapi/v1/klines" in url:
+            kline_urls.append(url)
+            return [
+                [base_hour_ms - 3 * HOUR * 1000, "59000", "59500", "58900", "59200", "5000", base_hour_ms - 2 * HOUR * 1000 - 1, "296000000"],
+                [base_hour_ms - 2 * HOUR * 1000, "59200", "59900", "59100", "59800", "6000", base_hour_ms - HOUR * 1000 - 1, "358800000"],
+                [base_hour_ms - HOUR * 1000, "59800", "59950", "59400", "59500", "7000", base_hour_ms - 1, "417900000"],
+                [base_hour_ms, "59500", "59600", "59000", "59100", "1100", base_hour_ms + HOUR * 1000 - 1, "65000000"],
+            ]
+        raise AssertionError(f"unexpected url {url}")
+
+    feed = PublicCarryFeed(venues=("BINANCE",), http_get=fake_http)
+    leg = LegMarketInfo(
+        venue="BINANCE", symbol="BTC", raw_symbol="BTCUSDT", instrument_id="BTCUSDT-PERP.BINANCE",
+        asset_class="CRYPTO", interval_h=8, next_settle_ts=now_s + 3600, r8_bps_h=None, r24_bps_h=None,
+        current_rate_bps_h=0.5, mark_price=59100.0, prev_1h_price=None, bid=59099.0, ask=59101.0,
+        vol24_usd=1e10, vol1h_usd=None, fetched_ts=now_s,
+    )
+    enriched, _ = feed._fetch_leg_detail_uncached(leg, now_s)
+    assert any("limit=4" in u for u in kline_urls)
+    assert enriched.vol1h_usd == pytest.approx(417_900_000.0)
+    assert enriched.prev_1h_price == pytest.approx(59800.0)
+
+
+def test_binance_http_418_retry_after_shared_cooldown_preserves_other_venues() -> None:
+    now_s = 1_800_000_000
+    ex_info = {
+        "symbols": [
+            {
+                "symbol": "BTCUSDT",
+                "contractType": "PERPETUAL",
+                "status": "TRADING",
+                "quoteAsset": "USDT",
+                "marginAsset": "USDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.001", "minQty": "0.001"},
+                ],
+            }
+        ]
+    }
+    bn_urls: list[str] = []
+    ban_next_oi = [True]
+
+    def fake_http(url: str, body: dict | None = None):
+        if "hyperliquid.xyz" in url:
+            if (body or {}).get("dex") == "xyz":
+                return [{"universe": []}, []]
+            rt = (body or {}).get("type")
+            if rt == "metaAndAssetCtxs":
+                return [{"universe": [{"name": "BTC"}]}, [{"markPx": "60000", "midPx": "60000", "funding": "0.0001", "dayNtlVlm": "50000000"}]]
+            if rt == "fundingHistory":
+                return [{"time": (now_s - HOUR) * 1000, "fundingRate": "0.0001"}]
+            return [{"t": (now_s - 2 * HOUR) * 1000, "c": "60000", "v": "10"}, {"t": (now_s - HOUR) * 1000, "c": "60000", "v": "10"}]
+        if "fapi.binance.com" in url:
+            bn_urls.append(url)
+            if "/fapi/v1/exchangeInfo" in url:
+                return ex_info
+            if "/fapi/v1/ticker/24hr" in url:
+                return [{"symbol": "BTCUSDT", "lastPrice": "60000", "quoteVolume": "90000000"}]
+            if "/fapi/v1/ticker/bookTicker" in url:
+                return [{"symbol": "BTCUSDT", "bidPrice": "59999", "bidQty": "2", "askPrice": "60001", "askQty": "2"}]
+            if "/fapi/v1/premiumIndex" in url:
+                return [{"symbol": "BTCUSDT", "markPrice": "60000", "lastFundingRate": "0.0001", "nextFundingTime": str((now_s + 3600) * 1000)}]
+            if "/fapi/v1/fundingInfo" in url:
+                return []
+            if "/fapi/v1/fundingRate" in url:
+                return [{"symbol": "BTCUSDT", "fundingTime": (now_s - 8 * HOUR) * 1000, "fundingRate": "0.0001"}]
+            if "/fapi/v1/klines" in url:
+                return [
+                    [(now_s - 2 * HOUR) * 1000, "60000", "60000", "60000", "60000", "10", (now_s - HOUR) * 1000 - 1, "600000"],
+                    [(now_s - HOUR) * 1000, "60000", "60000", "60000", "60000", "10", now_s * 1000 - 1, "600000"],
+                ]
+            if "/fapi/v1/openInterest" in url:
+                if ban_next_oi[0]:
+                    ban_next_oi[0] = False
+                    raise urllib.error.HTTPError(
+                        url,
+                        418,
+                        "I'm a teapot",
+                        {"Retry-After": "600"},
+                        io.BytesIO(b""),
+                    )
+                return {"symbol": "BTCUSDT", "openInterest": "100000"}
+        raise AssertionError(f"unexpected url {url}")
+
+    feed = PublicCarryFeed(venues=("HL", "BINANCE"), http_get=fake_http)
+    snap1 = feed.poll_snapshot(now_s=now_s)
+    assert "HL" in snap1["BTC"] and "BINANCE" in snap1["BTC"]
+    assert snap1["BTC"]["BINANCE"].oi_usd is None
+
+    # During 600s Retry-After cooldown (+60s, +121s, +599s), zero Binance REST calls (metadata, bulk, detail, OI) are sent
+    for delta in (60, 121, 599):
+        bn_urls.clear()
+        snap_cd = feed.poll_snapshot(now_s=now_s + delta)
+        assert bn_urls == []
+        assert feed.last_venue_errors == {"BINANCE": f"rate_limit_cooldown_until:{now_s + 600}"}
+        assert "HL" in snap_cd["BTC"] and "BINANCE" not in snap_cd["BTC"]
+
+    # After cooldown expires (+600s), Binance resumes cleanly
+    bn_urls.clear()
+    snap_ok = feed.poll_snapshot(now_s=now_s + 600)
+    assert feed.last_venue_errors == {}
+    assert bn_urls != []
+    assert snap_ok["BTC"]["BINANCE"].oi_usd == pytest.approx(100_000.0 * 60000.0)
+
+
+def test_binance_ws_stop_cancels_stalled_handshake_cleanly() -> None:
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(4)
+    port = srv_sock.getsockname()[1]
+    accepted: list[socket.socket] = []
+    accept_evt = threading.Event()
+    stop_accept = threading.Event()
+    received_bytes = bytearray()
+
+    def _acceptor() -> None:
+        srv_sock.settimeout(0.05)
+        while not stop_accept.is_set():
+            try:
+                conn, _addr = srv_sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            conn.settimeout(0.05)
+            accepted.append(conn)
+            accept_evt.set()
+            try:
+                chunk = conn.recv(4096)
+                if chunk:
+                    received_bytes.extend(chunk)
+            except OSError:
+                pass
+
+    t = threading.Thread(target=_acceptor, daemon=True)
+    t.start()
+    feed = BinancePublicQuoteFeed(ws_url=f"ws://127.0.0.1:{port}", reconnect_backoffs=(0.05,))
+    try:
+        feed.subscribe("BTCUSDT-PERP.BINANCE")
+        feed.start()
+        assert accept_evt.wait(timeout=2.0)
+        t0 = time.monotonic()
+        feed.stop(timeout=1.5)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.2
+        assert not feed.alive()
+        assert b"SUBSCRIBE" not in bytes(received_bytes)
+    finally:
+        stop_accept.set()
+        for c in accepted:
+            try:
+                c.close()
+            except OSError:
+                pass
+        srv_sock.close()
+        t.join(timeout=2.0)
