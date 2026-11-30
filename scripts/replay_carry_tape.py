@@ -26,7 +26,7 @@ from carry.config import (  # noqa: E402
     DEX_VENUES,
     load_carry_plan,
 )
-from carry.funding_feed import LegMarketInfo, _opt_nonneg_float  # noqa: E402
+from carry.funding_feed import LegMarketInfo, _opt_finite_float, _opt_nonneg_float  # noqa: E402
 from carry.ledger import close_reason_priority  # noqa: E402
 from carry.limits import LimitValidationError, exact_decimal  # noqa: E402
 from carry.risk import BasisStopTracker, CarryInversionTracker, FastRiskEvaluator  # noqa: E402
@@ -35,6 +35,7 @@ from carry.signal import (  # noqa: E402
     check_entry_oi_gates,
     estimate_exec_basis_bps,
     evaluate_entry_candidates,
+    resolve_leg_funding_rate_bps_h,
     select_cex_exit_defer_ts,
     should_exit_carry_decay,
 )
@@ -185,6 +186,8 @@ def _decode_slow_snapshot(row: Mapping[str, Any], ts_s: int) -> dict[str, dict[s
             oi_usd=_opt_nonneg_float(leg.get("oi")),
             at_oi_cap=(leg.get("oi_cap") is True),
             oi_cap_unknown=(leg.get("oi_cap_unk") is True),
+            predicted_rate_bps_h=_opt_finite_float(leg.get("pr")),
+            premium_bps=_opt_finite_float(leg.get("prem")),
         )
         snap.setdefault(sym, {})[venue] = info
     return snap
@@ -315,6 +318,7 @@ def replay_tape(
         inversion_stop_bps_h=risk.carry_inversion_stop_bps_h,
         persist_mins=risk.carry_inversion_persist_mins,
         max_gap_secs=max(180, runtime.slow_poll_secs * 2 + 30),
+        prefer_predicted_rate=effective_policy.prefer_predicted_funding_rate,
     )
     fast_risk = FastRiskEvaluator(risk)
     vacuum_enabled = runtime.max_close_cross_spread_bps > 0 and runtime.close_vacuum_defer_max_secs > 0
@@ -336,6 +340,8 @@ def replay_tape(
         "skip_dex_oi_cap_unavailable": 0,
         "skip_oi_missing": 0,
         "skip_low_oi": 0,
+        "skip_predicted_rate_missing": 0,
+        "skip_low_predicted_carry": 0,
     }
 
     live_quotes: dict[str, tuple[float, float, float]] = {}
@@ -1052,14 +1058,12 @@ def replay_tape(
             vmap = snap.get(pos.symbol, {})
             ll, ls = vmap.get(pos.long_venue), vmap.get(pos.short_venue)
             if ll is not None and ls is not None:
-                rate_l = ll.current_rate_bps_h if ll.current_rate_bps_h is not None else ll.r8_bps_h
-                rate_s = ls.current_rate_bps_h if ls.current_rate_bps_h is not None else ls.r8_bps_h
-                live_c = (
-                    (Decimal(str(rate_s)) - Decimal(str(rate_l)))
-                    if (rate_l is not None and rate_s is not None)
-                    else None
+                inv_hit, _ = inversion_tracker.observe_legs(
+                    position_id=pid,
+                    leg_l=ll,
+                    leg_s=ls,
+                    now_s=ts_s,
                 )
-                inv_hit, _ = inversion_tracker.observe(position_id=pid, live_carry_bps_h=live_c, now_s=ts_s)
                 if inv_hit:
                     _start_closing(pos, ts_s, f"carry_inversion_{risk.carry_inversion_persist_mins}m", ts)
                     continue
@@ -1114,12 +1118,20 @@ def replay_tape(
         diagnostics["skip_dex_oi_cap_unavailable"] += skip_reasons.get("dex_oi_cap_unavailable", 0)
         diagnostics["skip_oi_missing"] += skip_reasons.get("oi_missing", 0)
         diagnostics["skip_low_oi"] += skip_reasons.get("low_oi", 0)
+        diagnostics["skip_predicted_rate_missing"] += skip_reasons.get("predicted_rate_missing", 0)
+        diagnostics["skip_low_predicted_carry"] += skip_reasons.get("low_predicted_carry", 0)
         defer_pad_s = int(effective_policy.cex_exit_defer_before_settle_mins) * 60
         if defer_pad_s > 0 and vetoed_window_pairs:
             horizon_s = ts_s + int(effective_policy.min_hold_h) * _HOUR_SECS
             for ll_d, ls_d in vetoed_window_pairs:
-                rl = ll_d.current_rate_bps_h if ll_d.current_rate_bps_h is not None else ll_d.r8_bps_h
-                rs = ls_d.current_rate_bps_h if ls_d.current_rate_bps_h is not None else ls_d.r8_bps_h
+                rl = resolve_leg_funding_rate_bps_h(
+                    ll_d,
+                    prefer_predicted=effective_policy.prefer_predicted_funding_rate,
+                )
+                rs = resolve_leg_funding_rate_bps_h(
+                    ls_d,
+                    prefer_predicted=effective_policy.prefer_predicted_funding_rate,
+                )
                 near_recv = any(
                     rate is not None
                     and ((float(rate) < 0.0) if is_l else (float(rate) > 0.0))
@@ -1292,6 +1304,8 @@ def replay_tape(
             "taker_fast_entry_basis_bps": str(effective_policy.taker_fast_entry_basis_bps),
             "max_entry_basis_bps": str(effective_policy.max_entry_basis_bps),
             "min_oi_usd": str(effective_policy.min_oi_usd),
+            "min_predicted_carry_bps_h": str(effective_policy.min_predicted_carry_bps_h),
+            "prefer_predicted_funding_rate": bool(effective_policy.prefer_predicted_funding_rate),
         },
         "summary": {
             "total_trades": n_trades,
@@ -1374,6 +1388,19 @@ def _apply_policy_overrides(policy: CarryPolicy, args: argparse.Namespace) -> Ca
             updates["min_oi_usd"] = exact_decimal(str(min_oi_raw), "policy.min_oi_usd", nonnegative=True)
         except LimitValidationError as exc:
             raise CarryConfigError(str(exc)) from exc
+    min_pred_raw = getattr(args, "min_predicted_carry_bps_h", None)
+    if min_pred_raw is not None:
+        try:
+            updates["min_predicted_carry_bps_h"] = exact_decimal(
+                str(min_pred_raw),
+                "policy.min_predicted_carry_bps_h",
+                nonnegative=True,
+            )
+        except LimitValidationError as exc:
+            raise CarryConfigError(str(exc)) from exc
+    prefer_pred_raw = getattr(args, "prefer_predicted_funding_rate", None)
+    if prefer_pred_raw is not None:
+        updates["prefer_predicted_funding_rate"] = bool(prefer_pred_raw)
     if getattr(args, "min_hold_h", None) is not None:
         updates["min_hold_h"] = int(args.min_hold_h)
     return replace(policy, **updates) if updates else policy
@@ -1391,6 +1418,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--taker-fast-entry-basis-bps", type=str, default=None, help="Override policy.taker_fast_entry_basis_bps")
     parser.add_argument("--max-entry-basis-bps", type=str, default=None, help="Override policy.max_entry_basis_bps")
     parser.add_argument("--min-oi-usd", type=str, default=None, help="Override policy.min_oi_usd")
+    parser.add_argument("--min-predicted-carry-bps-h", type=str, default=None, help="Override policy.min_predicted_carry_bps_h")
+    parser.add_argument(
+        "--prefer-predicted-funding-rate",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Prefer predicted_rate_bps_h over current_rate_bps_h for entry/exit/inversion checks",
+    )
     parser.add_argument("--execution-mode", choices=("hybrid", "maker_ioc", "dual_taker"), default="hybrid")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional output path for JSON replay summary")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")

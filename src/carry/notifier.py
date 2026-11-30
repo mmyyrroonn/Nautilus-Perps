@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -910,6 +911,9 @@ def _fresh_leg_snap(
     return leg
 
 
+_SLOW_SNAPSHOT_DATE_RE = re.compile(r"^slow_snapshots_(\d{4})(\d{2})(\d{2})\.jsonl\.gz$")
+
+
 def _load_latest_recorded_market_snapshot(
     record_dir: Path | None,
     *,
@@ -918,27 +922,57 @@ def _load_latest_recorded_market_snapshot(
 ) -> dict[str, Any]:
     if record_dir is None or not Path(record_dir).is_dir():
         return {}
-    files = sorted(Path(record_dir).glob("slow_snapshots_*.jsonl.gz"), reverse=True)[:2]
+    rec_root = Path(record_dir)
+    files = sorted(rec_root.glob("slow_snapshots_*.jsonl.gz"), reverse=True)[:2]
     latest_rec: dict[str, Any] | None = None
-    for fpath in files:
-        file_latest: dict[str, Any] | None = None
+    latest_path = rec_root / "latest_slow_snapshot.json"
+    if latest_path.is_file():
         try:
-            with gzip.open(fpath, mode="rt", encoding="utf-8") as fh:
-                for line in fh:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(rec, dict) and rec.get("legs") is not None:
-                        file_latest = rec
-        except (OSError, EOFError, zlib.error):
-            pass
-        if file_latest is not None:
-            latest_rec = file_latest
-            break
+            rec = json.loads(latest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            rec = None
+        if isinstance(rec, dict) and rec.get("legs") is not None:
+            newest_gz_newer = False
+            if files:
+                try:
+                    newest_gz_newer = files[0].stat().st_mtime > (latest_path.stat().st_mtime + 1.0)
+                except OSError:
+                    newest_gz_newer = False
+            if not newest_gz_newer:
+                latest_rec = rec
+    if latest_rec is None:
+        cutoff_ts = int(now_s) - int(max_age_secs)
+        for fpath in files:
+            m = _SLOW_SNAPSHOT_DATE_RE.match(fpath.name)
+            if m is not None:
+                try:
+                    y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                    eod_ts = int(datetime(y, mo, d, 23, 59, 59, tzinfo=timezone.utc).timestamp())
+                except ValueError:
+                    eod_ts = None
+                if eod_ts is not None and eod_ts < cutoff_ts:
+                    continue
+            tail_lines: deque[str] = deque(maxlen=2)
+            try:
+                with gzip.open(fpath, mode="rt", encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if line:
+                            tail_lines.append(line)
+            except (OSError, EOFError, zlib.error):
+                pass
+            file_latest: dict[str, Any] | None = None
+            for raw_line in reversed(tail_lines):
+                try:
+                    rec = json.loads(raw_line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict) and rec.get("legs") is not None:
+                    file_latest = rec
+                    break
+            if file_latest is not None:
+                latest_rec = file_latest
+                break
     if latest_rec is None:
         return {}
     snap_ts = int(latest_rec.get("ts") or 0)

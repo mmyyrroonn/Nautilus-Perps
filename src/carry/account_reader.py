@@ -260,6 +260,13 @@ class CarryStartupAccountReader:
         *,
         okx_multipliers: Mapping[str, Decimal] | None = None,
     ) -> VenueAccountSnapshot:
+        from .config import PAPER_ONLY_VENUES
+
+        unsupported_paper_only = sorted(set(venues) & PAPER_ONLY_VENUES)
+        if unsupported_paper_only:
+            raise StartupSnapshotError(
+                f"{', '.join(unsupported_paper_only)} private account reader is not implemented (paper mode only)"
+            )
         positions: dict[tuple[str, str], Decimal] = {}
         open_orders: dict[tuple[str, str], int] = {}
         for venue in venues:
@@ -273,8 +280,8 @@ class CarryStartupAccountReader:
                 self._read_bybit(positions, open_orders)
             elif venue == "BITGET":
                 self._read_bitget(positions, open_orders)
-            elif venue == "GATE":
-                raise StartupSnapshotError("GATE private account reader is not implemented (paper mode only)")
+            elif venue in PAPER_ONLY_VENUES:
+                raise StartupSnapshotError(f"{venue} private account reader is not implemented (paper mode only)")
             else:
                 raise StartupSnapshotError(f"unsupported venue {venue}")
         return VenueAccountSnapshot(positions=positions, open_orders=open_orders)

@@ -11,20 +11,22 @@ from typing import Mapping, Sequence
 
 from .limits import LimitValidationError, clamp_limits, exact_decimal
 
-SUPPORTED_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "GATE"})
+SUPPORTED_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "BINANCE", "GATE"})
 DEX_VENUES = frozenset({"HL", "LIGHTER"})
-CEX_VENUES = frozenset({"OKX", "BYBIT", "BITGET", "GATE"})
-PAPER_ONLY_VENUES = frozenset({"GATE"})
+CEX_VENUES = frozenset({"OKX", "BYBIT", "BITGET", "BINANCE", "GATE"})
+PAPER_ONLY_VENUES = frozenset({"BINANCE", "GATE"})
 ROUTE_SCOPES = frozenset({"ALL", "ALL_4V", "DEX_CEX_ONLY", "DEX_ONLY", "CEX_ONLY"})
 ASSET_CLASSES = frozenset({"CRYPTO", "RWA"})
 MODES = frozenset({"paper", "readonly", "live"})
 
 _EXTRA_DEFAULT_MAKER_FEE_BPS: dict[str, Decimal] = {
     "BITGET": Decimal("2.0"),
+    "BINANCE": Decimal("2.0"),
     "GATE": Decimal("2.0"),
 }
 _EXTRA_DEFAULT_TAKER_FEE_BPS: dict[str, Decimal] = {
     "BITGET": Decimal("6.0"),
+    "BINANCE": Decimal("5.0"),
     "GATE": Decimal("5.0"),
 }
 
@@ -83,6 +85,8 @@ class CarryPolicy:
     cex_entry_blackout_before_settle_mins: int = 30
     cex_exit_defer_before_settle_mins: int = 20
     cex_exit_defer_dual_leg_net: bool = False
+    min_predicted_carry_bps_h: Decimal = Decimal("0")
+    prefer_predicted_funding_rate: bool = False
     maker_fee_bps_by_venue: tuple[tuple[str, Decimal], ...] = (
         ("BYBIT", Decimal("2.0")),
         ("HL", Decimal("1.5")),
@@ -215,6 +219,10 @@ class CarryPlan:
             doc["policy"].pop("min_oi_usd", None)
         if not self.policy.cex_exit_defer_dual_leg_net:
             doc["policy"].pop("cex_exit_defer_dual_leg_net", None)
+        if self.policy.min_predicted_carry_bps_h == Decimal("0"):
+            doc["policy"].pop("min_predicted_carry_bps_h", None)
+        if not self.policy.prefer_predicted_funding_rate:
+            doc["policy"].pop("prefer_predicted_funding_rate", None)
         if self.risk.soft_margin_guard_pct == Decimal("0"):
             doc["risk"].pop("soft_margin_guard_pct", None)
         if not self.risk.basis_stop_via_closing:
@@ -313,6 +321,7 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
             "max_leg_spread_bps", "max_price_ratio_deviation", "max_1h_split_divergence",
             "cex_entry_blackout_before_settle_mins", "cex_exit_defer_before_settle_mins",
             "cex_exit_defer_dual_leg_net",
+            "min_predicted_carry_bps_h", "prefer_predicted_funding_rate",
             "maker_fee_bps_by_venue", "taker_fee_bps_by_venue",
         },
         "policy",
@@ -395,6 +404,15 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         cex_entry_blackout_before_settle_mins=_int_val(pol_raw.get("cex_entry_blackout_before_settle_mins", 30), "policy.cex_entry_blackout_before_settle_mins", 0, 120),
         cex_exit_defer_before_settle_mins=_int_val(pol_raw.get("cex_exit_defer_before_settle_mins", 20), "policy.cex_exit_defer_before_settle_mins", 0, 120),
         cex_exit_defer_dual_leg_net=_bool_val(pol_raw.get("cex_exit_defer_dual_leg_net", False), "policy.cex_exit_defer_dual_leg_net"),
+        min_predicted_carry_bps_h=exact_decimal(
+            pol_raw.get("min_predicted_carry_bps_h", "0"),
+            "policy.min_predicted_carry_bps_h",
+            nonnegative=True,
+        ),
+        prefer_predicted_funding_rate=_bool_val(
+            pol_raw.get("prefer_predicted_funding_rate", False),
+            "policy.prefer_predicted_funding_rate",
+        ),
         maker_fee_bps_by_venue=_parse_fee_map(
             pol_raw.get("maker_fee_bps_by_venue"),
             "policy.maker_fee_bps_by_venue",

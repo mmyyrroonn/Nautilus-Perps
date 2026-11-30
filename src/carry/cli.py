@@ -102,8 +102,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return run_node(plan, mode=mode, execute_live=args.execute_live, duration_secs=args.duration_secs)
-    except LedgerOwnershipError as exc:
-        print(f"[carry] LedgerOwnershipError: {exc}", file=sys.stderr)
+    except (LedgerOwnershipError, ValueError) as exc:
+        print(f"[carry] {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 
 

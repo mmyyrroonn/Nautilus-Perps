@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 import gzip
 import json
 import logging
+import math
+import os
 from pathlib import Path
 from typing import IO, Any, Mapping, Sequence
 
@@ -60,6 +62,18 @@ class CarryRecorder:
         finally:
             handle.close()
 
+    def _write_latest_slow_snapshot(self, line: str) -> None:
+        tmp_path = self.record_dir / f".latest_slow_snapshot.{os.getpid()}.tmp"
+        try:
+            tmp_path.write_text(line + "\n", encoding="utf-8")
+            os.replace(tmp_path, self.record_dir / "latest_slow_snapshot.json")
+        except OSError as exc:
+            self._log.warning("[carry.recorder] failed updating latest_slow_snapshot.json: %s", exc)
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def record_slow_snapshot(
         self,
         *,
@@ -94,6 +108,10 @@ class CarryRecorder:
                     "v1": leg.vol1h_usd,
                     "oi": leg.oi_usd,
                 }
+                if leg.predicted_rate_bps_h is not None and math.isfinite(leg.predicted_rate_bps_h):
+                    leg_row["pr"] = 0.0 if leg.predicted_rate_bps_h == 0.0 else float(leg.predicted_rate_bps_h)
+                if leg.premium_bps is not None and math.isfinite(leg.premium_bps):
+                    leg_row["prem"] = 0.0 if leg.premium_bps == 0.0 else float(leg.premium_bps)
                 if leg.at_oi_cap:
                     leg_row["oi_cap"] = True
                 if leg.oi_cap_unknown:
@@ -127,6 +145,7 @@ class CarryRecorder:
             stream = self._ensure_stream("slow_snapshots", _utc_day(ts_s))
             stream.write(line + "\n")
             stream.flush()
+            self._write_latest_slow_snapshot(line)
             return True
         except OSError as exc:
             self._log.warning("[carry.recorder] failed writing slow_snapshots: %s", exc)

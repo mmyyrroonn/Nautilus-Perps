@@ -2,10 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from decimal import Decimal
-from typing import Iterable, Mapping
+from decimal import Decimal, InvalidOperation
+from typing import TYPE_CHECKING, Iterable, Mapping
 
 from .config import CarryRiskPolicy
+from .signal import resolve_leg_funding_rate_bps_h
+
+if TYPE_CHECKING:
+    from .funding_feed import LegMarketInfo
 
 
 @dataclass
@@ -90,11 +94,13 @@ class CarryInversionTracker:
         inversion_stop_bps_h: Decimal,
         persist_mins: int,
         max_gap_secs: int = 180,
+        prefer_predicted_rate: bool = False,
     ) -> None:
         self.inversion_stop_bps_h = float(inversion_stop_bps_h)
         self.inversion_stop_bps_h_dec = Decimal(str(inversion_stop_bps_h))
         self.persist_secs = int(persist_mins) * 60
         self.max_gap_secs = int(max_gap_secs)
+        self.prefer_predicted_rate = bool(prefer_predicted_rate)
         self._streaks: dict[str, _InversionStreak] = {}
 
     def clear(self, position_id: str) -> None:
@@ -116,8 +122,19 @@ class CarryInversionTracker:
         """Return (triggered, elapsed_secs). Tolerates at most 1 isolated healthy sample per streak."""
         if self.inversion_stop_bps_h_dec <= Decimal("0") or self.persist_secs <= 0:
             return False, 0
+        live_c_dec: Decimal | None = None
+        if live_carry_bps_h is not None:
+            if isinstance(live_carry_bps_h, Decimal):
+                live_c_dec = live_carry_bps_h if live_carry_bps_h.is_finite() else None
+            else:
+                try:
+                    cand = Decimal(str(live_carry_bps_h))
+                    live_c_dec = cand if cand.is_finite() else None
+                except (InvalidOperation, ValueError):
+                    live_c_dec = None
+
         st = self._streaks.setdefault(position_id, _InversionStreak())
-        if live_carry_bps_h is None:
+        if live_c_dec is None:
             if (
                 st.started_ts is not None
                 and st.last_breach_ts is not None
@@ -132,7 +149,6 @@ class CarryInversionTracker:
             )
             return False, elapsed
 
-        live_c_dec = live_carry_bps_h if isinstance(live_carry_bps_h, Decimal) else Decimal(str(live_carry_bps_h))
         if live_c_dec <= -self.inversion_stop_bps_h_dec:
             if st.started_ts is None or st.last_breach_ts is None:
                 st.started_ts = now_s
@@ -161,6 +177,31 @@ class CarryInversionTracker:
 
         self._streaks[position_id] = _InversionStreak()
         return False, 0
+
+    def observe_legs(
+        self,
+        *,
+        position_id: str,
+        leg_l: LegMarketInfo | None,
+        leg_s: LegMarketInfo | None,
+        now_s: int,
+        max_slow_age_s: int | None = None,
+        prefer_predicted: bool | None = None,
+    ) -> tuple[bool, int]:
+        """Resolve effective live carry from both legs (optionally preferring predicted) and observe."""
+        if leg_l is None or leg_s is None:
+            return self.observe(position_id=position_id, live_carry_bps_h=None, now_s=now_s)
+        fresh_l = True if max_slow_age_s is None else (leg_l.fetched_ts <= 0 or (now_s - leg_l.fetched_ts) <= max_slow_age_s)
+        fresh_s = True if max_slow_age_s is None else (leg_s.fetched_ts <= 0 or (now_s - leg_s.fetched_ts) <= max_slow_age_s)
+        use_pred = self.prefer_predicted_rate if prefer_predicted is None else bool(prefer_predicted)
+        rate_l = resolve_leg_funding_rate_bps_h(leg_l, prefer_predicted=use_pred) if fresh_l else None
+        rate_s = resolve_leg_funding_rate_bps_h(leg_s, prefer_predicted=use_pred) if fresh_s else None
+        live_c = (
+            (Decimal(str(rate_s)) - Decimal(str(rate_l)))
+            if (rate_l is not None and rate_s is not None)
+            else None
+        )
+        return self.observe(position_id=position_id, live_carry_bps_h=live_c, now_s=now_s)
 
 
 @dataclass(frozen=True)
