@@ -967,24 +967,26 @@ def _create_carry_strategy(
                         self.controller.emergency_close_position(
                             pid, specs=specs, reason=reason, now_s=now_s, live_mids=fresh_mids
                         )
+            if not self._shutdown_requested.is_set() and not self.controller.is_stopping:
+                self._consume_pending_slow_snapshot()
             if self._can_trade():
                 halted_now, _ = self.ledger.is_halted()
                 if not halted_now and not self._shutdown_requested.is_set() and not self.controller.is_stopping:
                     specs_now = self._specs_from_cache()
+                    fresh_mids_now = self._exec_fresh_mids(time.time())
+                    active_now = self.ledger.active_positions()
                     for pid, reason in dec.soft_close_positions:
-                        if pid in active and str(active[pid]["iid_long"]) in specs_now and str(active[pid]["iid_short"]) in specs_now:
+                        if pid in active_now and str(active_now[pid]["iid_long"]) in specs_now and str(active_now[pid]["iid_short"]) in specs_now:
                             self.controller.start_sliced_close(
-                                pid, specs=specs_now, quotes=self.live_quotes, mids=fresh_mids, reason=reason, now_s=now_s
+                                pid, specs=specs_now, quotes=self.live_quotes, mids=fresh_mids_now, reason=reason, now_s=now_s
                             )
                     self.controller.advance_pending_slices(
                         specs=specs_now,
                         quotes=self.live_quotes,
-                        mids=fresh_mids,
+                        mids=fresh_mids_now,
                         now_s=now_s,
                         snapshot=self.snapshot or None,
                     )
-            if not self._shutdown_requested.is_set() and not self.controller.is_stopping:
-                self._consume_pending_slow_snapshot()
             if self._shutdown_requested.is_set():
                 self._drive_graceful_shutdown(now_s)
 

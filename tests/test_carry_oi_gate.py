@@ -7,6 +7,7 @@ import gzip
 import json
 from pathlib import Path
 import time
+from types import MappingProxyType
 
 import pytest
 
@@ -24,7 +25,7 @@ from src.carry.funding_feed import (
 )
 from src.carry.ledger import CarryLedger
 from src.carry.recorder import CarryRecorder
-from src.carry.runtime import _create_carry_strategy
+from src.carry.runtime import _SlowPollResult, _create_carry_strategy
 from src.carry.signal import (
     EntryCandidate,
     InstrumentSpec,
@@ -1040,3 +1041,214 @@ def test_hl_cold_cache_oi_cap_failure_fails_closed_without_polluting_tape(tmp_pa
         {"TSLA": snap2["TSLA"]}, open_symbols=set(), venue_notional_used={}, excluded_symbols=set(),
         policy=plan.policy, risk=plan.risk, now_s=now_s + 60,
     ) == []
+
+
+def test_fast_risk_timer_consumes_pending_slow_snapshot_before_advancing_opening_slice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_s = 1_800_000_000
+    monkeypatch.setattr(time, "time", lambda: float(now_s))
+
+    base_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = replace(base_plan, policy=replace(base_plan.policy, min_oi_usd=D("500000")))
+
+    spec_l = InstrumentSpec("SOL-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.01"), price_increment=D("0.01"))
+    spec_s = InstrumentSpec("SOL-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), contract_multiplier=D("0.1"), price_increment=D("0.01"))
+    specs = {spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}
+
+    led = CarryLedger(tmp_path / "pending_consume.sqlite3", plan.fingerprint(), ledger_domain="paper")
+    gw = DelayedAsyncVenueGateway()
+    gw.register_spec(spec_l)
+    gw.register_spec(spec_s)
+    strat = _create_carry_strategy(plan, led, mode="paper")
+    strat.gateway = gw
+    strat.controller.gateway = gw
+    strat.reconciled = True
+    strat._specs_from_cache = lambda: specs
+    strat.subscribe_quotes = lambda _iid: None
+    strat.unsubscribe_quotes = lambda _iid: None
+    strat.live_quotes = {spec_l.instrument_id: (99.98, 100.02), spec_s.instrument_id: (100.28, 100.32)}
+    strat.live_quote_ts = {k: float(now_s) for k in strat.live_quotes}
+    strat.live_mids = {spec_l.instrument_id: 100.0, spec_s.instrument_id: 100.3}
+    strat.live_mid_ts = {k: float(now_s) for k in strat.live_mids}
+
+    # Initially healthy snapshot on strategy, plus balanced partial-fill OPENING position.
+    strat.snapshot = {
+        "SOL": {
+            "HL": _make_leg("HL", "SOL", r8=0.0, r24=0.0, bid=99.98, ask=100.02, oi_usd=1_000_000.0, at_oi_cap=False),
+            "OKX": _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=2.0, r24=2.0, bid=100.28, ask=100.32, oi_usd=1_000_000.0),
+        }
+    }
+    led.create_position(
+        position_id="SOL-PEND", symbol="SOL", long_venue="HL", short_venue="OKX",
+        iid_long=spec_l.instrument_id, iid_short=spec_s.instrument_id,
+        opened_ts=now_s - 5, entry_l=100.0, entry_s=100.3, entry_basis_bps=30.0, target_base_qty=D("0.98"),
+    )
+    led.update_position_status("SOL-PEND", status="OPENING", ts_s=now_s - 4, long_base_qty=D("0.49"), short_base_qty=D("0.49"))
+
+    # Queue completed background poll in _pending_slow_result (do NOT call _apply_slow_snapshot directly).
+    pending_snap = MappingProxyType(
+        {
+            "SOL": MappingProxyType(
+                {
+                    "HL": _make_leg("HL", "SOL", r8=0.0, r24=0.0, bid=99.98, ask=100.02, oi_usd=50_000.0, at_oi_cap=True),
+                    "OKX": _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=2.0, r24=2.0, bid=100.28, ask=100.32, oi_usd=1_000_000.0),
+                }
+            )
+        }
+    )
+    strat._pending_slow_result = _SlowPollResult(poll_ts_s=now_s, snapshot=pending_snap)
+
+    strat._on_fast_risk_timer(None)
+    assert gw.submitted == []
+    assert strat._pending_slow_result is None
+    assert strat.snapshot["SOL"]["HL"].at_oi_cap is True
+    assert led.active_positions()["SOL-PEND"]["status"] == "OPEN"
+    led.close()
+
+
+def test_recorder_and_replay_roundtrip_oi_cap_unk(tmp_path: Path) -> None:
+    t0 = 1_800_050_400
+    hl_iid = "SOL-USD-PERP.HYPERLIQUID"
+    okx_iid = "SOL-USDT-SWAP.OKX"
+
+    rec_dir = tmp_path / "rec_unk"
+    rec = CarryRecorder(rec_dir)
+    rec.record_slow_snapshot(
+        ts_s=t0,
+        snapshot={
+            "SOL": {
+                "HL": _make_leg("HL", "SOL", oi_usd=500_000.0, at_oi_cap=False, oi_cap_unknown=True),
+                "OKX": _make_leg("OKX", "SOL", oi_usd=500_000.0, at_oi_cap=False, oi_cap_unknown=False),
+            }
+        },
+        candidates=[],
+        active_count=0,
+        subscribed_count=0,
+    )
+    rec.close()
+    slow_file = next(rec_dir.glob("slow_snapshots_*.jsonl.gz"))
+    rows = [json.loads(line) for line in gzip.open(slow_file, "rt", encoding="utf-8")]
+    legs_by_v = {leg["v"]: leg for leg in rows[0]["legs"]}
+    assert legs_by_v["HL"]["oi_cap_unk"] is True and "oi_cap" not in legs_by_v["HL"]
+    assert "oi_cap_unk" not in legs_by_v["OKX"] and "oi_cap" not in legs_by_v["OKX"]
+
+    decoded = _decode_slow_snapshot(rows[0], t0)
+    assert decoded["SOL"]["HL"].oi_cap_unknown is True and decoded["SOL"]["HL"].at_oi_cap is False
+    assert decoded["SOL"]["OKX"].oi_cap_unknown is False
+
+    edge_decoded = _decode_slow_snapshot(
+        {
+            "ts": t0,
+            "legs": [
+                {"s": "OLD", "v": "HL", "iid": "OLD.HYPERLIQUID", "mp": 10.0, "b": 9.9, "a": 10.1},
+                {"s": "STR", "v": "HL", "iid": "STR.HYPERLIQUID", "mp": 10.0, "b": 9.9, "a": 10.1, "oi_cap_unk": "true"},
+                {"s": "INT", "v": "HL", "iid": "INT.HYPERLIQUID", "mp": 10.0, "b": 9.9, "a": 10.1, "oi_cap_unk": 1},
+            ],
+        },
+        t0,
+    )
+    for sym in ("OLD", "STR", "INT"):
+        assert edge_decoded[sym]["HL"].oi_cap_unknown is False
+
+    # End-to-end replay: mid-entry slow snapshot with oi_cap_unk=True blocks slice 2, promotes to OPEN, and exits at +7h.
+    tdir = tmp_path / "tape_unk_mid"
+    tdir.mkdir()
+    t_exit = t0 + 7 * HOUR
+    _write_gz(
+        tdir / "slow_snapshots_20270115.jsonl.gz",
+        [
+            {"ts": t0, "legs": [
+                {"s": "SOL", "v": "HL", "ac": "CRYPTO", "iid": hl_iid, "ih": 1, "ns": t0 + HOUR, "r8": 0.0, "r24": 0.0, "cr": 0.0, "mp": 100.0, "b": 99.98, "a": 100.02, "v24": 2_000_000.0, "v1": 50_000.0, "oi": 1_000_000.0},
+                {"s": "SOL", "v": "OKX", "ac": "CRYPTO", "iid": okx_iid, "ih": 8, "ns": t0 + 2 * HOUR, "r8": 2.0, "r24": 2.0, "cr": 2.0, "mp": 100.15, "b": 100.13, "a": 100.17, "v24": 2_000_000.0, "v1": 50_000.0, "oi": 1_000_000.0},
+            ]},
+            {"ts": t0 + 5, "legs": [
+                {"s": "SOL", "v": "HL", "ac": "CRYPTO", "iid": hl_iid, "ih": 1, "ns": t0 + HOUR, "r8": 0.0, "r24": 0.0, "cr": 0.0, "mp": 100.0, "b": 99.98, "a": 100.02, "v24": 2_000_000.0, "v1": 50_000.0, "oi": 1_000_000.0, "oi_cap_unk": True},
+                {"s": "SOL", "v": "OKX", "ac": "CRYPTO", "iid": okx_iid, "ih": 8, "ns": t0 + 2 * HOUR, "r8": 2.0, "r24": 2.0, "cr": 2.0, "mp": 100.15, "b": 100.13, "a": 100.17, "v24": 2_000_000.0, "v1": 50_000.0, "oi": 1_000_000.0},
+            ]},
+        ],
+    )
+    _write_gz(
+        tdir / "fast_bbo_20270115.jsonl.gz",
+        [
+            {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.13, "a": 100.17, "m": 100.15},
+            {"ts": t0 + 6.0, "iid": hl_iid, "b": 99.96, "a": 99.98, "m": 99.97},
+            {"ts": t0 + 7.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+        ],
+    )
+    _write_gz(
+        tdir / "slow_snapshots_20270116.jsonl.gz",
+        [{"ts": t_exit, "legs": [
+            {"s": "SOL", "v": "HL", "ac": "CRYPTO", "iid": hl_iid, "ih": 1, "ns": t_exit + HOUR, "r8": 0.0, "r24": 0.0, "cr": 0.0, "mp": 100.0, "b": 99.98, "a": 100.02, "v24": 2_000_000.0, "v1": 50_000.0, "oi": 1_000_000.0, "oi_cap_unk": True},
+            {"s": "SOL", "v": "OKX", "ac": "CRYPTO", "iid": okx_iid, "ih": 8, "ns": t_exit + 2 * HOUR, "r8": 0.1, "r24": 0.1, "cr": 0.1, "mp": 100.02, "b": 100.00, "a": 100.04, "v24": 2_000_000.0, "v1": 50_000.0, "oi": 1_000_000.0},
+        ]}],
+    )
+    _write_gz(
+        tdir / "fast_bbo_20270116.jsonl.gz",
+        [
+            {"ts": t_exit + 0.4, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+            {"ts": t_exit + 0.5, "iid": okx_iid, "b": 100.00, "a": 100.04, "m": 100.02},
+            {"ts": t_exit + 1.0, "iid": hl_iid, "b": 100.03, "a": 100.05, "m": 100.04},
+            {"ts": t_exit + 2.0, "iid": hl_iid, "b": 100.05, "a": 100.07, "m": 100.06},
+        ],
+    )
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    rep = replay_tape(tape_dir=tdir, plan=plan, execution_mode="hybrid")
+    assert rep["summary"]["total_trades"] == 1
+    assert rep["summary"]["open_positions_count"] == 0
+    assert rep["summary"]["maker_orders_submitted"] == 2
+    assert rep["summary"]["maker_orders_filled"] == 2
+    assert rep["summary"]["taker_orders_submitted"] == 2
+
+
+def test_replay_empty_slow_refresh_enforces_min_oi_usd_on_subsequent_opening_slice(tmp_path: Path) -> None:
+    t0 = 1_800_050_400
+    hl_iid = "SOL-USD-PERP.HYPERLIQUID"
+    okx_iid = "SOL-USDT-SWAP.OKX"
+    t_exit = t0 + 7 * HOUR
+
+    tdir = tmp_path / "tape_empty_refresh"
+    tdir.mkdir()
+    _write_gz(
+        tdir / "slow_snapshots_20270115.jsonl.gz",
+        [
+            {"ts": t0, "legs": [
+                {"s": "SOL", "v": "HL", "ac": "CRYPTO", "iid": hl_iid, "ih": 1, "ns": t0 + HOUR, "r8": 0.0, "r24": 0.0, "cr": 0.0, "mp": 100.0, "b": 99.98, "a": 100.02, "v24": 2_000_000.0, "v1": 50_000.0, "oi": 1_000_000.0},
+                {"s": "SOL", "v": "OKX", "ac": "CRYPTO", "iid": okx_iid, "ih": 8, "ns": t0 + 2 * HOUR, "r8": 2.0, "r24": 2.0, "cr": 2.0, "mp": 100.15, "b": 100.13, "a": 100.17, "v24": 2_000_000.0, "v1": 50_000.0, "oi": 1_000_000.0},
+            ]},
+            # Empty recorded refresh (e.g. CarryRecorder omitted single-venue symbol when HL failed): must run oi_missing gate.
+            {"ts": t0 + 5, "legs": []},
+        ],
+    )
+    _write_gz(
+        tdir / "fast_bbo_20270115.jsonl.gz",
+        [
+            {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.13, "a": 100.17, "m": 100.15},
+            {"ts": t0 + 6.0, "iid": hl_iid, "b": 99.96, "a": 99.98, "m": 99.97},
+            {"ts": t0 + 7.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+        ],
+    )
+    _write_gz(
+        tdir / "slow_snapshots_20270116.jsonl.gz",
+        [{"ts": t_exit, "legs": [
+            {"s": "SOL", "v": "HL", "ac": "CRYPTO", "iid": hl_iid, "ih": 1, "ns": t_exit + HOUR, "r8": 0.0, "r24": 0.0, "cr": 0.0, "mp": 100.0, "b": 99.98, "a": 100.02, "v24": 2_000_000.0, "v1": 50_000.0, "oi": 1_000_000.0},
+            {"s": "SOL", "v": "OKX", "ac": "CRYPTO", "iid": okx_iid, "ih": 8, "ns": t_exit + 2 * HOUR, "r8": 0.1, "r24": 0.1, "cr": 0.1, "mp": 100.02, "b": 100.00, "a": 100.04, "v24": 2_000_000.0, "v1": 50_000.0, "oi": 1_000_000.0},
+        ]}],
+    )
+    _write_gz(
+        tdir / "fast_bbo_20270116.jsonl.gz",
+        [
+            {"ts": t_exit + 0.4, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+            {"ts": t_exit + 0.5, "iid": okx_iid, "b": 100.00, "a": 100.04, "m": 100.02},
+            {"ts": t_exit + 1.0, "iid": hl_iid, "b": 100.03, "a": 100.05, "m": 100.04},
+            {"ts": t_exit + 2.0, "iid": hl_iid, "b": 100.05, "a": 100.07, "m": 100.06},
+        ],
+    )
+    base_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    gated_plan = replace(base_plan, policy=replace(base_plan.policy, min_oi_usd=D("200000")))
+    rep = replay_tape(tape_dir=tdir, plan=gated_plan, execution_mode="hybrid")
+    assert rep["summary"]["total_trades"] == 1
+    assert rep["summary"]["open_positions_count"] == 0
+    assert rep["summary"]["maker_orders_submitted"] == 2
+    assert rep["summary"]["maker_orders_filled"] == 2
+    assert rep["summary"]["taker_orders_submitted"] == 2

@@ -96,6 +96,8 @@ class CarryRecorder:
                 }
                 if leg.at_oi_cap:
                     leg_row["oi_cap"] = True
+                if leg.oi_cap_unknown:
+                    leg_row["oi_cap_unk"] = True
                 legs.append(leg_row)
         cands = [
             {

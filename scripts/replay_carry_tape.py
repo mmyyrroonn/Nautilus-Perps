@@ -184,6 +184,7 @@ def _decode_slow_snapshot(row: Mapping[str, Any], ts_s: int) -> dict[str, dict[s
             fetched_ts=ts_s,
             oi_usd=_opt_nonneg_float(leg.get("oi")),
             at_oi_cap=(leg.get("oi_cap") is True),
+            oi_cap_unknown=(leg.get("oi_cap_unk") is True),
         )
         snap.setdefault(sym, {})[venue] = info
     return snap
@@ -340,7 +341,7 @@ def replay_tape(
     live_quotes: dict[str, tuple[float, float, float]] = {}
     live_mids: dict[str, tuple[float, float]] = {}
     last_leg_info: dict[tuple[str, str], LegMarketInfo] = {}
-    latest_snapshot: dict[str, dict[str, LegMarketInfo]] = {}
+    latest_snapshot: dict[str, dict[str, LegMarketInfo]] | None = None
     active_positions: dict[str, _SimPosition] = {}
     closed_trades: list[dict[str, Any]] = []
     aborted_entries = 0
@@ -716,7 +717,7 @@ def replay_tape(
                     pos.status = "OPEN"
                     pos.slice_attempts = 0
                 return
-            if latest_snapshot and not _is_sim_imbalanced(pos, now_f):
+            if latest_snapshot is not None and not _is_sim_imbalanced(pos, now_f):
                 sym_snap = latest_snapshot.get(pos.symbol, {})
                 oi_gate_err = check_entry_oi_gates(
                     sym_snap.get(pos.long_venue),
