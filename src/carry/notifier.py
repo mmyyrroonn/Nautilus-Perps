@@ -37,6 +37,7 @@ _DEFAULT_ALERT_COOLDOWN_SECS = 1800
 _DEFAULT_SLOW_POLL_THRESHOLD = 3
 _DEFAULT_DAILY_REPORT_HOUR_UTC = 0
 _DEFAULT_DAILY_REPORT_MINUTE_UTC = 5
+_DEFAULT_MAX_PARTIAL_RETRIES = 3
 _MAX_TRACKED_PIDS = 500
 _PNL_QUANT = Decimal("0.0001")
 
@@ -93,9 +94,55 @@ class EmailSendError(RuntimeError):
 class PartialEmailSendError(EmailSendError):
     """Raised when SMTP accepts some recipients and refuses others."""
 
-    def __init__(self, message: str, *, refused_recipients: Sequence[str]) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        refused_recipients: Sequence[str],
+        permanent_recipients: Sequence[str] = (),
+        accepted_some: bool = True,
+    ) -> None:
         super().__init__(message)
         self.refused_recipients: tuple[str, ...] = tuple(str(r) for r in refused_recipients if str(r).strip())
+        self.permanent_recipients: tuple[str, ...] = tuple(str(r) for r in permanent_recipients if str(r).strip())
+        self.accepted_some: bool = bool(accepted_some)
+
+
+def _classify_refused_recipients(
+    refused: Mapping[Any, Any],
+    target_recipients: Sequence[str],
+) -> tuple[list[str], list[str], str]:
+    """Split SMTP refused recipients into (transient_4xx_or_unknown, permanent_5xx, raw_detail)."""
+    lower_to_canon = {r.lower(): r for r in target_recipients}
+    transient: list[str] = []
+    permanent: list[str] = []
+    seen_t: set[str] = set()
+    seen_p: set[str] = set()
+    parts: list[str] = []
+    for raw_addr, info in refused.items():
+        clean_addr = _strip_crlf(str(raw_addr))
+        canon = lower_to_canon.get(clean_addr.lower(), clean_addr)
+        code: int | None = None
+        if isinstance(info, (tuple, list)) and info:
+            try:
+                code = int(info[0])
+            except (TypeError, ValueError):
+                code = None
+        elif isinstance(info, int):
+            code = info
+        low = canon.lower()
+        if code is not None and code >= 500:
+            if canon and low not in seen_p:
+                seen_p.add(low)
+                permanent.append(canon)
+        else:
+            if canon and low not in seen_t:
+                seen_t.add(low)
+                transient.append(canon)
+        parts.append(f"{canon or clean_addr}: {info}")
+    if not transient and not permanent:
+        transient = list(target_recipients)
+    return transient, permanent, "; ".join(parts)
 
 
 _PROCESS_STATE_LOCKS_GUARD = threading.Lock()
@@ -521,6 +568,33 @@ class SmtpEmailSender:
         ssl_ctx = ssl.create_default_context()
         secrets = self._collect_secrets()
         refused: Mapping[str, Any] = {}
+        def _handle_refused(
+            raw_refused: Mapping[Any, Any], *, accepted_some: bool, fallback_exc: Exception | None = None
+        ) -> None:
+            transient, permanent, detail = _classify_refused_recipients(raw_refused, target_recipients)
+            clean_detail = sanitize_error(detail or fallback_exc or "", secrets=secrets)
+            if permanent:
+                _LOG.warning(
+                    "[carry.notifier] dropping permanently refused SMTP recipients (%s): %s",
+                    ", ".join(permanent),
+                    clean_detail,
+                )
+            if not transient and permanent:
+                if accepted_some:
+                    return
+                raise PartialEmailSendError(
+                    f"permanent SMTP refusal ({len(permanent)}/{len(target_recipients)}): {clean_detail}",
+                    refused_recipients=(),
+                    permanent_recipients=permanent,
+                    accepted_some=False,
+                ) from None
+            raise PartialEmailSendError(
+                f"partial SMTP refusal ({len(transient)}/{len(target_recipients)}): {clean_detail}",
+                refused_recipients=transient,
+                permanent_recipients=permanent,
+                accepted_some=accepted_some,
+            ) from None
+
         try:
             if cfg.secure:
                 with smtplib.SMTP_SSL(cfg.host, cfg.port, timeout=eff_timeout, context=ssl_ctx) as server:
@@ -537,27 +611,11 @@ class SmtpEmailSender:
                         server.login(cfg.user, cfg.password)
                     refused = server.send_message(msg, from_addr=cfg.from_addr, to_addrs=list(target_recipients)) or {}
             if refused:
-                lower_to_canon = {r.lower(): r for r in target_recipients}
-                refused_list: list[str] = []
-                seen_ref: set[str] = set()
-                for raw_addr in refused.keys():
-                    clean_addr = _strip_crlf(str(raw_addr))
-                    canon = lower_to_canon.get(clean_addr.lower(), clean_addr)
-                    if canon and canon.lower() not in seen_ref:
-                        seen_ref.add(canon.lower())
-                        refused_list.append(canon)
-                if not refused_list:
-                    refused_list = list(target_recipients)
-                detail = sanitize_error(
-                    "; ".join(f"{addr}: {info}" for addr, info in refused.items()),
-                    secrets=secrets,
-                )
-                raise PartialEmailSendError(
-                    f"partial SMTP refusal ({len(refused_list)}/{len(target_recipients)}): {detail}",
-                    refused_recipients=refused_list,
-                ) from None
+                _handle_refused(refused, accepted_some=True)
         except PartialEmailSendError:
             raise
+        except smtplib.SMTPRecipientsRefused as exc:
+            _handle_refused(getattr(exc, "recipients", {}) or {}, accepted_some=False, fallback_exc=exc)
         except Exception as exc:
             raise EmailSendError(sanitize_error(exc, secrets=secrets)) from None
 
@@ -572,6 +630,7 @@ class NotifierState:
     notified_open_pids: list[str] = field(default_factory=list)
     notified_closed_pids: list[str] = field(default_factory=list)
     pending_recipients: dict[str, list[str]] = field(default_factory=dict)
+    pending_retry_counts: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -587,6 +646,11 @@ class NotifierState:
                 str(k): [str(r) for r in v if str(r).strip()]
                 for k, v in self.pending_recipients.items()
                 if v
+            },
+            "pending_retry_counts": {
+                str(k): int(v)
+                for k, v in self.pending_retry_counts.items()
+                if int(v) > 0 and str(k) in self.pending_recipients
             },
         }
 
@@ -617,6 +681,18 @@ class NotifierState:
                     cleaned = [str(r).strip() for r in v if str(r).strip()]
                     if cleaned:
                         pending_recipients[str(k)] = cleaned
+        pending_retries_raw = raw.get("pending_retry_counts")
+        pending_retry_counts: dict[str, int] = {}
+        if isinstance(pending_retries_raw, Mapping):
+            for k, v in pending_retries_raw.items():
+                ks = str(k)
+                if ks in pending_recipients:
+                    try:
+                        cnt = int(v)
+                    except (TypeError, ValueError):
+                        continue
+                    if cnt > 0:
+                        pending_retry_counts[ks] = cnt
         return cls(
             last_seq=last_seq,
             db_created_ts=db_created_ts,
@@ -626,6 +702,7 @@ class NotifierState:
             notified_open_pids=open_pids,
             notified_closed_pids=closed_pids,
             pending_recipients=pending_recipients,
+            pending_retry_counts=pending_retry_counts,
         )
 
     def mark_open_notified(self, pid: str) -> None:
@@ -1298,14 +1375,15 @@ def build_daily_report_data(
             )
             fill_l = vwaps["open_long_vwap"]
             fill_s = vwaps["open_short_vwap"]
-            cost_l = fill_l if fill_l is not None else (_safe_float(raw_pos.get("entry_l")) or 0.0)
-            cost_s = fill_s if fill_s is not None else (_safe_float(raw_pos.get("entry_s")) or 0.0)
-            filled_basis = (
-                _compute_basis_bps(cost_l, cost_s)
-                if (fill_l is not None or fill_s is not None) and cost_l > 0 and cost_s > 0
-                else None
-            )
-            entry_basis = filled_basis if filled_basis is not None else float(p["entry_basis_bps"])
+            stored_entry_l = _safe_float(raw_pos.get("entry_l"))
+            stored_entry_s = _safe_float(raw_pos.get("entry_s"))
+            cost_l = fill_l if fill_l is not None else (stored_entry_l or 0.0)
+            cost_s = fill_s if fill_s is not None else (stored_entry_s or 0.0)
+            # Keep fill VWAPs for MTM/notional; align risk headroom with CarryStrategy stored entry anchors.
+            risk_entry_l = stored_entry_l if (stored_entry_l is not None and stored_entry_l > 0) else cost_l
+            risk_entry_s = stored_entry_s if (stored_entry_s is not None and stored_entry_s > 0) else cost_s
+            stored_basis = _safe_float(raw_pos.get("entry_basis_bps"))
+            entry_basis = stored_basis if stored_basis is not None else float(p["entry_basis_bps"])
             hold_h = round(max(0, ts_now - int(p["opened_ts"])) / 3600.0, 2)
 
             venue_used_notional[lv] = venue_used_notional.get(lv, 0.0) + float(qty_l) * cost_l
@@ -1353,8 +1431,8 @@ def build_daily_report_data(
                     live_c = rs - rl
 
             inv_headroom = (live_c - (-inv_stop_bps_h)) if (inv_stop_bps_h > 0 and live_c is not None) else None
-            adv_l_pct = ((cost_l - mid_l) / cost_l * 100.0) if (mid_l is not None and cost_l > 0) else None
-            adv_s_pct = ((mid_s - cost_s) / cost_s * 100.0) if (mid_s is not None and cost_s > 0) else None
+            adv_l_pct = ((risk_entry_l - mid_l) / risk_entry_l * 100.0) if (mid_l is not None and risk_entry_l > 0) else None
+            adv_s_pct = ((mid_s - risk_entry_s) / risk_entry_s * 100.0) if (mid_s is not None and risk_entry_s > 0) else None
             worst_adv_pct: float | None = None
             if adv_l_pct is not None and adv_s_pct is not None:
                 worst_adv_pct = max(0.0, adv_l_pct, adv_s_pct)
@@ -1570,6 +1648,7 @@ class CarryNotifier:
         market_snapshot_provider: Callable[[], Mapping[str, Any]] | None = None,
         venue_margins_provider: Callable[[], Sequence[Mapping[str, Any]]] | None = None,
         skip_existing_on_first_run: bool = False,
+        max_partial_retries: int = _DEFAULT_MAX_PARTIAL_RETRIES,
         logger: logging.Logger | None = None,
     ) -> None:
         self.state_path = Path(state_path).resolve()
@@ -1585,6 +1664,7 @@ class CarryNotifier:
         self.market_snapshot_provider = market_snapshot_provider
         self.venue_margins_provider = venue_margins_provider
         self.skip_existing_on_first_run = skip_existing_on_first_run
+        self.max_partial_retries = max(0, int(max_partial_retries))
         self._log = logger or _LOG
 
         self._stop_event = threading.Event()
@@ -1664,8 +1744,9 @@ class CarryNotifier:
                 return False, "shutdown_flush_budget_exhausted"
             eff_timeout = min(self.config.timeout_secs, max(0.1, rem))
 
+        was_pending = delivery_key in state.pending_recipients
         target_recipients: list[str] | None = None
-        if delivery_key in state.pending_recipients:
+        if was_pending:
             configured_lower = {r.lower(): r for r in self.config.recipients}
             filtered: list[str] = []
             seen_f: set[str] = set()
@@ -1676,22 +1757,49 @@ class CarryNotifier:
                     filtered.append(configured_lower[low])
             if not filtered:
                 state.pending_recipients.pop(delivery_key, None)
+                state.pending_retry_counts.pop(delivery_key, None)
                 _save_notifier_state(self.notifier_state_path, state)
                 return True, None
             target_recipients = filtered
 
+        def _drop_pending(reason: str, dropped_addrs: Sequence[str], exc: Exception) -> tuple[bool, str | None]:
+            msg = sanitize_error(exc, secrets=self.sender._collect_secrets())
+            addrs_str = f" ({', '.join(dropped_addrs)})" if dropped_addrs else ""
+            self._log.warning("[carry.notifier] dropping %s%s for %s: %s", reason, addrs_str, delivery_key, msg)
+            state.pending_recipients.pop(delivery_key, None)
+            state.pending_retry_counts.pop(delivery_key, None)
+            self._consecutive_send_failures = 0
+            self._next_retry_ts = 0
+            _save_notifier_state(self.notifier_state_path, state)
+            return True, None
+
         try:
             self._call_sender_send(subject, body, recipients=target_recipients, timeout_secs=eff_timeout)
             state.pending_recipients.pop(delivery_key, None)
+            state.pending_retry_counts.pop(delivery_key, None)
             self._consecutive_send_failures = 0
             self._next_retry_ts = 0
             return True, None
         except PartialEmailSendError as exc:
-            if exc.refused_recipients:
-                state.pending_recipients[delivery_key] = list(exc.refused_recipients)
-                _save_notifier_state(self.notifier_state_path, state)
+            transient = list(exc.refused_recipients)
+            if not transient:
+                return _drop_pending("unrecoverable recipients", exc.permanent_recipients, exc)
+            retries_used = (state.pending_retry_counts.get(delivery_key, 0) + 1) if was_pending else 0
+            if retries_used >= self.max_partial_retries:
+                return _drop_pending(f"pending recipients after {retries_used} partial retries", transient, exc)
+            state.pending_recipients[delivery_key] = transient
+            state.pending_retry_counts[delivery_key] = retries_used
+            _save_notifier_state(self.notifier_state_path, state)
             return False, self._record_send_failure(now_s, exc)
         except Exception as exc:
+            if was_pending:
+                retries_used = state.pending_retry_counts.get(delivery_key, 0) + 1
+                if retries_used >= self.max_partial_retries:
+                    return _drop_pending(
+                        f"pending recipients after {retries_used} retry failures", target_recipients or (), exc
+                    )
+                state.pending_retry_counts[delivery_key] = retries_used
+                _save_notifier_state(self.notifier_state_path, state)
             return False, self._record_send_failure(now_s, exc)
 
     def send_test_email(self, *, config_label: str = "carry", now_s: int | None = None) -> None:
@@ -2006,14 +2114,21 @@ class CarryNotifier:
                 sym = str(r["symbol"])
                 lv = str(r["long_venue"])
                 sv = str(r["short_venue"])
-                _, orders = self._fetch_pos_and_orders(conn, tables, pid)
-                vwaps = _calc_leg_vwaps(
-                    orders,
-                    iid_long=str(r["iid_long"]),
-                    iid_short=str(r["iid_short"]),
-                )
-                entry_l = vwaps["open_long_vwap"] if vwaps["open_long_vwap"] is not None else (_safe_float(r["entry_l"]) or 0.0)
-                entry_s = vwaps["open_short_vwap"] if vwaps["open_short_vwap"] is not None else (_safe_float(r["entry_s"]) or 0.0)
+                stored_l = _safe_float(r["entry_l"])
+                stored_s = _safe_float(r["entry_s"])
+                entry_l = stored_l if (stored_l is not None and stored_l > 0) else 0.0
+                entry_s = stored_s if (stored_s is not None and stored_s > 0) else 0.0
+                if entry_l <= 0 or entry_s <= 0:
+                    _, orders = self._fetch_pos_and_orders(conn, tables, pid)
+                    vwaps = _calc_leg_vwaps(
+                        orders,
+                        iid_long=str(r["iid_long"]),
+                        iid_short=str(r["iid_short"]),
+                    )
+                    if entry_l <= 0 and vwaps["open_long_vwap"] is not None:
+                        entry_l = vwaps["open_long_vwap"]
+                    if entry_s <= 0 and vwaps["open_short_vwap"] is not None:
+                        entry_s = vwaps["open_short_vwap"]
                 sym_snap = snap.get(sym, {})
                 leg_l_snap = _fresh_leg_snap(
                     sym_snap.get(lv) if isinstance(sym_snap, Mapping) else None,
@@ -2108,9 +2223,11 @@ class CarryNotifier:
                     if state.db_created_ts is not None and db_created_ts is not None and state.db_created_ts != db_created_ts:
                         state.last_seq = 0
                         state.pending_recipients.clear()
+                        state.pending_retry_counts.clear()
                     elif max_seq < state.last_seq:
                         state.last_seq = 0
                         state.pending_recipients.clear()
+                        state.pending_retry_counts.clear()
                     if db_created_ts is not None:
                         state.db_created_ts = db_created_ts
 

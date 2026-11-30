@@ -977,8 +977,8 @@ def test_daily_open_mtm_uses_opening_fill_vwaps_and_plan_fee_fallback(tmp_path: 
     assert op["mtm_price_pnl_usd"] == "2.0000"
     assert op["fee_usd"] == rev_expected["positions"][0]["fee_usd"] == "0.0658"
     assert op["mtm_net_pnl_usd"] == "1.9342"
-    # Filled entry basis (99 -> 102) is +298.51 bps, current basis (100 -> 101) is +99.50 bps -> favorable convergence
-    assert op["entry_basis_bps"] == pytest.approx((102.0 - 99.0) / 100.5 * 1e4)
+    # Stored strategy entry basis is +99.5 bps while fill VWAPs (99 / 102) drive MTM price PnL
+    assert op["entry_basis_bps"] == pytest.approx(99.5)
     assert op["margin_headroom_pct"] == pytest.approx(20.0)
     led.close()
 
@@ -1212,4 +1212,226 @@ def test_disabled_strategy_skips_snapshot_export_and_enabled_swaps_reference(tmp
 
     strat.enable_notifier_snapshots(False)
     assert len(strat.notifier_market_snapshot()) == 0
+    led.close()
+
+
+def test_risk_headroom_and_approaching_alert_match_strategy_stored_entry_while_mtm_uses_vwap(
+    tmp_path: Path,
+) -> None:
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    db_path = tmp_path / "risk_anchor.sqlite3"
+    led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
+    t0 = int(datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+
+    # Strategy recorded entry_l=100, entry_s=100.5, entry_basis_bps=50.0, whereas actual fills had VWAPs 90 and 105.
+    led.create_position(
+        position_id="SOL-RISK-ANCHOR",
+        symbol="SOL",
+        long_venue="HL",
+        short_venue="OKX",
+        iid_long="SOL-USD-PERP.HYPERLIQUID",
+        iid_short="SOL-USDT-SWAP.OKX",
+        opened_ts=t0,
+        entry_l=100.0,
+        entry_s=100.5,
+        entry_basis_bps=50.0,
+        target_base_qty=D("1.0"),
+    )
+    led.register_order_intent(
+        client_order_id="mk-risk-l",
+        position_id="SOL-RISK-ANCHOR",
+        venue="HL",
+        instrument_id="SOL-USD-PERP.HYPERLIQUID",
+        side="BUY",
+        role="MAKER_OPEN",
+        order_type="POST_ONLY",
+        qty_contracts=D("1.0"),
+        base_qty=D("1.0"),
+        price=D("90.0"),
+        ts_s=t0 + 1,
+    )
+    led.update_order_state(
+        "mk-risk-l",
+        status="FILLED",
+        filled_base_qty=D("1.0"),
+        fill_price=D("90.0"),
+        venue_order_id="V-RISK-L",
+        fee_usd=D("0"),
+        ts_s=t0 + 2,
+    )
+    led.register_order_intent(
+        client_order_id="hg-risk-s",
+        position_id="SOL-RISK-ANCHOR",
+        venue="OKX",
+        instrument_id="SOL-USDT-SWAP.OKX",
+        side="SELL",
+        role="HEDGE_OPEN",
+        order_type="IOC",
+        qty_contracts=D("10.0"),
+        base_qty=D("1.0"),
+        price=D("105.0"),
+        ts_s=t0 + 3,
+    )
+    led.update_order_state(
+        "hg-risk-s",
+        status="FILLED",
+        filled_base_qty=D("1.0"),
+        fill_price=D("105.0"),
+        venue_order_id="V-RISK-S",
+        fee_usd=D("0"),
+        ts_s=t0 + 4,
+    )
+    led.update_position_status(
+        "SOL-RISK-ANCHOR",
+        status="OPEN",
+        ts_s=t0 + 5,
+        long_base_qty=D("1.0"),
+        short_base_qty=D("1.0"),
+    )
+
+    # At mid_l=83.0, adv_l from stored entry_l=100 is 17.0% (>= 0.80 * 20% = 16% -> triggers Approaching alert),
+    # whereas from fill VWAP=90.0 it would only be 7.78% and miss the approaching warning.
+    # Meanwhile mid_l=83, mid_s=85 widens current basis above stored entry_basis_bps=50.0 cleanly for basis_headroom.
+    now_s = t0 + 3600
+    snap = {
+        "SOL": {
+            "HL": {"bid": 83.0, "ask": 83.0, "mid": 83.0, "fetched_ts": now_s},
+            "OKX": {"bid": 85.0, "ask": 85.0, "mid": 85.0, "fetched_ts": now_s},
+        }
+    }
+    guard_pct = float(
+        plan.risk.soft_margin_guard_pct if plan.risk.soft_margin_guard_pct > 0 else plan.risk.margin_guard_pct
+    )
+    basis_stop_bps = float(plan.risk.basis_stop_bps)
+    basis_now = (85.0 - 83.0) / 84.0 * 1e4
+
+    rep = build_daily_report_data(db_path, plan=plan, now_s=now_s, market_snapshot=snap)
+    op = rep["open_positions"][0]
+    assert op["mtm_price_pnl_usd"] == "13.0000"
+    assert rep["venue_used_notional_usd"]["HL"] == pytest.approx(90.0)
+    assert rep["venue_used_notional_usd"]["OKX"] == pytest.approx(105.0)
+    assert op["entry_basis_bps"] == pytest.approx(50.0)
+    assert op["basis_headroom_bps"] == pytest.approx(basis_stop_bps - (basis_now - 50.0))
+    assert op["margin_headroom_pct"] == pytest.approx(guard_pct - 17.0)
+    assert any("basis_stop headroom=" in w for w in op["warnings"])
+    assert any("headroom=3.00% (adv=17.00%)" in w for w in op["warnings"])
+
+    cfg = load_email_config(_enabled_env())
+    sender = RecordingSender(cfg)
+    notifier = CarryNotifier(
+        state_path=db_path,
+        config=cfg,
+        plan=plan,
+        sender=sender,
+        skip_existing_on_first_run=True,
+        market_snapshot_provider=lambda: snap,
+    )
+    res = notifier.poll_once(now_s=now_s)
+    assert res.emails_sent == 1
+    assert any("Approaching" in subj and "17.00%" in body for subj, body in sender.sent)
+    led.close()
+
+
+def test_permanent_550_and_bounded_450_partial_refusal_do_not_block_later_critical_alerts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    db_path = tmp_path / "bounded_partial.sqlite3"
+    led = CarryLedger(db_path, plan.fingerprint(), ledger_domain="paper")
+    led.record_event("hedge_fallback_unhedged", {"position_id": "P-1", "target": "1", "filled": "0.2"}, 1_800_000_000)
+    led.record_event("graceful_shutdown_timeout", {"elapsed_secs": 30, "blockers": ["P-1"]}, 1_800_000_001)
+
+    delivered_to_healthy: list[str] = []
+    send_attempts: list[list[str]] = []
+
+    class BoundedRefusalSmtp:
+        def __init__(self, host, port, timeout=None) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self):
+            pass
+
+        def has_extn(self, name):
+            return False
+
+        def login(self, user, password):
+            pass
+
+        def send_message(self, msg, from_addr=None, to_addrs=None):
+            addrs = list(to_addrs or ())
+            send_attempts.append(addrs)
+            subj = str(msg["Subject"])
+            # All-refused retry for only flaky450@example.invalid -> SMTPRecipientsRefused
+            if addrs == ["flaky450@example.invalid"]:
+                raise smtplib.SMTPRecipientsRefused({"flaky450@example.invalid": (450, b"4.2.1 try again later")})
+
+            refused: dict[str, tuple[int, bytes]] = {}
+            accepted: list[str] = []
+            for a in addrs:
+                if a == "bad550@example.invalid":
+                    refused[a] = (550, b"5.1.1 user unknown")
+                elif a == "flaky450@example.invalid" and "Graceful Shutdown" not in subj:
+                    refused[a] = (450, b"4.2.1 mailbox temporarily unavailable")
+                else:
+                    accepted.append(a)
+            if "ops1@example.invalid" in accepted:
+                delivered_to_healthy.append(subj)
+            if not accepted:
+                raise smtplib.SMTPRecipientsRefused(refused)
+            return refused
+
+    monkeypatch.setattr(smtplib, "SMTP", BoundedRefusalSmtp)
+    cfg = load_email_config(
+        _enabled_env(ALERT_EMAIL_TO="ops1@example.invalid, bad550@example.invalid, flaky450@example.invalid")
+    )
+    caplog.set_level("WARNING")
+    notifier = CarryNotifier(state_path=db_path, config=cfg, plan=plan, max_partial_retries=3)
+
+    # Attempt 1 on seq:1 -> ops1 receives seq:1, bad550 (5xx) is dropped immediately, only flaky450 (4xx) is queued.
+    res1 = notifier.poll_once(now_s=1_800_000_010)
+    assert res1.error is not None and "partial SMTP refusal" in res1.error
+    saved1 = json.loads(default_notifier_state_path(db_path).read_text())
+    assert saved1["last_seq"] == 0
+    assert saved1["pending_recipients"] == {"seq:1": ["flaky450@example.invalid"]}
+    assert "bad550@example.invalid" in caplog.text
+
+    # Retries 1 and 2 on flaky450 remain queued (max_partial_retries=3)
+    res2 = notifier.poll_once(now_s=1_800_000_030, respect_backoff=True)
+    assert res2.error is not None
+    assert json.loads(default_notifier_state_path(db_path).read_text())["pending_retry_counts"] == {"seq:1": 1}
+
+    res3 = notifier.poll_once(now_s=1_800_000_100, respect_backoff=True)
+    assert res3.error is not None
+    assert json.loads(default_notifier_state_path(db_path).read_text())["pending_retry_counts"] == {"seq:1": 2}
+
+    # Retry 3 hits max_partial_retries=3 -> drops flaky450 for seq:1, clears backoff, and immediately delivers seq:2!
+    res4 = notifier.poll_once(now_s=1_800_000_200, respect_backoff=True)
+    assert res4.error is None
+    assert notifier._consecutive_send_failures == 0
+    assert notifier._next_retry_ts == 0
+    saved4 = json.loads(default_notifier_state_path(db_path).read_text())
+    assert saved4["last_seq"] == 2
+    assert saved4["pending_recipients"] == {}
+    assert saved4["pending_retry_counts"] == {}
+    assert any("Graceful Shutdown Drain Timed Out" in s for s in delivered_to_healthy)
+
+    # Pure 550 partial refusal (healthy recipient accepts, only bad550 refused) advances immediately with zero retry.
+    led.record_event("halt:custom_test", {"reason": "pure_550_drop_check"}, 1_800_000_250)
+    cfg_two = load_email_config(_enabled_env(ALERT_EMAIL_TO="ops1@example.invalid, bad550@example.invalid"))
+    notifier_two = CarryNotifier(state_path=db_path, config=cfg_two, plan=plan, max_partial_retries=3)
+    before_attempts = len(send_attempts)
+    res5 = notifier_two.poll_once(now_s=1_800_000_260)
+    assert res5.error is None
+    assert res5.emails_sent == 1
+    assert len(send_attempts) - before_attempts == 1
+    saved5 = json.loads(default_notifier_state_path(db_path).read_text())
+    assert saved5["last_seq"] == 3
+    assert saved5["pending_recipients"] == {}
+    assert "placeholder-not-a-secret" not in caplog.text
     led.close()
