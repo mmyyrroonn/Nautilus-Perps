@@ -1078,7 +1078,7 @@ class PublicCarryFeed:
 
         elif leg.venue == "GATE":
             live_iv = leg.interval_h
-            q = urllib.parse.quote(leg.raw_symbol)
+            q = urllib.parse.quote(leg.raw_symbol, safe="")
             fh_resp = _validate_gate_public_list_resp(
                 self._request(
                     f"{self._gate_base}/funding_rate?contract={q}&limit=30",

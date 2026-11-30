@@ -1,6 +1,7 @@
 """Comprehensive unit, loopback WebSocket, paper E2E, and safety tests for Gate.io USDT-M."""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from decimal import Decimal
 import gzip
@@ -598,7 +599,7 @@ def test_gate_public_quote_feed_loopback_ws_subscribe_ping_retry_and_reconnect()
         # Failed subscribe retries automatically
         assert any(f.get("event") == "subscribe" and "ERR_USDT" in f.get("payload", []) for f in sub_frames[1:])
 
-        # Valid update + empty ask ignored + fallback time_ms
+        # Valid update + empty ask emits timestamped invalidation + fallback time_ms
         srv.send_json(
             {
                 "channel": "futures.book_ticker",
@@ -621,10 +622,11 @@ def test_gate_public_quote_feed_loopback_ws_subscribe_ping_retry_and_reconnect()
                 "result": {"s": "BTC_USDT", "b": "59607.0", "B": 5, "a": "59607.5", "A": 5},
             }
         )
-        _wait_until(lambda: ping_count[0] >= 1 and len(feed._quote_queue.queue) >= 2)
+        _wait_until(lambda: ping_count[0] >= 1 and len(feed._quote_queue.queue) >= 3)
         quotes = feed.drain_quotes()
         assert quotes == [
             ("BTC_USDT-PERP.GATE", 59606.3, 59606.4, 1700000000123 * 1_000_000),
+            ("BTC_USDT-PERP.GATE", 0.0, 0.0, 1700000000200 * 1_000_000),
             ("BTC_USDT-PERP.GATE", 59607.0, 59607.5, 1700000000456 * 1_000_000),
         ]
 
@@ -875,3 +877,359 @@ def test_gate_safety_boundary_refuses_live_and_readonly(tmp_path: Path, capsys: 
         assert rc == 2
         err_txt = capsys.readouterr().err
         assert "GATE" in err_txt and "paper" in err_txt
+
+
+def test_gate_empty_book_side_invalidates_strategy_and_blocks_paper_ioc_until_bbo_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-gate.toml")
+    now_s = 1_800_000_000
+    clock = [float(now_s + 2)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    led = CarryLedger(tmp_path / "empty_book.sqlite3", gate_plan.fingerprint(), ledger_domain="paper")
+    pub_feed = GatePublicQuoteFeed(ws_url="ws://127.0.0.1:9")
+    strat = _create_carry_strategy(gate_plan, led, mode="paper", gate_quote_feed=pub_feed)
+    monkeypatch.setattr(
+        type(strat),
+        "log",
+        property(lambda _s: SimpleNamespace(info=lambda _m: None, warning=lambda _m: None, error=lambda _m: None, debug=lambda _m: None)),
+    )
+    try:
+        iid = "BTC_USDT-PERP.GATE"
+        spec_gate = InstrumentSpec(iid, "GATE", size_increment=D("1"), contract_multiplier=D("0.0001"), price_increment=D("0.1"))
+        assert strat.paper_gateway is not None
+        strat.paper_gateway.register_spec(spec_gate)
+
+        # 1. Valid two-sided BBO 100/101 at T
+        pub_feed._handle_public_message(
+            json.dumps(
+                {
+                    "channel": "futures.book_ticker",
+                    "event": "update",
+                    "result": {"t": now_s * 1000, "s": "BTC_USDT", "b": "100", "B": 5, "a": "101", "A": 5},
+                }
+            )
+        )
+        strat._drain_external_events()
+        assert strat.live_quotes[iid] == (100.0, 101.0)
+        assert strat.paper_gateway.quotes[iid] == (D("100"), D("101"))
+
+        # 2. Out-of-order older invalidation (T - 1) must NOT evict newer valid quote
+        pub_feed._handle_public_message(
+            json.dumps(
+                {
+                    "channel": "futures.book_ticker",
+                    "event": "update",
+                    "result": {"t": (now_s - 1) * 1000, "s": "BTC_USDT", "b": "100", "B": 5, "a": "", "A": 0},
+                }
+            )
+        )
+        strat._drain_external_events()
+        assert strat.live_quotes[iid] == (100.0, 101.0)
+
+        # 3. Newer empty ask (T + 1) evicts quote from strategy AND PaperVenueGateway, blocking BUY IOC
+        pub_feed._handle_public_message(
+            json.dumps(
+                {
+                    "channel": "futures.book_ticker",
+                    "event": "update",
+                    "result": {"t": (now_s + 1) * 1000, "s": "BTC_USDT", "b": "100", "B": 5, "a": "", "A": 0},
+                }
+            )
+        )
+        strat._drain_external_events()
+        assert iid not in strat.live_quotes
+        assert iid not in strat.live_quote_ts
+        assert iid not in strat.live_mids
+        assert iid not in strat.live_mid_ts
+        assert iid not in strat.paper_gateway.quotes
+        assert iid not in strat.paper_gateway.mids
+
+        ack_blocked = strat.paper_gateway.submit_limit(
+            client_order_id="ioc-empty-ask",
+            venue="GATE",
+            instrument_id=iid,
+            side="BUY",
+            qty_contracts=D("1"),
+            price=D("101"),
+            post_only=False,
+            ioc=True,
+            reduce_only=False,
+        )
+        assert ack_blocked.status == "CANCELED"
+        assert ack_blocked.reason == "ioc_unfilled"
+        assert ack_blocked.filled_base_qty == D("0")
+
+        # 4. Older slow snapshot overlay (fetched at T) and older valid quote (T + 0.5) must NOT resurrect evicted quote
+        strat.snapshot = {
+            "BTC": {
+                "GATE": LegMarketInfo(
+                    venue="GATE", symbol="BTC", raw_symbol="BTC_USDT", instrument_id=iid,
+                    asset_class="CRYPTO", interval_h=8, next_settle_ts=now_s + 3600, r8_bps_h=0.0, r24_bps_h=0.0,
+                    current_rate_bps_h=0.0, mark_price=100.5, prev_1h_price=100.0, bid=100.0, ask=101.0,
+                    vol24_usd=1e6, vol1h_usd=1e5, fetched_ts=now_s,
+                )
+            }
+        }
+        strat._overlay_fresh_quotes(clock[0])
+        assert iid not in strat.live_mids
+        assert iid not in strat.paper_gateway.quotes
+
+        pub_feed._handle_public_message(
+            json.dumps(
+                {
+                    "channel": "futures.book_ticker",
+                    "event": "update",
+                    "result": {"t": int((now_s + 0.5) * 1000), "s": "BTC_USDT", "b": "100", "B": 5, "a": "101", "A": 5},
+                }
+            )
+        )
+        strat._drain_external_events()
+        assert iid not in strat.live_quotes
+        assert iid not in strat.paper_gateway.quotes
+
+        # 5. Newer valid two-sided BBO (T + 2) restores quoting and allows BUY IOC fill at 101.5
+        pub_feed._handle_public_message(
+            json.dumps(
+                {
+                    "channel": "futures.book_ticker",
+                    "event": "update",
+                    "result": {"t": (now_s + 2) * 1000, "s": "BTC_USDT", "b": "100.5", "B": 4, "a": "101.5", "A": 3},
+                }
+            )
+        )
+        strat._drain_external_events()
+        assert strat.live_quotes[iid] == (100.5, 101.5)
+        ack_ok = strat.paper_gateway.submit_limit(
+            client_order_id="ioc-restored",
+            venue="GATE",
+            instrument_id=iid,
+            side="BUY",
+            qty_contracts=D("1"),
+            price=D("102"),
+            post_only=False,
+            ioc=True,
+            reduce_only=False,
+        )
+        assert ack_ok.status == "FILLED" and ack_ok.avg_fill_price == D("101.5")
+
+        # 6. Zero bid size with non-empty price string also invalidates; _evict_quote clears PaperVenueGateway too
+        clock[0] = float(now_s + 4)
+        pub_feed._handle_public_message(
+            json.dumps(
+                {
+                    "channel": "futures.book_ticker",
+                    "event": "update",
+                    "result": {"t": (now_s + 3) * 1000, "s": "BTC_USDT", "b": "100.5", "B": 0, "a": "101.5", "A": 3},
+                }
+            )
+        )
+        strat._drain_external_events()
+        assert iid not in strat.live_quotes and iid not in strat.paper_gateway.quotes
+
+        strat._ingest_quote(iid, 100.5, 101.5, (now_s + 4) * 1_000_000_000)
+        assert iid in strat.paper_gateway.quotes
+        strat._evict_quote(iid)
+        assert iid not in strat.live_quotes and iid not in strat.paper_gateway.quotes
+    finally:
+        led.close()
+
+
+def test_gate_non_ascii_symbol_contracts_rest_encoding_and_ws() -> None:
+    now_s = 1_800_000_000
+    raw_sym = "牛逼_USDT"
+    expected_iid = "牛逼_USDT-PERP.GATE"
+    assert gate_instrument_id(raw_sym) == expected_iid
+    assert gate_raw_symbol(expected_iid) == raw_sym
+
+    contracts = [
+        {
+            "name": raw_sym,
+            "type": "direct",
+            "status": "trading",
+            "in_delisting": False,
+            "is_pre_market": False,
+            "enable_decimal": False,
+            "order_size_min": 1,
+            "quanto_multiplier": "10",
+            "order_price_round": "0.000001",
+            "funding_interval": 14400,
+            "funding_next_apply": now_s + 3600,
+            "funding_rate": "0.0002",
+            "position_size": "50000",
+            "contract_type": "",
+        }
+    ]
+    tickers = [
+        {
+            "contract": raw_sym,
+            "mark_price": "0.0011",
+            "highest_bid": "0.00109",
+            "lowest_ask": "0.00110",
+            "funding_rate": "0.0002",
+            "volume_24h_settle": "2000000",
+            "total_size": "100000",
+        }
+    ]
+    parsed_contracts = parse_gate_contracts(contracts)
+    assert raw_sym in parsed_contracts
+    assert parsed_contracts[raw_sym][0].instrument_id == expected_iid
+    parsed_legs = parse_gate_tickers(contracts, tickers, now_s=now_s)
+    assert parsed_legs["牛逼"].instrument_id == expected_iid
+    assert parsed_legs["牛逼"].oi_usd == pytest.approx(50000.0 * 10.0 * 0.0011)
+
+    requested_urls: list[str] = []
+
+    def fake_http(url: str, body: dict | None = None, *, headers: dict[str, str] | None = None):
+        requested_urls.append(url)
+        assert url.isascii()
+        if "hyperliquid" in url:
+            rt = (body or {}).get("type")
+            if rt == "metaAndAssetCtxs":
+                if (body or {}).get("dex") == "xyz":
+                    return [{"universe": []}, []]
+                return [
+                    {"universe": [{"name": "牛逼"}]},
+                    [{"markPx": "0.0011", "midPx": "0.0011", "funding": "0.00001", "dayNtlVlm": "2000000", "openInterest": "10000"}],
+                ]
+            if rt == "fundingHistory":
+                return [{"time": (now_s - HOUR) * 1000, "fundingRate": "0.00001"}]
+            if rt == "candleSnapshot":
+                return [
+                    {"t": (now_s - 7200) * 1000, "c": "0.00108", "v": "1000"},
+                    {"t": (now_s - 3600) * 1000, "c": "0.00110", "v": "2000"},
+                ]
+        if url.endswith("/contracts"):
+            return contracts
+        if url.endswith("/tickers"):
+            return tickers
+        if "/funding_rate?contract=%E7%89%9B%E9%80%BC_USDT" in url:
+            return [{"t": now_s - 3600, "r": "0.0002"}]
+        if "/candlesticks?contract=%E7%89%9B%E9%80%BC_USDT" in url:
+            return [
+                {"t": now_s - 7200, "o": "0.0010", "h": "0.0011", "l": "0.0010", "c": "0.00105", "v": 1000, "sum": "10500"},
+                {"t": now_s - 3600, "o": "0.00105", "h": "0.00112", "l": "0.00104", "c": "0.00110", "v": 2000, "sum": "22000"},
+            ]
+        raise AssertionError(f"unexpected URL: {url}")
+
+    feed = PublicCarryFeed(venues=("HL", "GATE"), http_get=fake_http)
+    snap = feed.poll_snapshot(now_s=now_s)
+    assert snap["牛逼"]["GATE"].r8_bps_h == pytest.approx(2.0 / 8.0)
+    assert snap["牛逼"]["GATE"].vol1h_usd == pytest.approx(22000.0)
+    assert any("%E7%89%9B%E9%80%BC_USDT" in u for u in requested_urls)
+
+    # Loopback WS preserves UTF-8 payload & delivers quotes for 牛逼_USDT-PERP.GATE
+    sub_frames: list[dict[str, Any]] = []
+
+    def on_msg(ws: Any, msg: str | bytes) -> Any:
+        obj = json.loads(msg)
+        if obj.get("channel") == "futures.book_ticker" and obj.get("event") == "subscribe":
+            sub_frames.append(obj)
+            return ws.send(
+                json.dumps(
+                    {
+                        "channel": "futures.book_ticker",
+                        "event": "subscribe",
+                        "payload": obj.get("payload", []),
+                        "result": {"status": "success"},
+                    },
+                    ensure_ascii=False,
+                )
+            )
+        return None
+
+    srv = _LoopbackWsServer(on_message=on_msg)
+    srv.start()
+    ws_feed = GatePublicQuoteFeed(ws_url=srv.url, ping_interval_secs=5.0, recv_timeout_secs=1.0)
+    try:
+        ws_feed.subscribe(expected_iid)
+        ws_feed.start()
+        _wait_until(lambda: len(sub_frames) >= 1)
+        assert sub_frames[0]["payload"] == [raw_sym]
+        srv.send_json(
+            {
+                "channel": "futures.book_ticker",
+                "event": "update",
+                "result": {"t": 1700000001000, "s": raw_sym, "b": "0.001092", "B": 4, "a": "0.001099", "A": 13},
+            }
+        )
+        _wait_until(lambda: len(ws_feed._quote_queue.queue) >= 1)
+        assert ws_feed.drain_quotes() == [(expected_iid, 0.001092, 0.001099, 1700000001000 * 1_000_000)]
+    finally:
+        ws_feed.stop(timeout=2.0)
+        srv.stop()
+
+
+def test_gate_public_quote_feed_stop_cancels_stalled_handshake_without_subscribing() -> None:
+    handshake_started = threading.Event()
+    release_handshake = threading.Event()
+    received_bytes: list[bytes] = []
+    srv_stop: asyncio.Event | None = None
+    srv_loop: asyncio.AbstractEventLoop | None = None
+    ready = threading.Event()
+    port_box = [0]
+
+    def run_stall_server() -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        nonlocal srv_stop, srv_loop
+        srv_loop = loop
+
+        async def _serve() -> None:
+            nonlocal srv_stop
+            srv_stop = asyncio.Event()
+
+            async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                try:
+                    await reader.read(4096)
+                    handshake_started.set()
+                    while not release_handshake.is_set() and not srv_stop.is_set():
+                        await asyncio.sleep(0.02)
+                    try:
+                        extra = await asyncio.wait_for(reader.read(4096), timeout=0.1)
+                        if extra:
+                            received_bytes.append(extra)
+                    except Exception:
+                        pass
+                finally:
+                    try:
+                        writer.close()
+                    except Exception:
+                        pass
+
+            srv = await asyncio.start_server(_handle, "127.0.0.1", 0)
+            port_box[0] = int(srv.sockets[0].getsockname()[1])
+            ready.set()
+            await srv_stop.wait()
+            srv.close()
+            await srv.wait_closed()
+
+        try:
+            loop.run_until_complete(_serve())
+        finally:
+            loop.close()
+
+    t = threading.Thread(target=run_stall_server, name="test-stall-ws", daemon=True)
+    t.start()
+    assert ready.wait(timeout=3.0)
+    feed = GatePublicQuoteFeed(ws_url=f"ws://127.0.0.1:{port_box[0]}")
+    try:
+        feed.subscribe("BTC_USDT-PERP.GATE")
+        feed.start()
+        assert handshake_started.wait(timeout=3.0)
+        t0 = time.monotonic()
+        feed.stop(timeout=1.0)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0
+        assert not feed.alive()
+        release_handshake.set()
+        time.sleep(0.15)
+        assert not any(b"subscribe" in chunk or b"BTC_USDT" in chunk for chunk in received_bytes)
+        assert not any("connected" in msg for _lvl, msg in feed.drain_logs())
+    finally:
+        release_handshake.set()
+        feed.stop(timeout=1.0)
+        if srv_loop is not None and not srv_loop.is_closed() and srv_stop is not None:
+            srv_loop.call_soon_threadsafe(srv_stop.set)
+        t.join(timeout=3.0)

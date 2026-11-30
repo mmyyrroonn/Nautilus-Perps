@@ -23,10 +23,14 @@ GATE_DECIMAL_HEADER = {"X-Gate-Size-Decimal": "1"}
 _GATE_RWA_CONTRACT_TYPES = frozenset({"stocks", "indices", "commodities", "forex", "metals"})
 
 
+def _has_invalid_gate_symbol_char(sym: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in "./:" for ch in sym)
+
+
 def gate_instrument_id(raw_symbol: str) -> str:
     """Convert raw Gate.io USDT-M contract symbol (e.g. 'BTC_USDT') to Carry instrument_id."""
     sym = str(raw_symbol or "").strip().upper()
-    if not sym or not sym.isascii() or any(ch.isspace() or ch in "./:" for ch in sym):
+    if not sym or _has_invalid_gate_symbol_char(sym):
         raise ValueError(f"invalid Gate symbol: {raw_symbol!r}")
     return f"{sym}-PERP.GATE"
 
@@ -38,7 +42,7 @@ def gate_raw_symbol(instrument_id: str) -> str:
     if not iid.endswith(suffix):
         raise ValueError(f"invalid Gate instrument_id: {instrument_id!r}")
     raw = iid[: -len(suffix)]
-    if not raw or not raw.isascii() or any(ch.isspace() or ch in "./:" for ch in raw):
+    if not raw or _has_invalid_gate_symbol_char(raw):
         raise ValueError(f"invalid Gate instrument_id: {instrument_id!r}")
     return raw
 
@@ -137,7 +141,7 @@ def parse_gate_contracts(payload: Any) -> dict[str, tuple[InstrumentSpec, dict[s
                 iv_secs = int(float(iv_raw))
                 if iv_secs > 0:
                     iv_h = max(1, round(iv_secs / 3600))
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 iv_h = 8
 
         nxt_raw = row.get("funding_next_apply")
@@ -344,7 +348,7 @@ class GatePublicQuoteFeed:
                 "event": event,
                 "payload": chunk,
             }
-            await ws.send(json.dumps(payload, separators=(",", ":")))
+            await ws.send(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
 
     def _handle_public_message(
         self,
@@ -424,29 +428,41 @@ class GatePublicQuoteFeed:
             if pending_subs is not None:
                 pending_subs.pop(raw_sym, None)
 
-            bid = _parse_optional_float(row.get("b"), nonneg=False)
-            ask = _parse_optional_float(row.get("a"), nonneg=False)
-            if bid is None or ask is None or bid <= 0.0 or ask < bid:
+            ts_ms_val: int | None = None
+            for cand_ts, scale in ((row.get("t"), 1), (msg_time_ms, 1), (msg_time_s, 1000)):
+                if cand_ts in (None, "") or isinstance(cand_ts, bool):
+                    continue
+                try:
+                    num = float(cand_ts) * scale
+                    if math.isfinite(num) and num > 0:
+                        ts_ms_val = int(num)
+                        break
+                except (TypeError, ValueError, OverflowError):
+                    continue
+            if ts_ms_val is None or ts_ms_val <= 0:
                 continue
 
-            ts_ms_val: int | None = None
-            raw_t = row.get("t")
-            if raw_t not in (None, "") and not isinstance(raw_t, bool):
-                try:
-                    ts_ms_val = int(float(raw_t))
-                except (TypeError, ValueError):
-                    ts_ms_val = None
-            if ts_ms_val is None and msg_time_ms not in (None, "") and not isinstance(msg_time_ms, bool):
-                try:
-                    ts_ms_val = int(float(msg_time_ms))
-                except (TypeError, ValueError):
-                    ts_ms_val = None
-            if ts_ms_val is None and msg_time_s not in (None, "") and not isinstance(msg_time_s, bool):
-                try:
-                    ts_ms_val = int(float(msg_time_s) * 1000)
-                except (TypeError, ValueError):
-                    ts_ms_val = None
-            if ts_ms_val is None or ts_ms_val <= 0:
+            bid = _parse_optional_float(row.get("b"), nonneg=False)
+            ask = _parse_optional_float(row.get("a"), nonneg=False)
+            bid_side_empty = False
+            if "B" in row:
+                bid_sz = _parse_optional_float(row.get("B"), nonneg=False)
+                bid_side_empty = bid_sz is None or bid_sz <= 0.0
+            ask_side_empty = False
+            if "A" in row:
+                ask_sz = _parse_optional_float(row.get("A"), nonneg=False)
+                ask_side_empty = ask_sz is None or ask_sz <= 0.0
+
+            if (
+                bid is None
+                or ask is None
+                or bid <= 0.0
+                or ask <= 0.0
+                or ask < bid
+                or bid_side_empty
+                or ask_side_empty
+            ):
+                self._enqueue_quote((iid, 0.0, 0.0, ts_ms_val * 1_000_000))
                 continue
             self._enqueue_quote((iid, bid, ask, ts_ms_val * 1_000_000))
         return False
@@ -464,128 +480,163 @@ class GatePublicQuoteFeed:
 
         attempt = 0
         while not stop_evt.is_set():
+            conn: Any = None
+            ws: Any = None
             try:
-                async with websockets.connect(
+                conn = websockets.connect(
                     self.ws_url,
                     ping_interval=None,
                     ping_timeout=None,
                     open_timeout=10.0,
                     close_timeout=3.0,
-                ) as ws:
-                    attempt = 0
-                    self._enqueue_log("INFO", f"[gate.ws.pub] connected ({self.environment})")
-                    active_subs: dict[str, str] = {}
-                    confirmed_subs: set[str] = set()
-                    pending_subs: dict[str, tuple[float, int]] = {}
-                    with self._lock:
-                        desired = dict(self._desired_subs)
-                    if desired:
-                        init_syms = sorted(desired.values())
-                        await self._send_sub_op(ws, "subscribe", init_syms)
-                        now_sub = time.monotonic()
-                        for sym in init_syms:
-                            confirmed_subs.discard(sym)
-                            pending_subs[sym] = (now_sub + self.sub_retry_backoffs[0], 1)
-                        active_subs = dict(desired)
+                )
+                connect_task = asyncio.create_task(conn.__aenter__())
+                connect_stop_task = asyncio.create_task(stop_evt.wait())
+                try:
+                    done, _ = await asyncio.wait(
+                        {connect_task, connect_stop_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if connect_stop_task in done or stop_evt.is_set():
+                        if not connect_task.done():
+                            connect_task.cancel()
+                            try:
+                                ws = await connect_task
+                            except BaseException:
+                                ws = None
+                        else:
+                            try:
+                                ws = connect_task.result()
+                            except BaseException:
+                                ws = None
+                        break
+                    ws = connect_task.result()
+                finally:
+                    if not connect_stop_task.done():
+                        connect_stop_task.cancel()
+                        try:
+                            await connect_stop_task
+                        except BaseException:
+                            pass
 
-                    last_ping_sent = time.monotonic()
-                    awaiting_pong = False
-                    pong_deadline = 0.0
-                    recv_task: asyncio.Task[Any] | None = None
-                    wake_task: asyncio.Task[Any] | None = None
-                    stop_task: asyncio.Task[Any] = asyncio.create_task(stop_evt.wait())
-                    try:
-                        while not stop_evt.is_set():
-                            now = time.monotonic()
-                            active_syms = set(active_subs.values())
-                            for sym in list(pending_subs):
-                                if sym not in active_syms or sym in confirmed_subs:
+                if stop_evt.is_set():
+                    break
+                attempt = 0
+                self._enqueue_log("INFO", f"[gate.ws.pub] connected ({self.environment})")
+                active_subs: dict[str, str] = {}
+                confirmed_subs: set[str] = set()
+                pending_subs: dict[str, tuple[float, int]] = {}
+                with self._lock:
+                    desired = dict(self._desired_subs)
+                if desired:
+                    if stop_evt.is_set():
+                        break
+                    init_syms = sorted(desired.values())
+                    await self._send_sub_op(ws, "subscribe", init_syms)
+                    now_sub = time.monotonic()
+                    for sym in init_syms:
+                        confirmed_subs.discard(sym)
+                        pending_subs[sym] = (now_sub + self.sub_retry_backoffs[0], 1)
+                    active_subs = dict(desired)
+
+                last_ping_sent = time.monotonic()
+                awaiting_pong = False
+                pong_deadline = 0.0
+                recv_task: asyncio.Task[Any] | None = None
+                wake_task: asyncio.Task[Any] | None = None
+                stop_task: asyncio.Task[Any] = asyncio.create_task(stop_evt.wait())
+                try:
+                    while not stop_evt.is_set():
+                        now = time.monotonic()
+                        active_syms = set(active_subs.values())
+                        for sym in list(pending_subs):
+                            if sym not in active_syms or sym in confirmed_subs:
+                                pending_subs.pop(sym, None)
+                        due_subs = sorted(sym for sym, (dl, _att) in pending_subs.items() if now >= dl)
+                        if due_subs:
+                            await self._send_sub_op(ws, "subscribe", due_subs)
+                            for sym in due_subs:
+                                _dl, prev_att = pending_subs[sym]
+                                backoff = self.sub_retry_backoffs[min(prev_att, len(self.sub_retry_backoffs) - 1)]
+                                pending_subs[sym] = (now + backoff, prev_att + 1)
+                            self._enqueue_log(
+                                "WARNING",
+                                f"[gate.ws.pub] retried unconfirmed book_ticker subscriptions count={len(due_subs)}",
+                            )
+
+                        if not awaiting_pong and (now - last_ping_sent) >= self.ping_interval_secs:
+                            ping_frame = json.dumps(
+                                {"time": int(time.time()), "channel": "futures.ping"},
+                                separators=(",", ":"),
+                            )
+                            await ws.send(ping_frame)
+                            last_ping_sent = now
+                            awaiting_pong = True
+                            pong_deadline = now + self.recv_timeout_secs
+                        next_ping_in = max(0.01, (last_ping_sent + self.ping_interval_secs) - time.monotonic())
+                        wait_timeout = (
+                            min(next_ping_in, max(0.01, pong_deadline - time.monotonic()))
+                            if awaiting_pong
+                            else next_ping_in
+                        )
+                        if pending_subs:
+                            next_sub_due = min(dl for dl, _ in pending_subs.values())
+                            wait_timeout = min(wait_timeout, max(0.01, next_sub_due - time.monotonic()))
+
+                        if recv_task is None:
+                            recv_task = asyncio.create_task(ws.recv())
+                        if wake_task is None:
+                            wake_task = asyncio.create_task(wake_evt.wait())
+
+                        done, _ = await asyncio.wait(
+                            {recv_task, wake_task, stop_task},
+                            timeout=wait_timeout,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+
+                        if stop_task in done or stop_evt.is_set():
+                            break
+
+                        if recv_task in done:
+                            raw_msg = recv_task.result()
+                            recv_task = None
+                            if self._handle_public_message(
+                                raw_msg,
+                                confirmed_subs=confirmed_subs,
+                                pending_subs=pending_subs,
+                            ):
+                                awaiting_pong = False
+
+                        if wake_task in done:
+                            wake_evt.clear()
+                            wake_task = None
+                            with self._lock:
+                                desired = dict(self._desired_subs)
+                            to_add = [desired[iid] for iid in sorted(set(desired) - set(active_subs))]
+                            to_del = [active_subs[iid] for iid in sorted(set(active_subs) - set(desired))]
+                            if to_add:
+                                await self._send_sub_op(ws, "subscribe", to_add)
+                                now_sub = time.monotonic()
+                                for sym in to_add:
+                                    confirmed_subs.discard(sym)
+                                    pending_subs[sym] = (now_sub + self.sub_retry_backoffs[0], 1)
+                            if to_del:
+                                await self._send_sub_op(ws, "unsubscribe", to_del)
+                                for sym in to_del:
+                                    confirmed_subs.discard(sym)
                                     pending_subs.pop(sym, None)
-                            due_subs = sorted(sym for sym, (dl, _att) in pending_subs.items() if now >= dl)
-                            if due_subs:
-                                await self._send_sub_op(ws, "subscribe", due_subs)
-                                for sym in due_subs:
-                                    _dl, prev_att = pending_subs[sym]
-                                    backoff = self.sub_retry_backoffs[min(prev_att, len(self.sub_retry_backoffs) - 1)]
-                                    pending_subs[sym] = (now + backoff, prev_att + 1)
-                                self._enqueue_log(
-                                    "WARNING",
-                                    f"[gate.ws.pub] retried unconfirmed book_ticker subscriptions count={len(due_subs)}",
-                                )
+                            active_subs = desired
 
-                            if not awaiting_pong and (now - last_ping_sent) >= self.ping_interval_secs:
-                                ping_frame = json.dumps(
-                                    {"time": int(time.time()), "channel": "futures.ping"},
-                                    separators=(",", ":"),
-                                )
-                                await ws.send(ping_frame)
-                                last_ping_sent = now
-                                awaiting_pong = True
-                                pong_deadline = now + self.recv_timeout_secs
-                            next_ping_in = max(0.01, (last_ping_sent + self.ping_interval_secs) - time.monotonic())
-                            wait_timeout = (
-                                min(next_ping_in, max(0.01, pong_deadline - time.monotonic()))
-                                if awaiting_pong
-                                else next_ping_in
-                            )
-                            if pending_subs:
-                                next_sub_due = min(dl for dl, _ in pending_subs.values())
-                                wait_timeout = min(wait_timeout, max(0.01, next_sub_due - time.monotonic()))
-
-                            if recv_task is None:
-                                recv_task = asyncio.create_task(ws.recv())
-                            if wake_task is None:
-                                wake_task = asyncio.create_task(wake_evt.wait())
-
-                            done, _ = await asyncio.wait(
-                                {recv_task, wake_task, stop_task},
-                                timeout=wait_timeout,
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
-
-                            if stop_task in done or stop_evt.is_set():
-                                break
-
-                            if recv_task in done:
-                                raw_msg = recv_task.result()
-                                recv_task = None
-                                if self._handle_public_message(
-                                    raw_msg,
-                                    confirmed_subs=confirmed_subs,
-                                    pending_subs=pending_subs,
-                                ):
-                                    awaiting_pong = False
-
-                            if wake_task in done:
-                                wake_evt.clear()
-                                wake_task = None
-                                with self._lock:
-                                    desired = dict(self._desired_subs)
-                                to_add = [desired[iid] for iid in sorted(set(desired) - set(active_subs))]
-                                to_del = [active_subs[iid] for iid in sorted(set(active_subs) - set(desired))]
-                                if to_add:
-                                    await self._send_sub_op(ws, "subscribe", to_add)
-                                    now_sub = time.monotonic()
-                                    for sym in to_add:
-                                        confirmed_subs.discard(sym)
-                                        pending_subs[sym] = (now_sub + self.sub_retry_backoffs[0], 1)
-                                if to_del:
-                                    await self._send_sub_op(ws, "unsubscribe", to_del)
-                                    for sym in to_del:
-                                        confirmed_subs.discard(sym)
-                                        pending_subs.pop(sym, None)
-                                active_subs = desired
-
-                            if awaiting_pong and time.monotonic() >= pong_deadline:
-                                raise TimeoutError("public ws pong timeout")
-                    finally:
-                        for task in (recv_task, wake_task, stop_task):
-                            if task is not None and not task.done():
-                                task.cancel()
-                                try:
-                                    await task
-                                except BaseException:
-                                    pass
+                        if awaiting_pong and time.monotonic() >= pong_deadline:
+                            raise TimeoutError("public ws pong timeout")
+                finally:
+                    for task in (recv_task, wake_task, stop_task):
+                        if task is not None and not task.done():
+                            task.cancel()
+                            try:
+                                await task
+                            except BaseException:
+                                pass
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -601,3 +652,9 @@ class GatePublicQuoteFeed:
                     await asyncio.wait_for(stop_evt.wait(), timeout=delay)
                 except asyncio.TimeoutError:
                     pass
+            finally:
+                if ws is not None and conn is not None:
+                    try:
+                        await conn.__aexit__(None, None, None)
+                    except BaseException:
+                        pass

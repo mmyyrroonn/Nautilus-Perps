@@ -71,20 +71,32 @@ class PaperVenueGateway:
         self.specs: dict[str, InstrumentSpec] = {}
         self.mids: dict[str, Decimal] = {}
         self.quotes: dict[str, tuple[Decimal, Decimal]] = {}
+        self._evicted_quotes: set[str] = set()
 
     def register_spec(self, spec: InstrumentSpec, mid: Decimal | None = None) -> None:
         self.specs[spec.instrument_id] = spec
         if mid is not None:
             self.mids[spec.instrument_id] = mid
 
+    def evict_quote(self, instrument_id: str) -> None:
+        self.quotes.pop(instrument_id, None)
+        self.mids.pop(instrument_id, None)
+        self._evicted_quotes.add(instrument_id)
+
     def seed_quote(self, instrument_id: str, bid: Decimal, ask: Decimal) -> None:
-        if instrument_id not in self.quotes and bid > 0 and ask >= bid:
+        if (
+            instrument_id not in self.quotes
+            and instrument_id not in self._evicted_quotes
+            and bid > 0
+            and ask >= bid
+        ):
             self.quotes[instrument_id] = (bid, ask)
             self.mids.setdefault(instrument_id, Decimal("0.5") * (bid + ask))
 
     def update_quote(self, instrument_id: str, bid: Decimal, ask: Decimal) -> list[str]:
         if bid <= 0 or ask < bid:
             return []
+        self._evicted_quotes.discard(instrument_id)
         self.quotes[instrument_id] = (bid, ask)
         self.mids[instrument_id] = Decimal("0.5") * (bid + ask)
         if not self.use_realistic_bbo:
@@ -138,6 +150,13 @@ class PaperVenueGateway:
         vid = f"PAPER-{uuid.uuid4().hex[:10]}"
         if ioc:
             if self.use_realistic_bbo:
+                if instrument_id in self._evicted_quotes:
+                    self.orders[client_order_id] = {
+                        "venue_order_id": vid, "instrument_id": instrument_id, "side": side, "post_only": False,
+                        "base_qty": base_qty, "filled_base_qty": Decimal("0"), "price": price,
+                        "avg_fill_price": None, "status": "CANCELED",
+                    }
+                    return OrderAck(client_order_id, vid, "CANCELED", Decimal("0"), None, reason="ioc_unfilled")
                 mid_fb = self.mids.get(instrument_id, price)
                 bid, ask = self.quotes.get(instrument_id, (mid_fb, mid_fb))
                 can_fill = (price >= ask and ask > 0) if side == "BUY" else (price <= bid and bid > 0)
