@@ -32,6 +32,7 @@ from src.carry.notifier import (
     load_email_config,
     main as notifier_cli_main,
     render_daily_report_email,
+    render_risk_alert_email,
     sanitize_error,
 )
 from src.carry.recorder import CarryRecorder
@@ -264,7 +265,7 @@ def test_idempotent_seq_cursor_across_restarts_and_mid_batch_failure(tmp_path: P
     res3 = notifier3.poll_once(now_s=t0 + 3625)
     assert res3.emails_sent == 1
     assert res3.error is not None
-    assert "Unhedged Exposure" in sender3.sent[0][0]
+    assert "单腿未对冲敞口" in sender3.sent[0][0]
 
     # Retry on new instance after restart: sends ONLY the failed CLOSED email, no duplicate Unhedged!
     sender4 = RecordingSender(cfg)
@@ -272,7 +273,7 @@ def test_idempotent_seq_cursor_across_restarts_and_mid_batch_failure(tmp_path: P
     res4 = notifier4.poll_once(now_s=t0 + 3630)
     assert res4.error is None
     assert res4.emails_sent == 1
-    assert "CLOSED SOL HL->OKX" in sender4.sent[0][0]
+    assert "平仓通知 SOL HL->OKX" in sender4.sent[0][0]
     led.close()
 
 
@@ -345,15 +346,15 @@ def test_open_closed_and_zero_fill_abort_emails_via_controller(tmp_path: Path) -
     res_open = notifier.poll_once(now_s=t0 + 200)
     assert res_open.emails_sent == 1
     subj_open, body_open = sender.sent[0]
-    assert subj_open == "[carry] OPEN SOL HL->OKX"
+    assert subj_open == "[carry] 开仓通知 SOL HL->OKX"
     assert "99.980000" in body_open
     assert "100.220000" in body_open
-    assert "Locked Entry Basis: +23.98 bps" in body_open
-    assert "Signal Expected: +17.98 bps" in body_open
+    assert "锁定入场基差：+23.98 bps" in body_open
+    assert "信号预期：+17.98 bps" in body_open
     assert "c8=+1.500" in body_open
     assert "c24=+1.300" in body_open
-    assert "live_carry=+2.000" in body_open
-    assert "Est. Fee Payback: 10.5h" in body_open
+    assert "实时资费差=+2.000" in body_open
+    assert "预计手续费回本：10.5h" in body_open
 
     # Settle funding and close SOL position
     led.record_funding_settlement(
@@ -369,10 +370,10 @@ def test_open_closed_and_zero_fill_abort_emails_via_controller(tmp_path: Path) -
     res_close = notifier.poll_once(now_s=t0 + 7210)
     assert res_close.emails_sent == 1
     subj_close, body_close = sender.sent[1]
-    assert subj_close.startswith("[carry] CLOSED SOL HL->OKX")
+    assert subj_close.startswith("[carry] 平仓通知 SOL HL->OKX")
     assert "carry_decay" in subj_close and "carry_decay" in body_close
-    assert "Hold Duration: 2.00h" in body_close
-    assert "price_pnl_usd" in body_close and "funding_pnl_usd" in body_close and "fee_usd" in body_close and "net_pnl_usd" in body_close
+    assert "持仓时长：2.00h" in body_close
+    assert "价差盈亏" in body_close and "资金费盈亏" in body_close and "手续费" in body_close and "净盈亏" in body_close
     assert "DOGE-ABORT" not in body_close
     led.close()
 
@@ -427,20 +428,20 @@ def test_risk_alerts_and_anti_storm_throttling(tmp_path: Path) -> None:
     assert res.throttled >= 1
     assert res.emails_sent == 8  # 7 distinct alerts + 1 OPEN email for ETH-WARN
     subjects = "\n".join(s for s, _ in sender.sent)
-    assert "Slow Poll Failing (3 consecutive errors)" in subjects
-    assert "BITGET Metadata Stale" in subjects
-    assert "Manual Takeover Required (P-MT)" in subjects
-    assert "Unhedged Exposure" in subjects
-    assert "soft_margin_guard triggered for SOL (SOL-SMG)" in subjects
-    assert "HALTED_RECONCILE: fingerprint_mismatch" in subjects
-    assert "Approaching soft_margin_guard" in subjects
+    assert "[告警][高危] 慢轮询连续失败（已连续 3 次错误）" in subjects
+    assert "[告警][高危] BITGET 合约元数据过期 — 已暂停新开仓" in subjects
+    assert "[告警][严重] 需人工接管平仓 (P-MT)" in subjects
+    assert "[告警][高危] 单腿未对冲敞口" in subjects
+    assert "[告警][高危] SOL (SOL-SMG) 触发软保证金保护 (soft_margin_guard)" in subjects
+    assert "[告警][严重] 对账异常停机 (HALTED_RECONCILE): fingerprint_mismatch" in subjects
+    assert "[告警][高危] ETH (ETH-WARN) 接近软保证金保护 (soft_margin_guard)" in subjects
 
     # Re-polling within cooldown produces 0 emails; after cooldown elapses (>1800s), repeated event alerts again
     assert notifier.poll_once(now_s=t0 + 100).emails_sent == 0
     led.record_event("slow_poll_failed", {"consecutive_failures": 5, "error": "still down"}, t0 + 1900)
     res_after = notifier.poll_once(now_s=t0 + 1905)
     assert res_after.emails_sent >= 1
-    assert any("5 consecutive errors" in s for s, _ in sender.sent)
+    assert any("已连续 5 次错误" in s for s, _ in sender.sent)
     led.close()
 
 
@@ -509,13 +510,13 @@ def test_daily_report_content_schedule_and_equity_rebalance_hints(tmp_path: Path
     # First check placeholder when equity_snapshots table does NOT exist
     rep_no_eq = build_daily_report_data(db_path, plan=plan_with_rec, now_s=day1_midnight_05)
     subj_0, body_0 = render_daily_report_email(rep_no_eq)
-    assert "Daily Report 2026-11-29" in subj_0
-    assert "Yesterday +1.0500 USD" in subj_0
-    assert "Cum +0.5500 USD" in subj_0
-    assert "Open 1" in subj_0
+    assert "每日播报 2026-11-29" in subj_0
+    assert "昨日 +1.0500 USD" in subj_0
+    assert "累计 +0.5500 USD" in subj_0
+    assert "在持 1" in subj_0
     assert "HL->OKX" in body_0 and "50.0%" in body_0  # 1 win / 2 non-aborted closed
-    assert "pending #182 equity_snapshots" in body_0
-    assert "[WARN] SOL (SOL-OPEN-RISK)" in body_0
+    assert "待接入 #182 equity_snapshots" in body_0
+    assert "[预警] SOL (SOL-OPEN-RISK)" in body_0
     assert "soft_margin_guard" in body_0 and "carry_inversion" in body_0
 
     # Add #182-style equity_snapshots table to test rebalance hint integration
@@ -535,15 +536,15 @@ def test_daily_report_content_schedule_and_equity_rebalance_hints(tmp_path: Path
 
     res_at = notifier.poll_once(now_s=day1_midnight_05)
     assert res_at.daily_report_sent is True
-    daily_msgs = [m for m in sender.sent if "Daily Report" in m[0]]
+    daily_msgs = [m for m in sender.sent if "每日播报" in m[0]]
     assert len(daily_msgs) == 1
-    assert "[REBALANCE] Rebalance hint: OKX tight" in daily_msgs[0][1]
-    assert "from idle HL" in daily_msgs[0][1]
+    assert "[调仓] 调仓建议：OKX 保证金偏紧" in daily_msgs[0][1]
+    assert "从闲置的 HL" in daily_msgs[0][1]
 
     # Restarting same UTC day must NOT resend daily report
     notifier_restart = CarryNotifier(state_path=db_path, config=cfg, plan=plan_with_rec, sender=sender, skip_existing_on_first_run=True)
     assert notifier_restart.poll_once(now_s=day1_midnight_05 + 120).daily_report_sent is False
-    assert len([m for m in sender.sent if "Daily Report" in m[0]]) == 1
+    assert len([m for m in sender.sent if "每日播报" in m[0]]) == 1
     led.close()
 
 
@@ -702,7 +703,7 @@ def test_send_test_email_cli_and_run_node_daemon_lifecycle(
     rc2 = notifier_cli_main(["--state", str(tmp_path / "x.sqlite3"), "--send-test-email"])
     assert rc2 == 0
     assert len(sent_msgs) == 2
-    assert "Test Email" in sent_msgs[0][0]
+    assert "测试邮件" in sent_msgs[0][0]
 
     # 3. Auth failure redacts password on stderr and returns 1
     class FailSmtp(OkSmtp):
@@ -853,7 +854,7 @@ def test_strategy_slow_poll_stale_meta_events_and_notifier_cli_once_daily(
     assert once_out["emails_sent"] == 2  # slow_poll_failed (#3) + venue_metadata_stale
     assert notifier_cli_main(["--state", str(db_path), "--send-daily-report"]) == 0
     assert "Daily report sent" in capsys.readouterr().out
-    assert any("Daily Report" in s for s, _ in sent_cli)
+    assert any("每日播报" in s for s, _ in sent_cli)
     led.close()
 
 
@@ -883,7 +884,7 @@ def test_shutdown_stop_performs_bounded_final_flush_and_preserves_pending_on_tim
     assert elapsed < 2.0
     assert len(sender.sent) == 2
     assert any("HALTED_RECONCILE" in s for s, _ in sender.sent)
-    assert any("Graceful Shutdown Drain Timed Out" in s for s, _ in sender.sent)
+    assert any("优雅停机排空超时" in s for s, _ in sender.sent)
     assert all(c["timeout_secs"] is not None and c["timeout_secs"] <= 2.0 for c in sender.send_calls)
     assert json.loads(default_notifier_state_path(db_path).read_text())["last_seq"] == 2
 
@@ -1187,7 +1188,7 @@ def test_stale_per_leg_quotes_rejected_in_alerts_and_daily_mtm(tmp_path: Path) -
     )
     res = notifier.poll_once(now_s=now_s)
     assert res.emails_sent == 0
-    assert not any("Approaching" in s for s, _ in sender.sent)
+    assert not any("接近" in s for s, _ in sender.sent)
 
     rep = build_daily_report_data(db_path, plan=plan, now_s=now_s, market_snapshot=stale_snap)
     op = rep["open_positions"][0]
@@ -1324,8 +1325,8 @@ def test_risk_headroom_and_approaching_alert_match_strategy_stored_entry_while_m
     assert op["entry_basis_bps"] == pytest.approx(50.0)
     assert op["basis_headroom_bps"] == pytest.approx(basis_stop_bps - (basis_now - 50.0))
     assert op["margin_headroom_pct"] == pytest.approx(guard_pct - 17.0)
-    assert any("basis_stop headroom=" in w for w in op["warnings"])
-    assert any("headroom=3.00% (adv=17.00%)" in w for w in op["warnings"])
+    assert any("基差止损 (basis_stop) 剩余空间=" in w for w in op["warnings"])
+    assert any("剩余空间=3.00%（不利波动=17.00%）" in w for w in op["warnings"])
 
     cfg = load_email_config(_enabled_env())
     sender = RecordingSender(cfg)
@@ -1339,7 +1340,7 @@ def test_risk_headroom_and_approaching_alert_match_strategy_stored_entry_while_m
     )
     res = notifier.poll_once(now_s=now_s)
     assert res.emails_sent == 1
-    assert any("Approaching" in subj and "17.00%" in body for subj, body in sender.sent)
+    assert any("接近" in subj and "17.00%" in body for subj, body in sender.sent)
     led.close()
 
 
@@ -1387,7 +1388,7 @@ def test_permanent_550_and_bounded_450_partial_refusal_do_not_block_later_critic
             for a in addrs:
                 if a == "bad550@example.invalid":
                     refused[a] = (550, b"5.1.1 user unknown")
-                elif a == "flaky450@example.invalid" and "Graceful Shutdown" not in subj:
+                elif a == "flaky450@example.invalid" and "优雅停机排空超时" not in subj:
                     refused[a] = (450, b"4.2.1 mailbox temporarily unavailable")
                 else:
                     accepted.append(a)
@@ -1430,7 +1431,7 @@ def test_permanent_550_and_bounded_450_partial_refusal_do_not_block_later_critic
     assert saved4["last_seq"] == 2
     assert saved4["pending_recipients"] == {}
     assert saved4["pending_retry_counts"] == {}
-    assert any("Graceful Shutdown Drain Timed Out" in s for s in delivered_to_healthy)
+    assert any("优雅停机排空超时" in s for s in delivered_to_healthy)
 
     # Pure 550 partial refusal (healthy recipient accepts, only bad550 refused) advances immediately with zero retry.
     led.record_event("halt:custom_test", {"reason": "pure_550_drop_check"}, 1_800_000_250)
@@ -1512,3 +1513,80 @@ def test_latest_snapshot_pointer_fast_path_and_stale_day_skip(
     gz_old.write_bytes(b"corrupt-should-never-open")
     assert _load_latest_recorded_market_snapshot(rec_dir, now_s=now_s, max_age_secs=300) == {}
     assert gzip_calls == []
+
+
+def test_chinese_email_utf8_wire_encoding_and_alert_rendering(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured_msgs: list[Any] = []
+
+    class CaptureSmtp:
+        def __init__(self, host, port, timeout=None) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def ehlo(self):
+            pass
+
+        def has_extn(self, name):
+            return False
+
+        def login(self, user, password):
+            pass
+
+        def send_message(self, msg, from_addr=None, to_addrs=None):
+            captured_msgs.append(msg)
+            return {}
+
+    monkeypatch.setattr(smtplib, "SMTP", CaptureSmtp)
+    cfg = load_email_config(_enabled_env())
+    sender = SmtpEmailSender(cfg)
+    assert sender.build_subject("") == "[carry] 通知"
+
+    cn_subject = "[告警][严重] 对账异常停机"
+    cn_body = "风险告警 [严重]：对账异常停机\n详情：余额不匹配，请立即核查"
+    sender.send(cn_subject, cn_body)
+
+    assert len(captured_msgs) == 1
+    msg = captured_msgs[0]
+    assert msg.as_bytes().isascii() is True
+    assert msg["Content-Transfer-Encoding"] == "base64"
+    assert msg.get_content_charset() == "utf-8"
+    assert str(msg["Subject"]) == f"[carry] {cn_subject}"
+    assert msg.get_content().rstrip("\n") == cn_body
+
+    secret_tok = "dummy-alert-secret-999"
+    subj_crit, body_crit = render_risk_alert_email(
+        severity="CRITICAL",
+        alert_type="HALTED_KILL",
+        title="触发日内亏损熔断",
+        ts_s=1_800_000_000,
+        details=f"触发熔断，详情包含 api_key={secret_tok} 需脱敏",
+        halts={},
+        open_positions_count=2,
+        seq=42,
+        action_hint="请人工核查未平仓持仓",
+    )
+    assert subj_crit == "[告警][严重] 触发日内亏损熔断"
+    assert "风险告警 [严重]：触发日内亏损熔断" in body_crit
+    assert "告警类型：风控熔断停机 (HALTED_KILL)" in body_crit
+    assert "活跃持仓=2 | 活跃停机标记=无" in body_crit
+    assert "建议操作：请人工核查未平仓持仓" in body_crit
+    assert secret_tok not in body_crit
+    assert "[redacted]" in body_crit
+
+    subj_high, body_high = render_risk_alert_email(
+        severity="HIGH",
+        alert_type="slow_poll_failed",
+        title="慢轮询异常",
+        ts_s=1_800_000_010,
+        details="连续超时",
+        halts={"HALTED_KILL": "daily_loss"},
+        open_positions_count=1,
+    )
+    assert subj_high == "[告警][高危] 慢轮询异常"
+    assert "告警类型：慢轮询连续失败 (slow_poll_failed)" in body_high
+    assert "活跃停机标记=HALTED_KILL=daily_loss" in body_high
