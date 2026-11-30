@@ -8,8 +8,9 @@ from typing import Mapping, Protocol
 import uuid
 
 from .config import CarryPolicy, CarryRiskPolicy, CarryRuntimePolicy, DEX_VENUES
+from .funding_feed import LegMarketInfo
 from .ledger import CarryLedger, close_reason_priority, is_risk_close_reason, is_sliced_risk_close_reason
-from .signal import EntryCandidate, InstrumentSpec, align_leg_quantities
+from .signal import EntryCandidate, InstrumentSpec, align_leg_quantities, check_entry_oi_gates
 
 
 @dataclass(frozen=True)
@@ -996,6 +997,9 @@ class CarryExecutionController:
             return None, "missing_instrument_spec"
         if spec_l.close_only or spec_s.close_only:
             return None, "close_only_contract"
+        oi_gate_err = check_entry_oi_gates(candidate.long_leg, candidate.short_leg, self.policy)
+        if oi_gate_err is not None:
+            return None, oi_gate_err
 
         mid = Decimal(str(0.5 * (candidate.long_leg.mid + candidate.short_leg.mid)))
         aligned_full, err = align_leg_quantities(
@@ -1873,6 +1877,7 @@ class CarryExecutionController:
         mids: Mapping[str, float],
         now_s: int,
         only_position_id: str | None = None,
+        snapshot: Mapping[str, Mapping[str, LegMarketInfo]] | None = None,
     ) -> list[str]:
         """Submit the next $50 slice for OPENING or CLOSING positions that have no in-flight orders."""
         if self._stopping or self.ledger.is_reconcile_halted()[0]:
@@ -1951,6 +1956,28 @@ class CarryExecutionController:
                         self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)
                         self._slice_attempts.pop(pid, None)
                     continue
+                if snapshot is not None:
+                    sym_snap = snapshot.get(str(pos["symbol"]), {})
+                    oi_gate_err = check_entry_oi_gates(
+                        sym_snap.get(str(pos["long_venue"])),
+                        sym_snap.get(str(pos["short_venue"])),
+                        self.policy,
+                    )
+                    if oi_gate_err is not None:
+                        if cur_l <= Decimal("0") and cur_s <= Decimal("0"):
+                            self.ledger.update_position_status(
+                                pid,
+                                status="CLOSED",
+                                ts_s=now_s,
+                                long_base_qty=Decimal("0"),
+                                short_base_qty=Decimal("0"),
+                                close_reason=f"entry_aborted:{oi_gate_err}",
+                            )
+                            self._slice_attempts.pop(pid, None)
+                        elif cur_l > Decimal("0") and cur_s > Decimal("0") and not self._is_position_imbalanced(pos, spec_l, spec_s):
+                            self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)
+                            self._slice_attempts.pop(pid, None)
+                        continue
                 rem = Decimal(str(pos["target_base_qty"])) - min(cur_l, cur_s)
                 if rem <= Decimal("0"):
                     self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)

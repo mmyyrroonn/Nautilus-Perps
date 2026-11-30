@@ -77,25 +77,28 @@ class CarryRecorder:
             if len(vmap) < 2:
                 continue
             for venue, leg in sorted(vmap.items()):
-                legs.append(
-                    {
-                        "s": sym,
-                        "v": venue,
-                        "ac": leg.asset_class,
-                        "iid": leg.instrument_id,
-                        "ih": leg.interval_h,
-                        "ns": leg.next_settle_ts,
-                        "r8": leg.r8_bps_h,
-                        "r24": leg.r24_bps_h,
-                        "cr": leg.current_rate_bps_h,
-                        "mp": leg.mark_price,
-                        "b": leg.bid,
-                        "a": leg.ask,
-                        "v24": leg.vol24_usd,
-                        "v1": leg.vol1h_usd,
-                        "oi": leg.oi_usd,
-                    }
-                )
+                leg_row: dict[str, Any] = {
+                    "s": sym,
+                    "v": venue,
+                    "ac": leg.asset_class,
+                    "iid": leg.instrument_id,
+                    "ih": leg.interval_h,
+                    "ns": leg.next_settle_ts,
+                    "r8": leg.r8_bps_h,
+                    "r24": leg.r24_bps_h,
+                    "cr": leg.current_rate_bps_h,
+                    "mp": leg.mark_price,
+                    "b": leg.bid,
+                    "a": leg.ask,
+                    "v24": leg.vol24_usd,
+                    "v1": leg.vol1h_usd,
+                    "oi": leg.oi_usd,
+                }
+                if leg.at_oi_cap:
+                    leg_row["oi_cap"] = True
+                if leg.oi_cap_unknown:
+                    leg_row["oi_cap_unk"] = True
+                legs.append(leg_row)
         cands = [
             {
                 "s": c.symbol,

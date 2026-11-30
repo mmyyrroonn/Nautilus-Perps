@@ -4,13 +4,13 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 import inspect
 import json
 import math
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Callable, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Collection, Mapping
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -97,6 +97,22 @@ def _opt_nonneg_float(val: Any) -> float | None:
     return 0.0 if v == 0.0 else v
 
 
+def _opt_nonneg_decimal(val: Any) -> Decimal | None:
+    if val is None or isinstance(val, bool) or not isinstance(val, (str, int, float, Decimal)):
+        return None
+    if isinstance(val, str):
+        val = val.strip()
+        if not val:
+            return None
+    try:
+        dec = val if isinstance(val, Decimal) else Decimal(str(val))
+    except InvalidOperation:
+        return None
+    if not dec.is_finite() or dec < 0:
+        return None
+    return Decimal("0") if dec == 0 else dec
+
+
 def _parse_okx_funding_row(row: Any) -> tuple[float | None, int | None, int | None]:
     """Extract (raw_funding_rate, interval_h, next_settle_ts) from an OKX funding-rate item."""
     if not isinstance(row, dict):
@@ -146,6 +162,8 @@ class LegMarketInfo:
     fetched_ts: int
     market_id: int | None = None
     oi_usd: float | None = None
+    at_oi_cap: bool = False
+    oi_cap_unknown: bool = False
 
     @property
     def mid(self) -> float:
@@ -172,14 +190,44 @@ def next_hourly_settle_ts(now_s: int, interval_h: int) -> int:
     return ((int(now_s) // step) + 1) * step
 
 
+def parse_hl_oi_cap_symbols(payload: Any, *, is_xyz: bool = False) -> frozenset[str] | None:
+    """Parse HL perpsAtOpenInterestCap list into uppercase symbols, or None if malformed."""
+    if not isinstance(payload, list):
+        return None
+    out: set[str] = set()
+    for coin in payload:
+        if not isinstance(coin, str):
+            return None
+        c = coin.strip()
+        if not c or any(ch.isspace() for ch in c):
+            return None
+        if ":" in c:
+            prefix, rest = c.split(":", 1)
+            if is_xyz and prefix.lower() == "xyz" and rest:
+                out.add(rest.upper())
+            continue
+        out.add(c.upper())
+    return frozenset(out)
+
+
 def parse_hl_meta_and_ctxs(
-    payload: Any, *, is_xyz: bool = False, now_s: int = 0
+    payload: Any,
+    *,
+    is_xyz: bool = False,
+    now_s: int = 0,
+    oi_cap_coins: Collection[str] | None = None,
+    oi_cap_unknown: bool = False,
 ) -> dict[str, LegMarketInfo]:
     """Normalize HL metaAndAssetCtxs response (sign: + = longs pay shorts)."""
     if not isinstance(payload, list) or len(payload) < 2:
         return {}
     universe = payload[0].get("universe", [])
     ctxs = payload[1]
+    capped_syms = (
+        parse_hl_oi_cap_symbols(list(oi_cap_coins), is_xyz=is_xyz) or frozenset()
+        if oi_cap_coins is not None
+        else frozenset()
+    )
     out: dict[str, LegMarketInfo] = {}
     nxt = next_hourly_settle_ts(now_s, 1) if now_s > 0 else 0
     for meta, ctx in zip(universe, ctxs):
@@ -220,6 +268,8 @@ def parse_hl_meta_and_ctxs(
             vol1h_usd=None,
             fetched_ts=now_s,
             oi_usd=oi_usd,
+            at_oi_cap=(sym in capped_syms),
+            oi_cap_unknown=bool(oi_cap_unknown),
         )
     return out
 
@@ -251,6 +301,13 @@ def parse_lighter_snapshots(
         # Lighter open_interest_usd is two-sided (long + short = 2x notional); derive one-sided USD OI from open_interest * mark.
         oi_base = _opt_nonneg_float(d.get("open_interest"))
         oi_usd = _opt_nonneg_float(oi_base * mark) if oi_base is not None else None
+        # Lighter open_interest is single-sided base tokens while open_interest_limit is two-sided (2x).
+        oi_base_dec = _opt_nonneg_decimal(d.get("open_interest"))
+        oi_limit_dec = _opt_nonneg_decimal(d.get("open_interest_limit"))
+        at_oi_cap = bool(
+            oi_limit_dec is not None
+            and (oi_limit_dec == 0 or (oi_base_dec is not None and Decimal("2") * oi_base_dec >= oi_limit_dec))
+        )
         out[sym] = LegMarketInfo(
             venue="LIGHTER",
             symbol=sym,
@@ -271,6 +328,7 @@ def parse_lighter_snapshots(
             fetched_ts=now_s,
             market_id=int(d["market_id"]),
             oi_usd=oi_usd,
+            at_oi_cap=at_oi_cap,
         )
     return out
 
@@ -640,6 +698,7 @@ class PublicCarryFeed:
         self._last_detail_attempt_ts: dict[str, int] = {}
         self._byb_explicit_iv_raw: set[str] = set()
         self._byb_explicit_nxt_raw: set[str] = set()
+        self._hl_oi_cap_cache: dict[str, frozenset[str]] = {}
         self.last_venue_errors: dict[str, str] = {}
 
     def bitget_instrument_specs(self) -> dict[str, InstrumentSpec]:
@@ -1032,6 +1091,22 @@ class PublicCarryFeed:
             return ()
         return tuple(cached.get("settle_events", ()))
 
+    def _fetch_hl_oi_cap(self, *, is_xyz: bool) -> frozenset[str] | None:
+        """Fetch Hyperliquid perpsAtOpenInterestCap with cache fallback; cold-cache failures return None."""
+        dex_key = "xyz" if is_xyz else ""
+        body: dict[str, Any] = {"type": "perpsAtOpenInterestCap"}
+        if is_xyz:
+            body["dex"] = "xyz"
+        try:
+            raw = self._request(self._hl_info_url, body)
+            parsed = parse_hl_oi_cap_symbols(raw, is_xyz=is_xyz)
+            if parsed is not None:
+                self._hl_oi_cap_cache[dex_key] = parsed
+                return parsed
+        except Exception:
+            pass
+        return self._hl_oi_cap_cache.get(dex_key)
+
     def poll_snapshot(
         self,
         *,
@@ -1057,17 +1132,31 @@ class PublicCarryFeed:
             hl_ok = False
             hl_errs: list[str] = []
             try:
-                _merge(parse_hl_meta_and_ctxs(self._request(self._hl_info_url, {"type": "metaAndAssetCtxs"}), is_xyz=False, now_s=ts))
+                hl_main_payload = self._request(self._hl_info_url, {"type": "metaAndAssetCtxs"})
+                hl_main_cap = self._fetch_hl_oi_cap(is_xyz=False)
+                _merge(
+                    parse_hl_meta_and_ctxs(
+                        hl_main_payload,
+                        is_xyz=False,
+                        now_s=ts,
+                        oi_cap_coins=hl_main_cap,
+                        oi_cap_unknown=(hl_main_cap is None),
+                    )
+                )
                 hl_ok = True
             except Exception as exc:
                 hl_errs.append(f"{type(exc).__name__}: {exc}")
             if self.environment == "mainnet":
                 try:
+                    hl_xyz_payload = self._request(self._hl_info_url, {"type": "metaAndAssetCtxs", "dex": "xyz"})
+                    hl_xyz_cap = self._fetch_hl_oi_cap(is_xyz=True)
                     _merge(
                         parse_hl_meta_and_ctxs(
-                            self._request(self._hl_info_url, {"type": "metaAndAssetCtxs", "dex": "xyz"}),
+                            hl_xyz_payload,
                             is_xyz=True,
                             now_s=ts,
+                            oi_cap_coins=hl_xyz_cap,
+                            oi_cap_unknown=(hl_xyz_cap is None),
                         )
                     )
                     hl_ok = True
