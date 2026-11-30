@@ -9,6 +9,7 @@ __all__ = [
     "gate_feed",
     "ledger",
     "limits",
+    "notifier",
     "review",
     "risk",
     "runtime",

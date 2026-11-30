@@ -1027,6 +1027,26 @@ class CarryExecutionController:
             return None, err
 
         pos_id = f"{candidate.symbol}-{ts}-{uuid.uuid4().hex[:6]}"
+        rate_l = (
+            candidate.long_leg.current_rate_bps_h
+            if candidate.long_leg.current_rate_bps_h is not None
+            else candidate.long_leg.r8_bps_h
+        )
+        rate_s = (
+            candidate.short_leg.current_rate_bps_h
+            if candidate.short_leg.current_rate_bps_h is not None
+            else candidate.short_leg.r8_bps_h
+        )
+        live_carry = (float(rate_s) - float(rate_l)) if (rate_l is not None and rate_s is not None) else None
+        entry_context = {
+            "signal_basis_bps": float(candidate.basis_bps),
+            "c8_bps_h": float(candidate.carry_8h_bps_h),
+            "c24_bps_h": float(candidate.carry_24h_bps_h),
+            "live_carry_bps_h": live_carry,
+            "rt_cost_bps": float(candidate.rt_cost_bps),
+            "net_score_bps_h": float(candidate.net_score_bps_h),
+            "route_cat": candidate.route_cat,
+        }
         self.ledger.create_position(
             position_id=pos_id,
             symbol=candidate.symbol,
@@ -1039,6 +1059,7 @@ class CarryExecutionController:
             entry_s=candidate.short_leg.mid,
             entry_basis_bps=candidate.basis_bps,
             target_base_qty=min(aligned_full.long_base_qty, aligned_full.short_base_qty),
+            entry_context=entry_context,
         )
         ok, slice_err = self._submit_next_slice(
             position_id=pos_id,
