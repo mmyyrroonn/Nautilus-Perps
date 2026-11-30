@@ -652,6 +652,13 @@ class PublicCarryFeed:
                 }
             return dict(self._bitget_specs)
 
+    def stale_metadata_venues(self) -> dict[str, str]:
+        """Return mapping of venues currently paused due to stale/expired contract metadata."""
+        with self._bitget_meta_lock:
+            if self._bitget_entry_paused:
+                return {"BITGET": self._bitget_contracts_refresh_error or "contracts_metadata_expired"}
+            return {}
+
     def _request(
         self,
         url: str,
