@@ -1648,3 +1648,185 @@ def test_replay_slow_snapshot_carry_exit_priority_over_basis_harvest(tmp_path: P
         assert rep["summary"]["total_trades"] == 1
         assert rep["trades"][0]["close_reason"] == expected_reason
         assert rep["diagnostics"]["basis_harvest_triggers"] == 0
+
+
+def test_split_closing_order_partial_fills_across_settlement_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t0 = 1_800_000_000
+    settle_ts = t0 + HOUR
+    plan_base = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = replace(plan_base, state_path=tmp_path / "split_fills.sqlite3")
+    led = CarryLedger(plan.state_path, plan.fingerprint(), ledger_domain="paper")
+    clock = [float(t0)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    spec_l = InstrumentSpec("SOL-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.1"), price_increment=D("0.01"))
+    spec_s = InstrumentSpec("SOL-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), price_increment=D("0.01"))
+    specs = {spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}
+
+    led.create_position(
+        position_id="SPLIT-CL",
+        symbol="SOL",
+        long_venue="HL",
+        short_venue="OKX",
+        iid_long=spec_l.instrument_id,
+        iid_short=spec_s.instrument_id,
+        opened_ts=t0,
+        entry_l=100.0,
+        entry_s=100.4,
+        entry_basis_bps=40.0,
+        target_base_qty=D("1.0"),
+    )
+    for coid, iid, venue, side, role, px in (
+        ("s-op-l", spec_l.instrument_id, "HL", "BUY", "MAKER_OPEN", D("100.0")),
+        ("s-op-s", spec_s.instrument_id, "OKX", "SELL", "HEDGE_OPEN", D("100.4")),
+    ):
+        led.register_order_intent(
+            client_order_id=coid, position_id="SPLIT-CL", venue=venue, instrument_id=iid,
+            side=side, role=role, order_type="LIMIT", qty_contracts=D("1.0"), base_qty=D("1.0"), price=px, ts_s=t0 + 1,
+        )
+        led.update_order_state(coid, status="FILLED", filled_base_qty=D("1.0"), fill_price=px, ts_s=t0 + 2)
+    led.update_position_status("SPLIT-CL", status="OPEN", ts_s=t0 + 2, long_base_qty=D("1.0"), short_base_qty=D("1.0"))
+
+    # ONE closing order per leg fills 0.4 BEFORE settle_ts and remaining 0.6 AFTER settle_ts
+    for coid, iid, venue, side, role, px in (
+        ("s-cl-l", spec_l.instrument_id, "HL", "SELL", "MAKER_CLOSE", D("100.2")),
+        ("s-cl-s", spec_s.instrument_id, "OKX", "BUY", "HEDGE_CLOSE", D("100.0")),
+    ):
+        led.register_order_intent(
+            client_order_id=coid, position_id="SPLIT-CL", venue=venue, instrument_id=iid,
+            side=side, role=role, order_type="LIMIT", qty_contracts=D("1.0"), base_qty=D("1.0"), price=px, ts_s=settle_ts - 15,
+        )
+        led.update_order_state(coid, status="PARTIAL", filled_base_qty=D("0.4"), fill_price=px, ts_s=settle_ts - 10)
+        # Idempotent repeat poll with unchanged filled qty must not duplicate order_fills delta
+        led.update_order_state(coid, status="PARTIAL", filled_base_qty=D("0.4"), fill_price=px, ts_s=settle_ts - 5)
+        led.update_order_state(coid, status="FILLED", filled_base_qty=D("1.0"), fill_price=px, ts_s=settle_ts + 5)
+
+    led.update_position_status(
+        "SPLIT-CL",
+        status="CLOSED",
+        ts_s=settle_ts + 5,
+        long_base_qty=D("0"),
+        short_base_qty=D("0"),
+        price_pnl_usd=D("0.6000"),
+        funding_pnl_usd=D("0.0000"),
+        fee_usd=D("0.1000"),
+        realized_pnl_usd=D("0.5000"),
+        close_reason="basis_harvest",
+    )
+
+    assert led.leg_base_qty_at_ts("SPLIT-CL", side="LONG", at_ts=settle_ts) == D("0.6")
+    assert led.leg_base_qty_at_ts("SPLIT-CL", side="SHORT", at_ts=settle_ts) == D("0.6")
+
+    # Opening order split across settle_ts: 0.4 filled before, 0.6 filled after -> only 0.4 held at settle_ts
+    led.create_position(
+        position_id="SPLIT-OP",
+        symbol="ETH",
+        long_venue="HL",
+        short_venue="OKX",
+        iid_long="ETH-USD-PERP.HYPERLIQUID",
+        iid_short="ETH-USDT-SWAP.OKX",
+        opened_ts=t0,
+        entry_l=2000.0,
+        entry_s=2004.0,
+        entry_basis_bps=20.0,
+        target_base_qty=D("1.0"),
+    )
+    led.register_order_intent(
+        client_order_id="so-op-l", position_id="SPLIT-OP", venue="HL", instrument_id="ETH-USD-PERP.HYPERLIQUID",
+        side="BUY", role="MAKER_OPEN", order_type="LIMIT", qty_contracts=D("1.0"), base_qty=D("1.0"), price=D("2000.0"), ts_s=settle_ts - 25,
+    )
+    led.update_order_state("so-op-l", status="PARTIAL", filled_base_qty=D("0.4"), fill_price=D("2000.0"), ts_s=settle_ts - 20)
+    led.update_order_state("so-op-l", status="FILLED", filled_base_qty=D("1.0"), fill_price=D("2000.0"), ts_s=settle_ts + 10)
+    led.update_position_status("SPLIT-OP", status="OPEN", ts_s=settle_ts + 10, long_base_qty=D("1.0"), short_base_qty=D("1.0"))
+    assert led.leg_base_qty_at_ts("SPLIT-OP", side="LONG", at_ts=settle_ts) == D("0.4")
+
+    # Run slow-poll settlement booking: HL 0.0 bps, OKX +10.0 bps at mark_price=100.0 -> 0.6 * 100 * 10/10000 = 0.0600 USD
+    strat = _create_carry_strategy(plan, led, mode="paper")
+    strat._specs_from_cache = lambda: specs
+    strat.feed = SimpleNamespace(
+        recent_settlements=lambda venue, _sym: ((settle_ts, 0.0),) if venue == "HL" else ((settle_ts, 10.0),),
+    )
+    snap_legs = {
+        "SOL": {
+            "HL": replace(_make_leg("HL", "SOL", interval_h=1, next_settle_ts=settle_ts + HOUR, r8=0.0, cur_rate=0.0, bid=99.99, ask=100.01), fetched_ts=settle_ts + 60),
+            "OKX": replace(_make_leg("OKX", "SOL", interval_h=8, next_settle_ts=settle_ts + 8 * HOUR, r8=1.25, cur_rate=1.25, bid=99.99, ask=100.01), fetched_ts=settle_ts + 60),
+        }
+    }
+    clock[0] = float(settle_ts + 60)
+    strat._apply_slow_snapshot(snap_legs, poll_ts_s=settle_ts + 60)
+    strat._apply_slow_snapshot(snap_legs, poll_ts_s=settle_ts + 60)
+
+    pos_row = dict(
+        led.conn.execute("SELECT funding_pnl_usd, realized_pnl_usd FROM positions WHERE position_id='SPLIT-CL'").fetchone()
+    )
+    assert pos_row["funding_pnl_usd"] == "0.0600"
+    assert D(pos_row["realized_pnl_usd"]) == D("0.5600")
+    assert led.daily_stats(settle_ts + 5)[0] == D("0.5600")
+    okx_settle = led.conn.execute(
+        "SELECT base_qty, funding_usd FROM funding_settlements WHERE position_id='SPLIT-CL' AND venue='OKX'"
+    ).fetchone()
+    assert okx_settle["base_qty"] == "0.6"
+    assert okx_settle["funding_usd"] == "0.0600"
+    led.close()
+
+
+def test_replay_elapsed_fast_risk_bounce_cancels_maker_before_later_crossing_tick(tmp_path: Path) -> None:
+    t0 = 1_800_050_400
+    hl_iid, okx_iid = "SOL-USD-PERP.HYPERLIQUID", "SOL-USDT-SWAP.OKX"
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+
+    td = tmp_path / "tape_elapsed_bounce"
+    td.mkdir()
+    _write_gz(
+        td / "slow_snapshots_20270125.jsonl.gz",
+        [
+            {
+                "ts": t0,
+                "legs": [
+                    _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + HOUR, r8=0.0, cr=0.0, b=99.98, a=100.02),
+                    _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=2.0, cr=2.0, b=100.38, a=100.42),
+                ],
+            },
+            {
+                # Slow snapshot at T = t0 + 2*HOUR opens CLOSING(basis_harvest) resting SELL maker on HL at 100.26
+                "ts": t0 + 2 * HOUR,
+                "legs": [
+                    _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + 3 * HOUR, r8=0.0, cr=0.0, b=100.24, a=100.26),
+                    _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=1.0, cr=1.0, b=99.99, a=100.01),
+                ],
+            },
+        ],
+    )
+    _write_gz(
+        td / "fast_bbo_20270125.jsonl.gz",
+        [
+            {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+            {"ts": t0 + 1.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+            # Converge just before T = t0 + 2*HOUR so slow snapshot opens CLOSING(basis_harvest) at T
+            {"ts": t0 + 2 * HOUR - 0.5, "iid": okx_iid, "b": 99.99, "a": 100.01, "m": 100.00},
+            {"ts": t0 + 2 * HOUR - 0.4, "iid": hl_iid, "b": 100.24, "a": 100.26, "m": 100.25},
+            # Edge lost at T + 0.2s / T + 0.25s; NO tick at T + 1.0s
+            {"ts": t0 + 2 * HOUR + 0.2, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+            {"ts": t0 + 2 * HOUR + 0.25, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+            # At T + 1.3s (after 1s fast-risk boundary elapsed), a crossing HL tick arrives.
+            # Elapsed T + 1.0s fast-risk check must abort & cancel the resting maker BEFORE T + 1.3s can fill it!
+            {"ts": t0 + 2 * HOUR + 1.3, "iid": hl_iid, "b": 100.28, "a": 100.30, "m": 100.29},
+        ],
+    )
+    rep = replay_tape(
+        tape_dir=td,
+        plan=plan,
+        policy_override=replace(plan.policy, basis_harvest_min_net_bps=D("25"), basis_harvest_horizon_h=D("6")),
+        execution_mode="hybrid",
+    )
+    assert rep["diagnostics"]["basis_harvest_bounces"] == 1
+    assert rep["summary"]["total_trades"] == 0
+    assert rep["summary"]["basis_harvest_trades"] == 0
+    assert rep["summary"]["open_positions_count"] == 1
+    assert rep["open_positions"][0]["status"] == "OPEN"
+    assert D(rep["open_positions"][0]["long_base_qty"]) == D("0.9980")
+    assert D(rep["open_positions"][0]["short_base_qty"]) == D("0.9980")
+    assert rep["summary"]["maker_orders_submitted"] == 1
+    assert rep["summary"]["maker_orders_filled"] == 0  # closing maker was canceled at T+1.0s before T+1.3s

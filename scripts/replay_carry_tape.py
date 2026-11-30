@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import heapq
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any, Iterator, Mapping, Sequence
@@ -1241,9 +1242,60 @@ def replay_tape(
                 allow_open_trigger=allow_harvest_open_trigger,
             )
 
+    def _advance_fast_risk_harvest_before(ts_s: int, *, include_stale: bool = False) -> None:
+        if last_fast_check_s < 0:
+            return
+        step = max(1, int(runtime.fast_risk_poll_secs))
+        t_due = last_fast_check_s + step
+        if t_due > ts_s:
+            return
+        harvest_makers = [
+            pos
+            for pos in active_positions.values()
+            if pos.pending_maker is not None
+            and pos.status == "CLOSING"
+            and (pos.close_reason or "").strip().lower() == "basis_harvest"
+        ]
+        if not harvest_makers:
+            return
+
+        check_times: set[int] = {t_due}
+        if include_stale:
+            stale_secs = float(runtime.quote_stale_secs)
+            for pos in harvest_makers:
+                q_l = live_quotes.get(pos.iid_long)
+                q_s = live_quotes.get(pos.iid_short)
+                if q_l is not None and q_s is not None:
+                    expiry_f = min(q_l[2], q_s[2]) + stale_secs
+                    t_stale = int(math.floor(expiry_f)) + 1
+                    if t_due < t_stale <= ts_s:
+                        offset = t_stale - last_fast_check_s
+                        k = (offset + step - 1) // step
+                        t_aligned = last_fast_check_s + k * step
+                        if t_due <= t_aligned <= ts_s:
+                            check_times.add(t_aligned)
+
+        for t_check in sorted(check_times):
+            if last_fast_check_s + step > t_check:
+                continue
+            aborted_any = False
+            for pos in list(active_positions.values()):
+                if (
+                    pos.pending_maker is not None
+                    and pos.status == "CLOSING"
+                    and (pos.close_reason or "").strip().lower() == "basis_harvest"
+                ):
+                    if _maybe_abort_basis_harvest_bounce(pos, t_check, float(t_check), latest_snapshot):
+                        aborted_any = True
+            if aborted_any:
+                _run_risk_checks(t_check, float(t_check), allow_harvest_open_trigger=False)
+                break
+
     for ts, kind_order, row in _merged_tape_events(tape_dir, stats):
         ts_s = int(ts)
+        _advance_fast_risk_harvest_before(ts_s, include_stale=False)
         _advance_maker_timers_before(ts_s)
+        _advance_fast_risk_harvest_before(ts_s, include_stale=True)
         if kind_order == 0:
             iid = str(row.get("iid") or "")
             bid = float(row.get("b") or 0.0)

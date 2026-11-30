@@ -288,6 +288,18 @@ class CarryLedger:
                     created_ts INTEGER NOT NULL,
                     updated_ts INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS order_fills (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    position_id TEXT NOT NULL,
+                    client_order_id TEXT NOT NULL,
+                    instrument_id TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    fill_delta_qty TEXT NOT NULL,
+                    ts_s INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_order_fills_pos_iid_ts ON order_fills(position_id, instrument_id, ts_s);
+                CREATE INDEX IF NOT EXISTS idx_order_fills_coid ON order_fills(client_order_id);
                 CREATE TABLE IF NOT EXISTS funding_settlements (
                     position_id TEXT NOT NULL,
                     symbol TEXT NOT NULL,
@@ -643,18 +655,22 @@ class CarryLedger:
     ) -> None:
         with self.conn:
             row = self.conn.execute(
-                "SELECT filled_base_qty, price, venue_order_id, fee_usd, filled_ts FROM orders WHERE client_order_id=?",
+                """
+                SELECT position_id, instrument_id, side, role, filled_base_qty, price, venue_order_id, fee_usd, filled_ts
+                FROM orders WHERE client_order_id=?
+                """,
                 (client_order_id,),
             ).fetchone()
             if row is None:
                 raise KeyError(f"unknown order {client_order_id}")
             old_filled_dec = Decimal(str(row["filled_base_qty"]))
-            new_filled = str(filled_base_qty) if filled_base_qty is not None else row["filled_base_qty"]
-            new_filled_ts = (
-                int(ts_s)
-                if filled_base_qty is not None and Decimal(str(filled_base_qty)) > old_filled_dec
-                else row["filled_ts"]
+            fill_delta = (
+                Decimal(str(filled_base_qty)) - old_filled_dec
+                if filled_base_qty is not None
+                else Decimal("0")
             )
+            new_filled = str(filled_base_qty) if filled_base_qty is not None else row["filled_base_qty"]
+            new_filled_ts = int(ts_s) if fill_delta > Decimal("0") else row["filled_ts"]
             new_price = str(fill_price) if fill_price is not None else row["price"]
             new_vid = venue_order_id if venue_order_id is not None else row["venue_order_id"]
             new_fee = str(max(Decimal("0"), fee_usd)) if fee_usd is not None else row["fee_usd"]
@@ -662,6 +678,23 @@ class CarryLedger:
                 "UPDATE orders SET status=?, filled_base_qty=?, price=?, venue_order_id=?, fee_usd=?, filled_ts=?, updated_ts=? WHERE client_order_id=?",
                 (status, new_filled, new_price, new_vid, new_fee, new_filled_ts, ts_s, client_order_id),
             )
+            if fill_delta > Decimal("0"):
+                self.conn.execute(
+                    """
+                    INSERT INTO order_fills(
+                        position_id, client_order_id, instrument_id, side, role, fill_delta_qty, ts_s
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(row["position_id"]),
+                        client_order_id,
+                        str(row["instrument_id"]),
+                        str(row["side"]),
+                        str(row["role"]),
+                        str(fill_delta),
+                        int(ts_s),
+                    ),
+                )
 
     def set_order_fee_usd(
         self,
@@ -1223,15 +1256,45 @@ class CarryLedger:
             qty = Decimal(str(pos["short_base_qty"]))
         rows = self.conn.execute(
             """
-            SELECT side, role, filled_base_qty, filled_ts, updated_ts
+            SELECT client_order_id, side, role, filled_base_qty, filled_ts, updated_ts
             FROM orders WHERE position_id=? AND instrument_id=?
             """,
             (position_id, iid),
         ).fetchall()
+        fills_by_coid: dict[str, list[sqlite3.Row]] = {}
+        has_order_fills = (
+            self.conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='order_fills'"
+            ).fetchone()
+            is not None
+        )
+        if has_order_fills:
+            fill_rows = self.conn.execute(
+                """
+                SELECT client_order_id, side, role, fill_delta_qty, ts_s
+                FROM order_fills WHERE position_id=? AND instrument_id=?
+                """,
+                (position_id, iid),
+            ).fetchall()
+            for f_row in fill_rows:
+                fills_by_coid.setdefault(str(f_row["client_order_id"]), []).append(f_row)
         cutoff = int(at_ts)
         for row in rows:
             filled = Decimal(str(row["filled_base_qty"]))
             if filled <= Decimal("0"):
+                continue
+            coid_fills = fills_by_coid.get(str(row["client_order_id"]))
+            if coid_fills:
+                for f_row in coid_fills:
+                    delta = Decimal(str(f_row["fill_delta_qty"]))
+                    if delta <= Decimal("0") or int(f_row["ts_s"]) < cutoff:
+                        continue
+                    f_role = str(f_row["role"])
+                    f_side = str(f_row["side"])
+                    if f_role in _CLOSING_ORDER_ROLES and f_side == close_side:
+                        qty += delta
+                    elif f_role in _OPENING_ORDER_ROLES and f_side == open_side:
+                        qty -= delta
                 continue
             fill_ts = int(row["filled_ts"]) if row["filled_ts"] is not None else int(row["updated_ts"])
             if fill_ts < cutoff:
