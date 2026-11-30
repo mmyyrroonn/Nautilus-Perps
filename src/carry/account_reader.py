@@ -161,6 +161,8 @@ class CarryStartupAccountReader:
         *,
         okx_multipliers: Mapping[str, Decimal] | None = None,
     ) -> VenueAccountSnapshot:
+        if "BINANCE" in venues:
+            raise StartupSnapshotError("BINANCE private account reader is not implemented; only paper mode is supported")
         positions: dict[tuple[str, str], Decimal] = {}
         open_orders: dict[tuple[str, str], int] = {}
         for venue in venues:

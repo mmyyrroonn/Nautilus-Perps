@@ -49,6 +49,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 2
 
+    if "BINANCE" in plan.venues and mode in ("live", "readonly"):
+        print(
+            f"[carry] Refusing mode={mode!r} with BINANCE: private execution and account reader are not implemented (paper mode only).",
+            file=sys.stderr,
+        )
+        return 2
+
     if mode == "live" and not args.execute_live and not args.dry_run:
         if args.run:
             print("[carry] Refusing --mode live without explicit --execute-live", file=sys.stderr)
@@ -70,8 +77,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return run_node(plan, mode=mode, execute_live=args.execute_live, duration_secs=args.duration_secs)
-    except LedgerOwnershipError as exc:
-        print(f"[carry] LedgerOwnershipError: {exc}", file=sys.stderr)
+    except (LedgerOwnershipError, ValueError) as exc:
+        print(f"[carry] {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
 
 

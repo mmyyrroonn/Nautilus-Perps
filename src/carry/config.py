@@ -11,15 +11,15 @@ from typing import Mapping, Sequence
 
 from .limits import LimitValidationError, clamp_limits, exact_decimal
 
-SUPPORTED_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET"})
+SUPPORTED_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "BINANCE"})
 DEX_VENUES = frozenset({"HL", "LIGHTER"})
-CEX_VENUES = frozenset({"OKX", "BYBIT", "BITGET"})
+CEX_VENUES = frozenset({"OKX", "BYBIT", "BITGET", "BINANCE"})
 ROUTE_SCOPES = frozenset({"ALL", "ALL_4V", "DEX_CEX_ONLY", "DEX_ONLY", "CEX_ONLY"})
 ASSET_CLASSES = frozenset({"CRYPTO", "RWA"})
 MODES = frozenset({"paper", "readonly", "live"})
 
-_EXTRA_DEFAULT_MAKER_FEE_BPS: dict[str, Decimal] = {"BITGET": Decimal("2.0")}
-_EXTRA_DEFAULT_TAKER_FEE_BPS: dict[str, Decimal] = {"BITGET": Decimal("6.0")}
+_EXTRA_DEFAULT_MAKER_FEE_BPS: dict[str, Decimal] = {"BITGET": Decimal("2.0"), "BINANCE": Decimal("2.0")}
+_EXTRA_DEFAULT_TAKER_FEE_BPS: dict[str, Decimal] = {"BITGET": Decimal("6.0"), "BINANCE": Decimal("5.0")}
 
 
 class CarryConfigError(ValueError):
