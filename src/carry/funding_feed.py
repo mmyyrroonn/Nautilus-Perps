@@ -81,7 +81,11 @@ def _callable_accepts_headers(fn: Callable[..., Any]) -> bool:
     return False
 
 
-def _opt_nonneg_float(val: Any) -> float | None:
+def _norm_zero(val: float) -> float:
+    return 0.0 if val == 0.0 else val
+
+
+def _opt_finite_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, str):
@@ -92,9 +96,28 @@ def _opt_nonneg_float(val: Any) -> float | None:
         v = float(val)
     except (TypeError, ValueError):
         return None
-    if not math.isfinite(v) or v < 0.0:
+    if not math.isfinite(v):
         return None
-    return 0.0 if v == 0.0 else v
+    return _norm_zero(v)
+
+
+def _opt_nonneg_float(val: Any) -> float | None:
+    v = _opt_finite_float(val)
+    return v if (v is not None and v >= 0.0) else None
+
+
+def _opt_pos_float(val: Any) -> float | None:
+    v = _opt_finite_float(val)
+    return v if (v is not None and v > 0.0) else None
+
+
+def _compute_premium_bps(mark: Any, index: Any) -> float | None:
+    m = _opt_pos_float(mark)
+    idx = _opt_pos_float(index)
+    if m is None or idx is None:
+        return None
+    prem = (m - idx) / idx * 1e4
+    return _norm_zero(prem) if math.isfinite(prem) else None
 
 
 def _opt_nonneg_decimal(val: Any) -> Decimal | None:
@@ -113,17 +136,13 @@ def _opt_nonneg_decimal(val: Any) -> Decimal | None:
     return Decimal("0") if dec == 0 else dec
 
 
-def _parse_okx_funding_row(row: Any) -> tuple[float | None, int | None, int | None]:
-    """Extract (raw_funding_rate, interval_h, next_settle_ts) from an OKX funding-rate item."""
+def _parse_okx_funding_row(row: Any) -> tuple[float | None, float | None, int | None, int | None]:
+    """Extract (raw_funding_rate, raw_next_funding_rate, interval_h, next_settle_ts) from an OKX funding-rate item."""
     if not isinstance(row, dict):
-        return None, None, None
-    fr_val = row.get("fundingRate")
-    raw_fr: float | None = None
-    if fr_val not in (None, ""):
-        try:
-            raw_fr = float(fr_val)
-        except (TypeError, ValueError):
-            raw_fr = None
+        return None, None, None, None
+    raw_fr = _opt_finite_float(row.get("fundingRate"))
+    # Read nextFundingRate independently without falling back to locked fundingRate.
+    raw_next_fr = _opt_finite_float(row.get("nextFundingRate"))
     try:
         funding_ms = int(row.get("fundingTime") or 0)
     except (TypeError, ValueError):
@@ -138,7 +157,17 @@ def _parse_okx_funding_row(row: Any) -> tuple[float | None, int | None, int | No
         cand_iv = round((next_ms - funding_ms) / HOUR_MS)
         if cand_iv in _VALID_INTERVALS_H:
             live_iv = cand_iv
-    return raw_fr, live_iv, nxt_settle
+    return raw_fr, raw_next_fr, live_iv, nxt_settle
+
+
+def _unpack_okx_bulk_row(
+    row: tuple[Any, ...],
+) -> tuple[float | None, float | None, int | None, int | None]:
+    if len(row) == 3:
+        raw_fr, live_iv, nxt_from_fr = row
+        return raw_fr, None, live_iv, nxt_from_fr
+    raw_fr, raw_next_fr, live_iv, nxt_from_fr = row
+    return raw_fr, raw_next_fr, live_iv, nxt_from_fr
 
 
 @dataclass(frozen=True)
@@ -164,6 +193,8 @@ class LegMarketInfo:
     oi_usd: float | None = None
     at_oi_cap: bool = False
     oi_cap_unknown: bool = False
+    predicted_rate_bps_h: float | None = None
+    premium_bps: float | None = None
 
     @property
     def mid(self) -> float:
@@ -242,8 +273,14 @@ def parse_hl_meta_and_ctxs(
         # Note: HL `impactPxs` reflects large notional impact (not L1 BBO); slow layer uses midPx and Fast-Layer WS BBO enforces L1 spread.
         bid = mid
         ask = mid
-        fr = ctx.get("funding")
-        rate_bps_h = float(fr) * 1e4 if fr is not None else None
+        fr = _opt_finite_float(ctx.get("funding"))
+        rate_bps_h = _norm_zero(fr * 1e4) if fr is not None else None
+        raw_prem = _opt_finite_float(ctx.get("premium"))
+        if raw_prem is not None:
+            prem_val = raw_prem * 1e4
+            premium_bps = _norm_zero(prem_val) if math.isfinite(prem_val) else None
+        else:
+            premium_bps = _compute_premium_bps(ctx.get("markPx"), ctx.get("oraclePx"))
         vol24 = float(ctx.get("dayNtlVlm") or 0.0)
         if mark <= 0 or bid <= 0 or ask <= 0:
             continue
@@ -270,6 +307,8 @@ def parse_hl_meta_and_ctxs(
             oi_usd=oi_usd,
             at_oi_cap=(sym in capped_syms),
             oi_cap_unknown=bool(oi_cap_unknown),
+            predicted_rate_bps_h=rate_bps_h,
+            premium_bps=premium_bps,
         )
     return out
 
@@ -280,11 +319,12 @@ def parse_lighter_snapshots(
     """Normalize Lighter orderBookDetails + funding-rates (exchange=='lighter')."""
     fr_by_sym: dict[str, float] = {}
     if isinstance(funding_payload, dict):
-        for r in funding_payload.get("funding_rates", []):
-            if r.get("exchange") == "lighter":
-                # Lighter /funding-rates gives 8h-scaled or 1h fraction? Wait: keep /fundings as authoritative for r8/r24,
-                # and only convert 8h vs 1h safely; actually /fundings `rate * 1e2` is authoritative bps/h.
-                fr_by_sym[str(r["symbol"]).upper()] = float(r.get("rate") or 0.0) * 1e4 / 8.0
+        for r in (funding_payload.get("funding_rates") or []):
+            if isinstance(r, dict) and r.get("exchange") == "lighter" and r.get("symbol"):
+                # Lighter /funding-rates gives 8h-scaled fraction; convert to hourly bps/h.
+                fr_val = _opt_finite_float(r.get("rate"))
+                if fr_val is not None:
+                    fr_by_sym[str(r["symbol"]).upper()] = _norm_zero(fr_val * 1e4 / 8.0)
 
     out: dict[str, LegMarketInfo] = {}
     nxt = next_hourly_settle_ts(now_s, 1) if now_s > 0 else 0
@@ -308,6 +348,14 @@ def parse_lighter_snapshots(
             oi_limit_dec is not None
             and (oi_limit_dec == 0 or (oi_base_dec is not None and Decimal("2") * oi_base_dec >= oi_limit_dec))
         )
+        live_rate = fr_by_sym.get(sym)
+        ref_px_raw = d.get("index_price")
+        if ref_px_raw in (None, ""):
+            ref_px_raw = d.get("reference_price")
+        if ref_px_raw in (None, ""):
+            ref_px_raw = d.get("oracle_price")
+        # Require explicit mark_price (not last_trade_price fallback) for mark/index premium.
+        premium_bps = _compute_premium_bps(d.get("mark_price"), ref_px_raw)
         out[sym] = LegMarketInfo(
             venue="LIGHTER",
             symbol=sym,
@@ -318,7 +366,7 @@ def parse_lighter_snapshots(
             next_settle_ts=nxt,
             r8_bps_h=None,
             r24_bps_h=None,
-            current_rate_bps_h=fr_by_sym.get(sym),
+            current_rate_bps_h=live_rate,
             mark_price=mark,
             prev_1h_price=None,
             bid=mark,
@@ -329,6 +377,8 @@ def parse_lighter_snapshots(
             market_id=int(d["market_id"]),
             oi_usd=oi_usd,
             at_oi_cap=at_oi_cap,
+            predicted_rate_bps_h=live_rate,
+            premium_bps=premium_bps,
         )
     return out
 
@@ -369,8 +419,9 @@ def parse_bybit_tickers(
                 explicit_iv_out.add(raw)
         else:
             iv = 8
-        fr_raw = r.get("fundingRate")
-        rate_bps_h = (float(fr_raw) * 1e4 / max(1, iv)) if fr_raw not in (None, "") else None
+        fr_val = _opt_finite_float(r.get("fundingRate"))
+        rate_bps_h = _norm_zero(fr_val * 1e4 / max(1, iv)) if fr_val is not None else None
+        premium_bps = _compute_premium_bps(r.get("markPrice"), r.get("indexPrice"))
         nxt_ms = int(r.get("nextFundingTime") or 0)
         if nxt_ms > 0 and explicit_nxt_out is not None:
             explicit_nxt_out.add(raw)
@@ -400,6 +451,8 @@ def parse_bybit_tickers(
             vol1h_usd=None,
             fetched_ts=now_s,
             oi_usd=oi_usd,
+            predicted_rate_bps_h=rate_bps_h,
+            premium_bps=premium_bps,
         )
     return out
 
@@ -411,22 +464,49 @@ def parse_okx_tickers(
     oi_payload: Any = None,
     *,
     now_s: int = 0,
+    mark_payload: Any = None,
+    index_payload: Any = None,
 ) -> dict[str, LegMarketInfo]:
     """Normalize OKX SWAP instruments + tickers (volCcy24h * last = USD quote volume)."""
     live_ids: set[str] = set()
-    for d in (inst_payload.get("data", []) if isinstance(inst_payload, dict) else []):
+    uly_by_raw: dict[str, str] = {}
+    for d in (inst_payload.get("data") or [] if isinstance(inst_payload, dict) else []):
         if d.get("state") == "live" and d.get("settleCcy") == "USDT" and str(d.get("instId", "")).endswith("-USDT-SWAP"):
-            live_ids.add(str(d["instId"]))
+            inst_id = str(d["instId"])
+            live_ids.add(inst_id)
+            uly_val = d.get("uly") or d.get("instFamily")
+            if uly_val not in (None, ""):
+                uly_by_raw[inst_id] = str(uly_val).strip()
 
-    funding_by_raw: dict[str, tuple[float | None, int | None, int | None]] = {}
+    funding_by_raw: dict[str, tuple[float | None, float | None, int | None, int | None]] = {}
     if isinstance(funding_payload, dict):
-        for row in funding_payload.get("data", []):
+        for row in (funding_payload.get("data") or []):
             if isinstance(row, dict) and row.get("instId"):
                 funding_by_raw[str(row["instId"])] = _parse_okx_funding_row(row)
 
+    mark_by_raw: dict[str, float] = {}
+    if isinstance(mark_payload, dict):
+        m_rows = mark_payload.get("data")
+        if isinstance(m_rows, list):
+            for row in m_rows:
+                if isinstance(row, dict) and row.get("instId"):
+                    m_px = _opt_pos_float(row.get("markPx"))
+                    if m_px is not None:
+                        mark_by_raw[str(row["instId"])] = m_px
+
+    index_by_inst: dict[str, float] = {}
+    if isinstance(index_payload, dict):
+        i_rows = index_payload.get("data")
+        if isinstance(i_rows, list):
+            for row in i_rows:
+                if isinstance(row, dict) and row.get("instId"):
+                    i_px = _opt_pos_float(row.get("idxPx"))
+                    if i_px is not None:
+                        index_by_inst[str(row["instId"])] = i_px
+
     oi_by_raw: dict[str, tuple[float | None, float | None]] = {}
     if isinstance(oi_payload, dict):
-        oi_rows = oi_payload.get("data", [])
+        oi_rows = oi_payload.get("data")
         if isinstance(oi_rows, list):
             for row in oi_rows:
                 if isinstance(row, dict) and row.get("instId"):
@@ -436,7 +516,7 @@ def parse_okx_tickers(
                     )
 
     out: dict[str, LegMarketInfo] = {}
-    for t in (tickers_payload.get("data", []) if isinstance(tickers_payload, dict) else []):
+    for t in (tickers_payload.get("data") or [] if isinstance(tickers_payload, dict) else []):
         raw = str(t.get("instId", ""))
         if live_ids and raw not in live_ids:
             continue
@@ -451,8 +531,9 @@ def parse_okx_tickers(
         iv = 8
         nxt_settle = next_hourly_settle_ts(now_s, 8)
         cur_rate_bps_h: float | None = None
+        pred_rate_bps_h: float | None = None
         if raw in funding_by_raw:
-            raw_fr, live_iv, nxt_from_fr = funding_by_raw[raw]
+            raw_fr, raw_next_fr, live_iv, nxt_from_fr = funding_by_raw[raw]
             if live_iv is not None:
                 iv = live_iv
             if nxt_from_fr is not None:
@@ -460,7 +541,9 @@ def parse_okx_tickers(
             elif live_iv is not None:
                 nxt_settle = next_hourly_settle_ts(now_s, iv)
             if raw_fr is not None:
-                cur_rate_bps_h = raw_fr * 1e4 / max(1, iv)
+                cur_rate_bps_h = _norm_zero(raw_fr * 1e4 / max(1, iv))
+            if raw_next_fr is not None:
+                pred_rate_bps_h = _norm_zero(raw_next_fr * 1e4 / max(1, iv))
         # OKX SWAP volCcy24h is denominated in base currency (coin units)
         vol24_usd = float(t.get("volCcy24h") or 0.0) * last
         oi_usd: float | None = None
@@ -470,6 +553,16 @@ def parse_okx_tickers(
                 oi_usd = raw_oi_usd
             elif raw_oi_ccy is not None:
                 oi_usd = _opt_nonneg_float(raw_oi_ccy * last)
+        real_mark_px = mark_by_raw.get(raw)
+        base_idx_id = raw[: -len("-SWAP")]
+        uly_id = uly_by_raw.get(raw)
+        real_idx_px = index_by_inst.get(uly_id) if uly_id else None
+        if real_idx_px is None:
+            real_idx_px = index_by_inst.get(base_idx_id)
+        if real_idx_px is None:
+            real_idx_px = index_by_inst.get(raw)
+        mark_price = real_mark_px if real_mark_px is not None else 0.5 * (bid + ask)
+        premium_bps = _compute_premium_bps(real_mark_px, real_idx_px)
         out[sym] = LegMarketInfo(
             venue="OKX",
             symbol=sym,
@@ -481,7 +574,7 @@ def parse_okx_tickers(
             r8_bps_h=None,
             r24_bps_h=None,
             current_rate_bps_h=cur_rate_bps_h,
-            mark_price=0.5 * (bid + ask),
+            mark_price=mark_price,
             prev_1h_price=None,
             bid=bid,
             ask=ask,
@@ -489,6 +582,8 @@ def parse_okx_tickers(
             vol1h_usd=None,
             fetched_ts=now_s,
             oi_usd=oi_usd,
+            predicted_rate_bps_h=pred_rate_bps_h,
+            premium_bps=premium_bps,
         )
     return out
 
@@ -530,13 +625,7 @@ def parse_bitget_tickers(
                 raw_sym = str(row.get("symbol") or "").strip().upper()
                 if raw_sym not in contracts_map:
                     continue
-                fr_raw = row.get("fundingRate")
-                fr_val: float | None = None
-                if fr_raw not in (None, ""):
-                    try:
-                        fr_val = float(fr_raw)
-                    except (TypeError, ValueError):
-                        fr_val = None
+                fr_val = _opt_finite_float(row.get("fundingRate"))
                 iv_raw = row.get("fundingRateInterval")
                 live_iv: int | None = None
                 if iv_raw not in (None, ""):
@@ -592,12 +681,10 @@ def parse_bitget_tickers(
                 fr_val = b_fr
             if b_nxt is not None:
                 nxt_settle = b_nxt
-        if fr_val is None and r.get("fundingRate") not in (None, ""):
-            try:
-                fr_val = float(r["fundingRate"])
-            except (TypeError, ValueError):
-                fr_val = None
-        rate_bps_h = (fr_val * 1e4 / max(1, iv)) if fr_val is not None else None
+        if fr_val is None:
+            fr_val = _opt_finite_float(r.get("fundingRate"))
+        rate_bps_h = _norm_zero(fr_val * 1e4 / max(1, iv)) if fr_val is not None else None
+        premium_bps = _compute_premium_bps(r.get("markPrice"), r.get("indexPrice"))
         if nxt_settle is None:
             nxt_settle = next_hourly_settle_ts(now_s, iv) if now_s > 0 else 0
 
@@ -629,6 +716,8 @@ def parse_bitget_tickers(
             vol1h_usd=None,
             fetched_ts=now_s,
             oi_usd=oi_usd,
+            predicted_rate_bps_h=rate_bps_h,
+            premium_bps=premium_bps,
         )
     return out
 
@@ -686,7 +775,16 @@ def parse_gate_tickers(
         fr_val = _parse_optional_float(r.get("funding_rate"), nonneg=False)
         if fr_val is None:
             fr_val = meta.get("funding_rate")
-        rate_bps_h = (fr_val * 1e4 / max(1, iv)) if fr_val is not None else None
+        rate_bps_h = _norm_zero(fr_val * 1e4 / max(1, iv)) if fr_val is not None else None
+
+        pred_raw = _parse_optional_float(r.get("funding_rate_indicative"), nonneg=False)
+        if pred_raw is None:
+            pred_raw = meta.get("funding_rate_indicative")
+        pred_rate_bps_h = _norm_zero(pred_raw * 1e4 / max(1, iv)) if pred_raw is not None else None
+
+        premium_bps = _compute_premium_bps(r.get("mark_price"), r.get("index_price"))
+        if premium_bps is None:
+            premium_bps = _compute_premium_bps(meta.get("mark_price"), meta.get("index_price"))
 
         nxt_settle = meta.get("funding_next_apply")
         if nxt_settle is None or int(nxt_settle) <= 0:
@@ -723,6 +821,8 @@ def parse_gate_tickers(
             vol1h_usd=None,
             fetched_ts=now_s,
             oi_usd=oi_usd,
+            predicted_rate_bps_h=pred_rate_bps_h,
+            premium_bps=premium_bps,
         )
     return out
 
@@ -911,12 +1011,17 @@ class PublicCarryFeed:
         leg: LegMarketInfo,
         cached: Mapping[str, Any],
         *,
-        okx_bulk_funding: Mapping[str, tuple[float | None, int | None, int | None]] | None = None,
+        okx_bulk_funding: Mapping[
+            str,
+            tuple[float | None, float | None, int | None, int | None] | tuple[float | None, int | None, int | None],
+        ]
+        | None = None,
     ) -> LegMarketInfo:
         r8, r24, iv = cached["r8"], cached["r24"], cached["iv"]
         cached_nxt = int(cached.get("next_settle_ts") or 0)
         nxt = cached_nxt or leg.next_settle_ts
         cur_rate = leg.current_rate_bps_h if leg.current_rate_bps_h is not None else cached.get("current_rate_bps_h")
+        pred_rate = leg.predicted_rate_bps_h if leg.predicted_rate_bps_h is not None else cached.get("predicted_rate_bps_h")
         if leg.venue in ("HL", "LIGHTER"):
             iv = 1
             if leg.next_settle_ts > 0 and (leg.fetched_ts <= 0 or leg.next_settle_ts > leg.fetched_ts):
@@ -929,8 +1034,13 @@ class PublicCarryFeed:
                 iv = max(1, int(leg.interval_h))
                 if leg.current_rate_bps_h is None and cached_iv != iv:
                     cur_rate = None
-            elif leg.current_rate_bps_h is not None and cached_iv != leg.interval_h:
-                cur_rate = leg.current_rate_bps_h * float(leg.interval_h) / float(cached_iv)
+                if leg.predicted_rate_bps_h is None and cached_iv != iv:
+                    pred_rate = None
+            elif cached_iv != leg.interval_h:
+                if leg.current_rate_bps_h is not None:
+                    cur_rate = _norm_zero(leg.current_rate_bps_h * float(leg.interval_h) / float(cached_iv))
+                if leg.predicted_rate_bps_h is not None:
+                    pred_rate = _norm_zero(leg.predicted_rate_bps_h * float(leg.interval_h) / float(cached_iv))
             has_explicit_nxt = leg.raw_symbol in self._byb_explicit_nxt_raw
             if has_explicit_nxt and leg.next_settle_ts > 0 and (leg.fetched_ts <= 0 or leg.next_settle_ts > leg.fetched_ts):
                 nxt = leg.next_settle_ts
@@ -944,26 +1054,29 @@ class PublicCarryFeed:
             b_nxt: int | None = None
             cached_iv = max(1, int(iv))
             if okx_bulk_funding and leg.raw_symbol in okx_bulk_funding:
-                b_raw_fr, b_live_iv, b_nxt = okx_bulk_funding[leg.raw_symbol]
+                b_raw_fr, b_raw_next_fr, b_live_iv, b_nxt = _unpack_okx_bulk_row(okx_bulk_funding[leg.raw_symbol])
                 if b_live_iv is not None:
                     iv = b_live_iv
                 if b_nxt is not None:
                     nxt = b_nxt
                 if b_raw_fr is not None:
-                    cur_rate = b_raw_fr * 1e4 / max(1, iv)
+                    cur_rate = _norm_zero(b_raw_fr * 1e4 / max(1, iv))
+                # Do not retain stale cached predicted_rate_bps_h when fresh OKX funding omits nextFundingRate.
+                pred_rate = _norm_zero(b_raw_next_fr * 1e4 / max(1, iv)) if b_raw_next_fr is not None else None
             if b_nxt is None and leg.fetched_ts > 0 and (nxt <= leg.fetched_ts or cached_iv != max(1, int(iv))):
                 if cached_nxt > 0 and cached_iv == max(1, int(iv)):
                     nxt = self._advance_cached_settle_ts(cached_nxt, leg.fetched_ts, max(1, int(iv)))
                 else:
                     nxt = next_hourly_settle_ts(leg.fetched_ts, max(1, int(iv)))
-        elif leg.venue == "BITGET":
+        elif leg.venue in ("BITGET", "GATE"):
+            cached_iv = max(1, int(iv))
             if leg.interval_h > 0:
                 iv = leg.interval_h
-            if leg.next_settle_ts > 0:
-                nxt = leg.next_settle_ts
-        elif leg.venue == "GATE":
-            if leg.interval_h > 0:
-                iv = leg.interval_h
+                if cached_iv != iv:
+                    if leg.current_rate_bps_h is None:
+                        cur_rate = None
+                    if leg.predicted_rate_bps_h is None:
+                        pred_rate = None
             if leg.next_settle_ts > 0:
                 nxt = leg.next_settle_ts
         return LegMarketInfo(
@@ -972,6 +1085,7 @@ class PublicCarryFeed:
                 "r8_bps_h": r8,
                 "r24_bps_h": r24,
                 "current_rate_bps_h": cur_rate,
+                "predicted_rate_bps_h": pred_rate,
                 "interval_h": iv,
                 "next_settle_ts": nxt,
                 "prev_1h_price": cached.get("prev_1h_price", leg.prev_1h_price),
@@ -984,7 +1098,11 @@ class PublicCarryFeed:
         leg: LegMarketInfo,
         now_s: int,
         *,
-        okx_bulk_funding: Mapping[str, tuple[float | None, int | None, int | None]] | None = None,
+        okx_bulk_funding: Mapping[
+            str,
+            tuple[float | None, float | None, int | None, int | None] | tuple[float | None, int | None, int | None],
+        ]
+        | None = None,
     ) -> tuple[LegMarketInfo, dict[str, Any]]:
         """Fetch trailing 24h settlements & latest 2h 1h-candles without mutating shared cache."""
         start_s = now_s - 28 * HOUR
@@ -993,8 +1111,11 @@ class PublicCarryFeed:
         vol1h: float | None = leg.vol1h_usd
         nxt_settle = leg.next_settle_ts
         cur_rate_bps_h: float | None = leg.current_rate_bps_h
+        pred_rate_bps_h: float | None = leg.predicted_rate_bps_h
         live_iv: int | None = None
         raw_fr: float | None = None
+        raw_next_fr: float | None = None
+        okx_fr_refreshed = False
 
         if leg.venue == "HL":
             live_iv = 1
@@ -1047,7 +1168,8 @@ class PublicCarryFeed:
             q = urllib.parse.quote(leg.raw_symbol)
             bulk_row = okx_bulk_funding.get(leg.raw_symbol) if okx_bulk_funding else None
             if bulk_row is not None and bulk_row[0] is not None:
-                raw_fr, live_iv, nxt_from_fr = bulk_row
+                raw_fr, raw_next_fr, live_iv, nxt_from_fr = _unpack_okx_bulk_row(bulk_row)
+                okx_fr_refreshed = True
             else:
                 fr_resp = self._request(
                     f"{self._okx_base}/api/v5/public/funding-rate?instId={q}",
@@ -1056,9 +1178,10 @@ class PublicCarryFeed:
                 )
                 fr_cur = fr_resp.get("data", []) if isinstance(fr_resp, dict) else []
                 if fr_cur:
-                    raw_fr, live_iv, nxt_from_fr = _parse_okx_funding_row(fr_cur[0])
+                    raw_fr, raw_next_fr, live_iv, nxt_from_fr = _parse_okx_funding_row(fr_cur[0])
+                    okx_fr_refreshed = True
                 else:
-                    raw_fr, live_iv, nxt_from_fr = (None, None, None)
+                    raw_fr, raw_next_fr, live_iv, nxt_from_fr = (None, None, None, None)
             if nxt_from_fr is not None:
                 nxt_settle = nxt_from_fr
 
@@ -1188,17 +1311,25 @@ class PublicCarryFeed:
             iv = live_iv
         elif leg.venue == "BYBIT" and iv > 0 and iv != leg.interval_h:
             if cur_rate_bps_h is not None:
-                cur_rate_bps_h = cur_rate_bps_h * float(leg.interval_h) / float(iv)
+                cur_rate_bps_h = _norm_zero(cur_rate_bps_h * float(leg.interval_h) / float(iv))
+            if pred_rate_bps_h is not None:
+                pred_rate_bps_h = _norm_zero(pred_rate_bps_h * float(leg.interval_h) / float(iv))
             if leg.raw_symbol not in self._byb_explicit_nxt_raw and now_s > 0:
                 nxt_settle = next_hourly_settle_ts(now_s, iv)
-        if leg.venue == "OKX" and raw_fr is not None:
-            cur_rate_bps_h = raw_fr * 1e4 / max(1, iv)
+        if leg.venue == "OKX":
+            if raw_fr is not None:
+                cur_rate_bps_h = _norm_zero(raw_fr * 1e4 / max(1, iv))
+            if raw_next_fr is not None:
+                pred_rate_bps_h = _norm_zero(raw_next_fr * 1e4 / max(1, iv))
+            elif okx_fr_refreshed:
+                pred_rate_bps_h = None
         sorted_settles = tuple(sorted({int(ts): float(val) for ts, val in settle_events}.items()))
         entry = {
             "fetched_ts": now_s,
             "r8": r8,
             "r24": r24,
             "current_rate_bps_h": cur_rate_bps_h,
+            "predicted_rate_bps_h": pred_rate_bps_h,
             "iv": iv,
             "next_settle_ts": nxt_settle,
             "prev_1h_price": prev_1h,
@@ -1211,6 +1342,7 @@ class PublicCarryFeed:
                 "r8_bps_h": r8,
                 "r24_bps_h": r24,
                 "current_rate_bps_h": cur_rate_bps_h,
+                "predicted_rate_bps_h": pred_rate_bps_h,
                 "interval_h": iv,
                 "next_settle_ts": nxt_settle,
                 "prev_1h_price": prev_1h,
@@ -1224,7 +1356,11 @@ class PublicCarryFeed:
         leg: LegMarketInfo,
         now_s: int,
         *,
-        okx_bulk_funding: Mapping[str, tuple[float | None, int | None, int | None]] | None = None,
+        okx_bulk_funding: Mapping[
+            str,
+            tuple[float | None, float | None, int | None, int | None] | tuple[float | None, int | None, int | None],
+        ]
+        | None = None,
     ) -> LegMarketInfo:
         """Fetch trailing 24h settlements & latest 2h 1h-candles for one overlapping leg."""
         key = (leg.venue, leg.symbol)
@@ -1346,7 +1482,7 @@ class PublicCarryFeed:
                 succeeded_venues.append("BYBIT")
             except Exception as exc:
                 venue_errors["BYBIT"] = f"{type(exc).__name__}: {exc}"
-        okx_bulk_fr: dict[str, tuple[float | None, int | None, int | None]] = {}
+        okx_bulk_fr: dict[str, tuple[float | None, float | None, int | None, int | None]] = {}
         if "OKX" in self.venues:
             try:
                 tk = self._request(
@@ -1364,7 +1500,7 @@ class PublicCarryFeed:
                 except Exception:
                     fr_payload = None
                 if isinstance(fr_payload, dict):
-                    for row in fr_payload.get("data", []):
+                    for row in (fr_payload.get("data") or []):
                         if isinstance(row, dict) and row.get("instId"):
                             parsed = _parse_okx_funding_row(row)
                             if any(val is not None for val in parsed):
@@ -1378,6 +1514,24 @@ class PublicCarryFeed:
                     )
                 except Exception:
                     oi_payload = None
+                mark_payload = None
+                try:
+                    mark_payload = self._request(
+                        f"{self._okx_base}/api/v5/public/mark-price?instType=SWAP",
+                        None,
+                        headers=self._okx_headers,
+                    )
+                except Exception:
+                    mark_payload = None
+                index_payload = None
+                try:
+                    index_payload = self._request(
+                        f"{self._okx_base}/api/v5/market/index-tickers?quoteCcy=USDT",
+                        None,
+                        headers=self._okx_headers,
+                    )
+                except Exception:
+                    index_payload = None
                 _merge(
                     parse_okx_tickers(
                         self._okx_inst_cache,
@@ -1385,6 +1539,8 @@ class PublicCarryFeed:
                         fr_payload,
                         now_s=ts,
                         oi_payload=oi_payload,
+                        mark_payload=mark_payload,
+                        index_payload=index_payload,
                     )
                 )
                 succeeded_venues.append("OKX")

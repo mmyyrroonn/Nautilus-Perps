@@ -436,6 +436,7 @@ def _create_carry_strategy(
                 inversion_stop_bps_h=plan.risk.carry_inversion_stop_bps_h,
                 persist_mins=plan.risk.carry_inversion_persist_mins,
                 max_gap_secs=max(180, plan.runtime.slow_poll_secs * 2 + 30),
+                prefer_predicted_rate=plan.policy.prefer_predicted_funding_rate,
             )
             self._exit_defer_target_ts: dict[str, int] = {}
             self._exit_defer_loaded: set[str] = set()
@@ -1277,6 +1278,8 @@ def _create_carry_strategy(
                                         "r8_bps_h": leg.r8_bps_h,
                                         "r24_bps_h": leg.r24_bps_h,
                                         "current_rate_bps_h": leg.current_rate_bps_h,
+                                        "predicted_rate_bps_h": leg.predicted_rate_bps_h,
+                                        "premium_bps": leg.premium_bps,
                                         "fetched_ts": leg.fetched_ts,
                                     }
                                 )
@@ -1391,9 +1394,15 @@ def _create_carry_strategy(
                 for k in ("dex_oi_cap", "dex_oi_cap_unavailable", "oi_missing", "low_oi")
                 if skip_reasons.get(k)
             }
+            pred_skips = {
+                k: skip_reasons[k]
+                for k in ("predicted_rate_missing", "low_predicted_carry")
+                if skip_reasons.get(k)
+            }
             oi_suffix = f" oi_skip=({','.join(f'{k}:{v}' for k, v in oi_skips.items())})" if oi_skips else ""
+            pred_suffix = f" pred_skip=({','.join(f'{k}:{v}' for k, v in pred_skips.items())})" if pred_skips else ""
             self.log.info(
-                f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)}){oi_suffix}"
+                f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)}){oi_suffix}{pred_suffix}"
             )
             if not self._can_trade():
                 return
@@ -1414,19 +1423,12 @@ def _create_carry_strategy(
                 vmap = self.snapshot.get(str(pos["symbol"]), {})
                 ll, ls = vmap.get(str(pos["long_venue"])), vmap.get(str(pos["short_venue"]))
                 if ll and ls and str(pos["iid_long"]) in specs and str(pos["iid_short"]) in specs:
-                    fresh_l = ll.fetched_ts <= 0 or (now_s - ll.fetched_ts) <= max_slow_age_s
-                    fresh_s = ls.fetched_ts <= 0 or (now_s - ls.fetched_ts) <= max_slow_age_s
-                    rate_l = (ll.current_rate_bps_h if ll.current_rate_bps_h is not None else ll.r8_bps_h) if fresh_l else None
-                    rate_s = (ls.current_rate_bps_h if ls.current_rate_bps_h is not None else ls.r8_bps_h) if fresh_s else None
-                    live_c = (
-                        (Decimal(str(rate_s)) - Decimal(str(rate_l)))
-                        if (rate_l is not None and rate_s is not None)
-                        else None
-                    )
-                    inv_hit, _ = self.inversion_tracker.observe(
+                    inv_hit, _ = self.inversion_tracker.observe_legs(
                         position_id=pid,
-                        live_carry_bps_h=live_c,
+                        leg_l=ll,
+                        leg_s=ls,
                         now_s=now_s,
+                        max_slow_age_s=max_slow_age_s,
                     )
                     if inv_hit:
                         self.controller.start_sliced_close(
