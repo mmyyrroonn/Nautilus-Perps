@@ -155,6 +155,11 @@ def parse_gate_contracts(payload: Any) -> dict[str, tuple[InstrumentSpec, dict[s
                 nxt_ts = None
 
         fr_val = _parse_optional_float(row.get("funding_rate"), nonneg=False)
+        fr_ind_val = _parse_optional_float(row.get("funding_rate_indicative"), nonneg=False)
+        mark_px_raw = _parse_optional_float(row.get("mark_price"), nonneg=False)
+        index_px_raw = _parse_optional_float(row.get("index_price"), nonneg=False)
+        mark_px_val = mark_px_raw if (mark_px_raw is not None and mark_px_raw > 0.0) else None
+        index_px_val = index_px_raw if (index_px_raw is not None and index_px_raw > 0.0) else None
         pos_size = _parse_optional_float(row.get("position_size"), nonneg=True)
         is_rwa = str(row.get("contract_type") or "").strip().lower() in _GATE_RWA_CONTRACT_TYPES
 
@@ -177,6 +182,9 @@ def parse_gate_contracts(payload: Any) -> dict[str, tuple[InstrumentSpec, dict[s
             "fund_interval_h": iv_h,
             "funding_next_apply": nxt_ts,
             "funding_rate": fr_val,
+            "funding_rate_indicative": fr_ind_val,
+            "mark_price": mark_px_val,
+            "index_price": index_px_val,
             "quanto_multiplier": float(quanto_mult),
             "position_size": pos_size,
             "close_only": close_only,

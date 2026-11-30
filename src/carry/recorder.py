@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import gzip
 import json
 import logging
+import math
 import os
 from pathlib import Path
 from typing import IO, Any, Mapping, Sequence
@@ -107,6 +108,10 @@ class CarryRecorder:
                     "v1": leg.vol1h_usd,
                     "oi": leg.oi_usd,
                 }
+                if leg.predicted_rate_bps_h is not None and math.isfinite(leg.predicted_rate_bps_h):
+                    leg_row["pr"] = 0.0 if leg.predicted_rate_bps_h == 0.0 else float(leg.predicted_rate_bps_h)
+                if leg.premium_bps is not None and math.isfinite(leg.premium_bps):
+                    leg_row["prem"] = 0.0 if leg.premium_bps == 0.0 else float(leg.premium_bps)
                 if leg.at_oi_cap:
                     leg_row["oi_cap"] = True
                 if leg.oi_cap_unknown:
