@@ -158,16 +158,13 @@ class PaperVenueGateway:
         vid = f"PAPER-{uuid.uuid4().hex[:10]}"
         if ioc:
             if self.use_realistic_bbo:
-                if instrument_id in self._evicted_quotes:
-                    self.orders[client_order_id] = {
-                        "venue_order_id": vid, "instrument_id": instrument_id, "side": side, "post_only": False,
-                        "base_qty": base_qty, "filled_base_qty": Decimal("0"), "price": price,
-                        "avg_fill_price": None, "status": "CANCELED",
-                    }
-                    return OrderAck(client_order_id, vid, "CANCELED", Decimal("0"), None, reason="ioc_unfilled")
-                mid_fb = self.mids.get(instrument_id, price)
-                bid, ask = self.quotes.get(instrument_id, (mid_fb, mid_fb))
-                can_fill = (price >= ask and ask > 0) if side == "BUY" else (price <= bid and bid > 0)
+                quote = None if instrument_id in self._evicted_quotes else self.quotes.get(instrument_id)
+                if quote is not None:
+                    bid, ask = quote
+                    can_fill = (price >= ask and ask > 0) if side == "BUY" else (price <= bid and bid > 0)
+                else:
+                    bid, ask = Decimal("0"), Decimal("0")
+                    can_fill = False
                 if can_fill:
                     fill_px = ask if side == "BUY" else bid
                     self.orders[client_order_id] = {

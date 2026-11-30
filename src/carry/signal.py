@@ -223,6 +223,40 @@ def _passes_split_and_market_sanity(leg_l: LegMarketInfo, leg_s: LegMarketInfo, 
     return True, None
 
 
+def resolve_leg_funding_rate_bps_h(leg: LegMarketInfo, *, prefer_predicted: bool = False) -> float | None:
+    """Resolve effective hourly rate in bps/h, optionally preferring predicted next rate."""
+    if prefer_predicted and leg.predicted_rate_bps_h is not None and math.isfinite(leg.predicted_rate_bps_h):
+        return float(leg.predicted_rate_bps_h)
+    if leg.current_rate_bps_h is not None and math.isfinite(leg.current_rate_bps_h):
+        return float(leg.current_rate_bps_h)
+    if leg.r8_bps_h is not None and math.isfinite(leg.r8_bps_h):
+        return float(leg.r8_bps_h)
+    return None
+
+
+def check_entry_predicted_carry_gate(
+    leg_l: LegMarketInfo | None,
+    leg_s: LegMarketInfo | None,
+    policy: CarryPolicy,
+) -> str | None:
+    """Return skip reason if opt-in min_predicted_carry_bps_h fails or predicted rates are missing."""
+    if policy.min_predicted_carry_bps_h <= Decimal("0"):
+        return None
+    if (
+        leg_l is None
+        or leg_s is None
+        or leg_l.predicted_rate_bps_h is None
+        or leg_s.predicted_rate_bps_h is None
+        or not math.isfinite(leg_l.predicted_rate_bps_h)
+        or not math.isfinite(leg_s.predicted_rate_bps_h)
+    ):
+        return "predicted_rate_missing"
+    pred_carry = Decimal(str(leg_s.predicted_rate_bps_h)) - Decimal(str(leg_l.predicted_rate_bps_h))
+    if pred_carry < policy.min_predicted_carry_bps_h:
+        return "low_predicted_carry"
+    return None
+
+
 def _cex_entry_blackout_hit(leg_l: LegMarketInfo, leg_s: LegMarketInfo, policy: CarryPolicy, now_s: int) -> bool:
     """Avoid entering right before a multi-hour CEX settlement if that CEX leg is paying funding."""
     win_s = policy.cex_entry_blackout_before_settle_mins * 60
@@ -234,7 +268,10 @@ def _cex_entry_blackout_hit(leg_l: LegMarketInfo, leg_s: LegMarketInfo, policy: 
         if leg.next_settle_ts <= now_s:
             return True
         if leg.next_settle_ts - now_s <= win_s:
-            rate = leg.current_rate_bps_h if leg.current_rate_bps_h is not None else (leg.r8_bps_h or 0.0)
+            rate = resolve_leg_funding_rate_bps_h(
+                leg,
+                prefer_predicted=policy.prefer_predicted_funding_rate,
+            ) or 0.0
             # Positive rate -> longs pay shorts
             leg_paying = (rate > 0) if is_long else (rate < 0)
             if leg_paying:
@@ -252,7 +289,13 @@ def _first_future_settle_ts(next_settle_ts: int, iv_h: int, now_s: int) -> int:
     return ((int(now_s) // step_s) + 1) * step_s
 
 
-def estimate_first_settle_entry_tax_bps(leg_l: LegMarketInfo, leg_s: LegMarketInfo, now_s: int) -> float:
+def estimate_first_settle_entry_tax_bps(
+    leg_l: LegMarketInfo,
+    leg_s: LegMarketInfo,
+    now_s: int,
+    *,
+    prefer_predicted: bool = False,
+) -> float:
     """Estimate adverse first-settlement cashflow imbalance ('entry tax') across differing/mid-cycle intervals."""
     max_tax = 0.0
     for pay_leg, pay_is_long, other_leg, other_is_long in (
@@ -262,8 +305,8 @@ def estimate_first_settle_entry_tax_bps(leg_l: LegMarketInfo, leg_s: LegMarketIn
         pay_iv = int(pay_leg.interval_h)
         if pay_iv < 2 or pay_leg.next_settle_ts <= now_s:
             continue
-        pay_rate = pay_leg.current_rate_bps_h if pay_leg.current_rate_bps_h is not None else pay_leg.r8_bps_h
-        other_rate = other_leg.current_rate_bps_h if other_leg.current_rate_bps_h is not None else other_leg.r8_bps_h
+        pay_rate = resolve_leg_funding_rate_bps_h(pay_leg, prefer_predicted=prefer_predicted)
+        other_rate = resolve_leg_funding_rate_bps_h(other_leg, prefer_predicted=prefer_predicted)
         if pay_rate is None or other_rate is None:
             continue
         pay_is_paying = (pay_rate > 0.0) if pay_is_long else (pay_rate < 0.0)
@@ -296,10 +339,12 @@ def estimate_min_hold_window_net_funding_bps(
     leg_s: LegMarketInfo,
     now_s: int,
     min_hold_h: int,
+    *,
+    prefer_predicted: bool = False,
 ) -> tuple[float, bool]:
     """Compute merged signed funding in (now_s, now_s + min_hold_h] and flag post-horizon receiving leg."""
-    rate_l = leg_l.current_rate_bps_h if leg_l.current_rate_bps_h is not None else leg_l.r8_bps_h
-    rate_s = leg_s.current_rate_bps_h if leg_s.current_rate_bps_h is not None else leg_s.r8_bps_h
+    rate_l = resolve_leg_funding_rate_bps_h(leg_l, prefer_predicted=prefer_predicted)
+    rate_s = resolve_leg_funding_rate_bps_h(leg_s, prefer_predicted=prefer_predicted)
     if rate_l is None or rate_s is None:
         return 0.0, False
 
@@ -382,6 +427,11 @@ def evaluate_entry_candidates(
                         c_live = leg_s.current_rate_bps_h - leg_l.current_rate_bps_h
                         if c_live < float(policy.exit_carry_8h_bps_h):
                             continue
+                    pred_err = check_entry_predicted_carry_gate(leg_l, leg_s, policy)
+                    if pred_err is not None:
+                        if skip_reasons_out is not None:
+                            skip_reasons_out[pred_err] = skip_reasons_out.get(pred_err, 0) + 1
+                        continue
                     mid = 0.5 * (leg_l.mid + leg_s.mid)
                     basis = (leg_s.mid - leg_l.mid) / mid * 1e4
                     if not (min_eb <= basis <= max_eb):
@@ -391,11 +441,14 @@ def evaluate_entry_candidates(
                         continue
                     if _cex_entry_blackout_hit(leg_l, leg_s, policy, now_s):
                         continue
-                    entry_tax_bps = estimate_first_settle_entry_tax_bps(leg_l, leg_s, now_s)
+                    prefer_pred = policy.prefer_predicted_funding_rate
+                    entry_tax_bps = estimate_first_settle_entry_tax_bps(
+                        leg_l, leg_s, now_s, prefer_predicted=prefer_pred
+                    )
                     if entry_tax_bps > 0.0 and min(c8, c24) * policy.min_hold_h <= entry_tax_bps:
                         continue
                     win_net_bps, recv_after_h = estimate_min_hold_window_net_funding_bps(
-                        leg_l, leg_s, now_s, policy.min_hold_h
+                        leg_l, leg_s, now_s, policy.min_hold_h, prefer_predicted=prefer_pred
                     )
                     if recv_after_h and win_net_bps < 0.0 and (-win_net_bps) >= min(c8, c24) * policy.min_hold_h - 1e-12:
                         if vetoed_window_pairs_out is not None:
@@ -514,10 +567,12 @@ def _dual_leg_window_net_funding_bps(
     leg_s: LegMarketInfo,
     now_s: int,
     end_ts: int,
+    *,
+    prefer_predicted: bool = False,
 ) -> float | None:
     """Compute merged signed funding in (now_s, end_ts] across both legs, or None if missing rates."""
-    rate_l = leg_l.current_rate_bps_h if leg_l.current_rate_bps_h is not None else leg_l.r8_bps_h
-    rate_s = leg_s.current_rate_bps_h if leg_s.current_rate_bps_h is not None else leg_s.r8_bps_h
+    rate_l = resolve_leg_funding_rate_bps_h(leg_l, prefer_predicted=prefer_predicted)
+    rate_s = resolve_leg_funding_rate_bps_h(leg_s, prefer_predicted=prefer_predicted)
     if rate_l is None or rate_s is None:
         return None
     window_net_bps = 0.0
@@ -546,12 +601,13 @@ def select_cex_exit_defer_ts(
     if pinned_defer_ts is not None and now_s >= pinned_defer_ts:
         return None
 
+    prefer_pred = policy.prefer_predicted_funding_rate
     candidates: list[int] = []
     for leg, is_long in ((leg_l, True), (leg_s, False)):
         if leg.venue not in CEX_VENUES or leg.interval_h < 2 or leg.next_settle_ts <= now_s:
             continue
         if leg.next_settle_ts - now_s <= defer_s:
-            rate = leg.current_rate_bps_h if leg.current_rate_bps_h is not None else (leg.r8_bps_h or 0.0)
+            rate = resolve_leg_funding_rate_bps_h(leg, prefer_predicted=prefer_pred) or 0.0
             leg_receiving = (rate < 0) if is_long else (rate > 0)
             if leg_receiving:
                 candidates.append(int(leg.next_settle_ts))
@@ -565,11 +621,15 @@ def select_cex_exit_defer_ts(
     if pinned_defer_ts is not None:
         if pinned_defer_ts not in uniq:
             return None
-        net_bps = _dual_leg_window_net_funding_bps(leg_l, leg_s, now_s, pinned_defer_ts)
+        net_bps = _dual_leg_window_net_funding_bps(
+            leg_l, leg_s, now_s, pinned_defer_ts, prefer_predicted=prefer_pred
+        )
         return pinned_defer_ts if (net_bps is not None and net_bps > 1e-12) else None
 
     for target_ts in uniq:
-        net_bps = _dual_leg_window_net_funding_bps(leg_l, leg_s, now_s, target_ts)
+        net_bps = _dual_leg_window_net_funding_bps(
+            leg_l, leg_s, now_s, target_ts, prefer_predicted=prefer_pred
+        )
         if net_bps is not None and net_bps > 1e-12:
             return target_ts
     return None
@@ -713,8 +773,14 @@ def should_exit_basis_harvest(
                 c8 = float(leg_s.r8_bps_h) - float(leg_l.r8_bps_h)
                 if math.isfinite(c8):
                     carry_vals.append(c8)
-            rate_l = leg_l.current_rate_bps_h if leg_l.current_rate_bps_h is not None else leg_l.r8_bps_h
-            rate_s = leg_s.current_rate_bps_h if leg_s.current_rate_bps_h is not None else leg_s.r8_bps_h
+            rate_l = resolve_leg_funding_rate_bps_h(
+                leg_l,
+                prefer_predicted=policy.prefer_predicted_funding_rate,
+            )
+            rate_s = resolve_leg_funding_rate_bps_h(
+                leg_s,
+                prefer_predicted=policy.prefer_predicted_funding_rate,
+            )
             if rate_l is not None and rate_s is not None:
                 live_c = float(rate_s) - float(rate_l)
                 if math.isfinite(live_c):
@@ -734,7 +800,13 @@ def should_exit_basis_harvest(
             pinned_defer_ts=pinned_defer_ts,
         )
         if defer_ts is not None:
-            net_win = _dual_leg_window_net_funding_bps(leg_l, leg_s, now_s, defer_ts)
+            net_win = _dual_leg_window_net_funding_bps(
+                leg_l,
+                leg_s,
+                now_s,
+                defer_ts,
+                prefer_predicted=policy.prefer_predicted_funding_rate,
+            )
             if net_win is None or net_win > 1e-12:
                 return False, "defer_collect_cex_settlement"
     elif pinned_defer_ts is not None and now_s < pinned_defer_ts:

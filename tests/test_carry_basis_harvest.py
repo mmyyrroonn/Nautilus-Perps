@@ -85,6 +85,7 @@ def test_basis_harvest_config_validation_and_fingerprint_invariance(tmp_path: Pa
     live_plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
     bitget_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-bitget.toml")
     gate_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-gate.toml")
+    seven_v_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
 
     assert (
         replace(paper_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper.sqlite3")).fingerprint()
@@ -100,6 +101,7 @@ def test_basis_harvest_config_validation_and_fingerprint_invariance(tmp_path: Pa
         ("carry-live.toml", live_plan),
         ("carry-paper-bitget.toml", bitget_plan),
         ("carry-paper-gate.toml", gate_plan),
+        ("carry-paper-7v.toml", seven_v_plan),
     ):
         base_text = (REPO_ROOT / "config" / name).read_text(encoding="utf-8")
         for z_min, z_hor in (('"0"', '"0"'), ('"0.00"', '"0.0"'), ("0", "0")):
@@ -346,6 +348,29 @@ def test_should_exit_basis_harvest_hurdles_and_carry_spikes() -> None:
         policy=pol_h10,
         now_s=t0,
     ) == (False, "missing_carry_rate")
+
+    # prefer_predicted_funding_rate (#188 integration): False uses current_rate (2.0 -> harvest), True uses predicted (5.0 -> hurdle suppresses)
+    ls_pred_spike = replace(ls_mod, predicted_rate_bps_h=5.0)
+    assert should_exit_basis_harvest(
+        entry_exec_basis_bps=40.0,
+        leg_l=ll_mod,
+        leg_s=ls_pred_spike,
+        long_bbo=bbo_l,
+        short_bbo=bbo_s,
+        rt_fee_bps=D("18"),
+        policy=pol_h10,
+        now_s=t0,
+    ) == (True, "basis_harvest")
+    assert should_exit_basis_harvest(
+        entry_exec_basis_bps=40.0,
+        leg_l=ll_mod,
+        leg_s=ls_pred_spike,
+        long_bbo=bbo_l,
+        short_bbo=bbo_s,
+        rt_fee_bps=D("18"),
+        policy=replace(pol_h10, prefer_predicted_funding_rate=True),
+        now_s=t0,
+    ) == (False, "carry_opportunity_exceeds_harvest")
 
 
 def test_basis_harvest_cex_settlement_defer_coordination_and_restart(
