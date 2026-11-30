@@ -1233,3 +1233,140 @@ def test_gate_public_quote_feed_stop_cancels_stalled_handshake_without_subscribi
         if srv_loop is not None and not srv_loop.is_closed() and srv_stop is not None:
             srv_loop.call_soon_threadsafe(srv_stop.set)
         t.join(timeout=3.0)
+
+
+def test_gate_withdrawn_ask_blocks_emergency_close_market_buy_until_bbo_returns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gate_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-gate.toml")
+    now_s = 1_800_000_000
+    clock = [float(now_s + 2)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    led = CarryLedger(tmp_path / "emergency_close_empty_book.sqlite3", gate_plan.fingerprint(), ledger_domain="paper")
+    pub_feed = GatePublicQuoteFeed(ws_url="ws://127.0.0.1:9")
+    strat = _create_carry_strategy(gate_plan, led, mode="paper", gate_quote_feed=pub_feed)
+    monkeypatch.setattr(
+        type(strat),
+        "log",
+        property(lambda _s: SimpleNamespace(info=lambda _m: None, warning=lambda _m: None, error=lambda _m: None, debug=lambda _m: None)),
+    )
+    try:
+        iid_hl = "BTC-USD-PERP.HYPERLIQUID"
+        iid_gate = "BTC_USDT-PERP.GATE"
+        spec_hl = InstrumentSpec(iid_hl, "HL", size_increment=D("0.0001"), contract_multiplier=D("1"), price_increment=D("0.1"))
+        spec_gate = InstrumentSpec(iid_gate, "GATE", size_increment=D("1"), contract_multiplier=D("0.0001"), price_increment=D("0.1"))
+        specs = {iid_hl: spec_hl, iid_gate: spec_gate}
+        assert strat.paper_gateway is not None
+        strat.paper_gateway.register_spec(spec_hl, D("60000"))
+        strat.paper_gateway.register_spec(spec_gate, D("60000"))
+
+        pid = "BTC-emclose-1"
+        qty = D("0.0008")
+        led.create_position(
+            position_id=pid,
+            symbol="BTC",
+            long_venue="HL",
+            short_venue="GATE",
+            iid_long=iid_hl,
+            iid_short=iid_gate,
+            opened_ts=now_s - 600,
+            entry_l=60000.0,
+            entry_s=60000.0,
+            entry_basis_bps=0.0,
+            target_base_qty=qty,
+        )
+        led.update_position_status(pid, status="OPEN", ts_s=now_s - 600, long_base_qty=qty, short_base_qty=qty)
+
+        # Seed valid two-sided BBOs at T, then withdraw Gate ask at T + 1
+        strat._ingest_quote(iid_hl, 59999.0, 60001.0, now_s * 1_000_000_000)
+        pub_feed._handle_public_message(
+            json.dumps(
+                {
+                    "channel": "futures.book_ticker",
+                    "event": "update",
+                    "result": {"t": now_s * 1000, "s": "BTC_USDT", "b": "59999", "B": 10, "a": "60001", "A": 10},
+                }
+            )
+        )
+        strat._drain_external_events()
+        pub_feed._handle_public_message(
+            json.dumps(
+                {
+                    "channel": "futures.book_ticker",
+                    "event": "update",
+                    "result": {"t": (now_s + 1) * 1000, "s": "BTC_USDT", "b": "59999", "B": 10, "a": "", "A": 0},
+                }
+            )
+        )
+        strat._drain_external_events()
+        assert iid_gate not in strat.live_quotes
+        assert iid_gate not in strat.paper_gateway.quotes
+        assert iid_gate not in strat.paper_gateway.mids
+
+        # Trigger emergency close: HL closes cleanly, evicted Gate ask REJECTS instead of filling at Decimal("1")
+        strat.controller.emergency_close_position(
+            pid,
+            specs=specs,
+            reason="basis_stop_30m",
+            now_s=now_s + 2,
+            live_mids=strat.live_mids,
+        )
+        pos_closing = led.active_positions()[pid]
+        assert pos_closing["status"] == "CLOSING"
+        assert D(pos_closing["long_base_qty"]) == D("0")
+        assert D(pos_closing["short_base_qty"]) == qty
+        assert pid in strat.controller._active_emergency_closes
+
+        em_orders = [
+            dict(r)
+            for r in led.conn.execute(
+                "SELECT * FROM orders WHERE position_id=? ORDER BY created_ts ASC, rowid ASC",
+                (pid,),
+            ).fetchall()
+        ]
+        gate_rejected = [o for o in em_orders if o["role"] == "EMERGENCY_CLOSE_SHORT"]
+        assert len(gate_rejected) == 1
+        assert gate_rejected[0]["status"] == "REJECTED"
+        assert D(gate_rejected[0]["filled_base_qty"]) == D("0")
+        assert not any(
+            o["instrument_id"] == iid_gate and D(o["filled_base_qty"]) > D("0")
+            for o in strat.paper_gateway.orders.values()
+        )
+
+        # Advance past 2s retry backoff, restore valid Gate BBO (60000 / 60002), and reconcile retry
+        clock[0] = float(now_s + 5)
+        pub_feed._handle_public_message(
+            json.dumps(
+                {
+                    "channel": "futures.book_ticker",
+                    "event": "update",
+                    "result": {"t": (now_s + 5) * 1000, "s": "BTC_USDT", "b": "60000", "B": 10, "a": "60002", "A": 10},
+                }
+            )
+        )
+        strat._drain_external_events()
+        assert strat.live_quotes[iid_gate] == (60000.0, 60002.0)
+
+        strat.controller.poll_active_orders(live_mids=strat.live_mids, now_s=now_s + 5, live_quotes=strat.live_quotes)
+        assert pid not in led.active_positions()
+        assert pid not in strat.controller._active_emergency_closes
+
+        closed_row = dict(led.conn.execute("SELECT * FROM positions WHERE position_id=?", (pid,)).fetchone())
+        assert closed_row["status"] == "CLOSED"
+        assert D(closed_row["long_base_qty"]) == D("0")
+        assert D(closed_row["short_base_qty"]) == D("0")
+
+        gate_orders = [
+            dict(r)
+            for r in led.conn.execute(
+                "SELECT * FROM orders WHERE position_id=? AND role='EMERGENCY_CLOSE_SHORT' ORDER BY rowid ASC",
+                (pid,),
+            ).fetchall()
+        ]
+        assert [o["status"] for o in gate_orders] == ["REJECTED", "FILLED"]
+        assert D(gate_orders[1]["filled_base_qty"]) == qty
+        assert D(gate_orders[1]["price"]) == D("60002")
+        assert abs(D(closed_row["price_pnl_usd"])) < D("1")
+    finally:
+        led.close()

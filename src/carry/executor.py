@@ -210,11 +210,21 @@ class PaperVenueGateway:
     ) -> OrderAck:
         base_qty = self._base_qty(instrument_id, qty_contracts)
         vid = f"PAPER-{uuid.uuid4().hex[:10]}"
-        if self.use_realistic_bbo and instrument_id in self.quotes:
+        px: Decimal | None
+        if self.use_realistic_bbo and instrument_id in self._evicted_quotes:
+            px = None
+        elif self.use_realistic_bbo and instrument_id in self.quotes:
             bid, ask = self.quotes[instrument_id]
             px = ask if side == "BUY" else bid
         else:
             px = self.mids.get(instrument_id, Decimal("1"))
+        if px is None or px <= 0:
+            self.orders[client_order_id] = {
+                "venue_order_id": vid, "instrument_id": instrument_id, "side": side, "post_only": False,
+                "base_qty": base_qty, "filled_base_qty": Decimal("0"), "price": None,
+                "avg_fill_price": None, "status": "REJECTED",
+            }
+            return OrderAck(client_order_id, vid, "REJECTED", Decimal("0"), None, reason="quote_evicted")
         self.orders[client_order_id] = {
             "venue_order_id": vid, "instrument_id": instrument_id, "side": side, "post_only": False,
             "base_qty": base_qty, "filled_base_qty": base_qty, "price": px,
