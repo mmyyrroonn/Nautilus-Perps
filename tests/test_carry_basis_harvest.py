@@ -7,6 +7,7 @@ import gzip
 import json
 from pathlib import Path
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -899,3 +900,726 @@ def test_replay_basis_harvest_parity_and_param_scan(
     assert rep_bnc["diagnostics"]["basis_harvest_bounces"] >= 1
     assert rep_bnc["diagnostics"]["basis_harvest_defers"] >= 1
     assert "basis_harvest" in rep_bnc["by_close_reason"]
+
+
+def test_basis_harvest_missing_bbo_blocks_rest_mid_dual_taker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t0 = 1_800_000_000
+    plan_base = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = replace(
+        plan_base,
+        state_path=tmp_path / "guard_bbo.sqlite3",
+        policy=replace(
+            plan_base.policy,
+            basis_harvest_min_net_bps=D("20"),
+            basis_harvest_horizon_h=D("0"),
+        ),
+        runtime=replace(
+            plan_base.runtime,
+            maker_max_attempts=1,
+            close_vacuum_defer_max_secs=5,
+            max_close_cross_spread_bps=D("10"),
+        ),
+    )
+    led = CarryLedger(plan.state_path, plan.fingerprint(), ledger_domain="paper")
+    gw = DelayedAsyncVenueGateway()
+    spec_l = InstrumentSpec("SOL-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.1"), price_increment=D("0.01"))
+    spec_s = InstrumentSpec("SOL-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), price_increment=D("0.01"))
+    gw.register_spec(spec_l)
+    gw.register_spec(spec_s)
+    specs = {spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}
+    ctrl = CarryExecutionController(ledger=led, gateway=gw, risk=plan.risk, runtime=plan.runtime, policy=plan.policy)
+
+    led.create_position(
+        position_id="GRD-1",
+        symbol="SOL",
+        long_venue="HL",
+        short_venue="OKX",
+        iid_long=spec_l.instrument_id,
+        iid_short=spec_s.instrument_id,
+        opened_ts=t0 - 300,
+        entry_l=100.0,
+        entry_s=100.4,
+        entry_basis_bps=40.0,
+        target_base_qty=D("1.0"),
+    )
+    led.update_position_status(
+        "GRD-1", status="CLOSING", ts_s=t0 - 1, long_base_qty=D("1.0"), short_base_qty=D("1.0"), close_reason="basis_harvest"
+    )
+    # Force exhausted maker attempts AND expired vacuum defer while OKX live BBO is missing and REST mids exist
+    ctrl._slice_attempts["GRD-1"] = plan.runtime.maker_max_attempts
+    led.record_close_vacuum_defer_start(
+        "GRD-1",
+        reason="basis_harvest:missing_bbo",
+        spread_bps=D("0"),
+        deadline_secs=plan.runtime.close_vacuum_defer_max_secs,
+        ts_s=t0 - 20,
+    )
+    partial_quotes = {spec_l.instrument_id: (100.19, 100.21)}
+    rest_mids = {spec_l.instrument_id: 100.20, spec_s.instrument_id: 100.00}
+    submitted_before = len(gw.submitted)
+    assert ctrl.advance_pending_slices(specs=specs, quotes=partial_quotes, mids=rest_mids, now_s=t0) == []
+    assert len(gw.submitted) == submitted_before
+    pos_grd = led.active_positions()["GRD-1"]
+    assert pos_grd["status"] == "OPEN"
+    assert pos_grd["close_reason"] is None
+
+    # Disappeared harvest edge also refuses subsequent dual-taker slice and reverts safely to OPEN
+    led.update_position_status("GRD-1", status="CLOSING", ts_s=t0 + 1, close_reason="basis_harvest")
+    ctrl._slice_attempts["GRD-1"] = plan.runtime.maker_max_attempts
+    wide_quotes = {spec_l.instrument_id: (99.99, 100.01), spec_s.instrument_id: (100.39, 100.41)}
+    assert ctrl.advance_pending_slices(
+        specs=specs,
+        quotes=wide_quotes,
+        mids={spec_l.instrument_id: 100.00, spec_s.instrument_id: 100.40},
+        now_s=t0 + 2,
+    ) == []
+    assert len(gw.submitted) == submitted_before
+    assert led.active_positions()["GRD-1"]["status"] == "OPEN"
+
+    # Risk-preempted CLOSING(soft_margin_guard_20pct) STILL falls back to REST-mid dual-taker
+    led.update_position_status("GRD-1", status="CLOSING", ts_s=t0 + 3, close_reason="soft_margin_guard_20pct")
+    ctrl._slice_attempts["GRD-1"] = plan.runtime.maker_max_attempts
+    led.record_close_vacuum_defer_start(
+        "GRD-1",
+        reason="soft_margin_guard_20pct:missing_bbo",
+        spread_bps=D("0"),
+        deadline_secs=plan.runtime.close_vacuum_defer_max_secs,
+        ts_s=t0 - 20,
+    )
+    assert "GRD-1" in ctrl.advance_pending_slices(specs=specs, quotes=partial_quotes, mids=rest_mids, now_s=t0 + 4)
+    assert len(gw.submitted) == submitted_before + 2
+    assert {o["order_type"] for o in gw.submitted[-2:]} == {"IOC"}
+    last_roles = {
+        r["role"]
+        for r in led.conn.execute(
+            "SELECT role FROM orders WHERE client_order_id IN (?, ?)",
+            (gw.submitted[-2]["client_order_id"], gw.submitted[-1]["client_order_id"]),
+        ).fetchall()
+    }
+    assert last_roles == {"TAKER_CLOSE"}
+
+    # Imbalanced CLOSING(basis_harvest) STILL closes the residual leg using REST mids when opposite BBO is missing
+    led.create_position(
+        position_id="IMB-1",
+        symbol="ETH",
+        long_venue="HL",
+        short_venue="OKX",
+        iid_long="ETH-USD-PERP.HYPERLIQUID",
+        iid_short="ETH-USDT-SWAP.OKX",
+        opened_ts=t0 - 300,
+        entry_l=2000.0,
+        entry_s=2008.0,
+        entry_basis_bps=40.0,
+        target_base_qty=D("1.0"),
+    )
+    eth_l = InstrumentSpec("ETH-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.1"), price_increment=D("0.01"))
+    eth_s = InstrumentSpec("ETH-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), price_increment=D("0.01"))
+    gw.register_spec(eth_l)
+    gw.register_spec(eth_s)
+    specs_imb = {**specs, eth_l.instrument_id: eth_l, eth_s.instrument_id: eth_s}
+    led.update_position_status(
+        "IMB-1", status="CLOSING", ts_s=t0 + 5, long_base_qty=D("0.8"), short_base_qty=D("0.2"), close_reason="basis_harvest"
+    )
+    sub_before_imb = len(gw.submitted)
+    assert "IMB-1" in ctrl.advance_pending_slices(
+        specs=specs_imb,
+        quotes={eth_l.instrument_id: (2000.0, 2000.5)},  # eth_s missing
+        mids={eth_l.instrument_id: 2000.25, eth_s.instrument_id: 2000.0},
+        now_s=t0 + 6,
+    )
+    assert len(gw.submitted) == sub_before_imb + 2
+    led.close()
+
+    # Runtime _on_fast_risk_timer cancels resting maker & reverts when one BBO goes stale/missing
+    clock = [float(t0)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    plan_rt = replace(plan, state_path=tmp_path / "rt_missing_bbo.sqlite3")
+    led_rt = CarryLedger(plan_rt.state_path, plan_rt.fingerprint(), ledger_domain="paper")
+    strat = _create_carry_strategy(plan_rt, led_rt, mode="paper")
+    strat._specs_from_cache = lambda: specs
+    strat.paper_gateway.register_spec(spec_l, D("100.10"))
+    strat.paper_gateway.register_spec(spec_s, D("99.90"))
+    led_rt.create_position(
+        position_id="RT-MISS",
+        symbol="SOL",
+        long_venue="HL",
+        short_venue="OKX",
+        iid_long=spec_l.instrument_id,
+        iid_short=spec_s.instrument_id,
+        opened_ts=t0 - 300,
+        entry_l=100.0,
+        entry_s=100.4,
+        entry_basis_bps=40.0,
+        target_base_qty=D("1.0"),
+    )
+    led_rt.update_position_status("RT-MISS", status="OPEN", ts_s=t0 - 290, long_base_qty=D("1.0"), short_base_qty=D("1.0"))
+    strat._ingest_quote(spec_l.instrument_id, 100.09, 100.11, int(clock[0] * 1e9))
+    strat._ingest_quote(spec_s.instrument_id, 99.89, 99.91, int(clock[0] * 1e9))
+    strat._on_fast_risk_timer(None)
+    assert led_rt.active_positions()["RT-MISS"]["status"] == "CLOSING"
+    assert strat.controller.has_active_maker_for_position("RT-MISS")
+
+    # Expire OKX BBO past quote_stale_secs while keeping REST mid available
+    clock[0] = float(t0 + plan_rt.runtime.quote_stale_secs + 2)
+    strat._ingest_quote(spec_l.instrument_id, 100.09, 100.11, int(clock[0] * 1e9))
+    strat._on_fast_risk_timer(None)
+    assert led_rt.active_positions()["RT-MISS"]["status"] == "OPEN"
+    assert not strat.controller.has_active_maker_for_position("RT-MISS")
+    led_rt.close()
+
+    # Replay: missing/stale BBO on balanced CLOSING(basis_harvest) must NOT fall back to REST-mid dual-taker
+    hl_iid, okx_iid = spec_l.instrument_id, spec_s.instrument_id
+    tape_miss = tmp_path / "tape_miss_bbo"
+    tape_miss.mkdir()
+    _write_gz(
+        tape_miss / "slow_snapshots_20270120.jsonl.gz",
+        [
+            {
+                "ts": t0,
+                "legs": [
+                    _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + HOUR, r8=0.0, cr=0.0, b=99.98, a=100.02),
+                    _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=2.0, cr=2.0, b=100.38, a=100.42),
+                ],
+            },
+            {
+                "ts": t0 + 1800,
+                "legs": [
+                    _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + HOUR, r8=0.0, cr=0.0, b=100.24, a=100.26),
+                    _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=0.5, cr=0.5, b=99.99, a=100.01),
+                ],
+            },
+        ],
+    )
+    _write_gz(
+        tape_miss / "fast_bbo_20270120.jsonl.gz",
+        [
+            {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+            {"ts": t0 + 1.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+            # At +1798s both BBOs converge -> starts CLOSING(basis_harvest); slice 1 fills at +1799s leaving 0.5 SOL open
+            {"ts": t0 + 1798.0, "iid": okx_iid, "b": 99.99, "a": 100.01, "m": 100.00},
+            {"ts": t0 + 1798.1, "iid": hl_iid, "b": 100.19, "a": 100.21, "m": 100.20},
+            {"ts": t0 + 1799.0, "iid": hl_iid, "b": 100.22, "a": 100.24, "m": 100.23},
+            # Now stop sending OKX ticks while HL refreshes past quote_stale_secs (15s) -> OKX BBO goes stale, REST mid exists
+            {"ts": t0 + 1825.0, "iid": hl_iid, "b": 100.19, "a": 100.21, "m": 100.20},
+        ],
+    )
+    rep_miss = replay_tape(
+        tape_dir=tape_miss,
+        plan=plan,
+        runtime_override=replace(plan.runtime, maker_max_attempts=1, close_vacuum_defer_max_secs=2),
+        execution_mode="hybrid",
+    )
+    assert rep_miss["summary"]["total_trades"] == 0
+    assert rep_miss["summary"]["open_positions_count"] == 1
+    assert rep_miss["open_positions"][0]["status"] == "OPEN"
+    assert D(rep_miss["open_positions"][0]["long_base_qty"]) > D("0")
+
+
+def test_basis_harvest_pinned_defer_survives_stale_slow_legs_horizon_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t0 = 1_800_000_000
+    defer_ts = t0 + 900
+    pol = CarryPolicy(basis_harvest_min_net_bps=D("20"), basis_harvest_horizon_h=D("0"))
+    bbo_l = (100.24, 100.26)
+    bbo_s = (99.99, 100.01)
+
+    assert should_exit_basis_harvest(
+        entry_exec_basis_bps=40.0,
+        leg_l=None,
+        leg_s=None,
+        long_bbo=bbo_l,
+        short_bbo=bbo_s,
+        rt_fee_bps=D("18"),
+        policy=pol,
+        now_s=t0 + 300,
+        pinned_defer_ts=defer_ts,
+    ) == (False, "defer_collect_cex_settlement")
+
+    assert should_exit_basis_harvest(
+        entry_exec_basis_bps=40.0,
+        leg_l=None,
+        leg_s=None,
+        long_bbo=bbo_l,
+        short_bbo=bbo_s,
+        rt_fee_bps=D("18"),
+        policy=pol,
+        now_s=defer_ts,
+        pinned_defer_ts=defer_ts,
+    ) == (True, "basis_harvest")
+
+    # End-to-end runtime check with stale slow snapshot & horizon_h=0
+    plan_base = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = replace(
+        plan_base,
+        state_path=tmp_path / "stale_pin.sqlite3",
+        policy=replace(plan_base.policy, basis_harvest_min_net_bps=D("20"), basis_harvest_horizon_h=D("0")),
+    )
+    led = CarryLedger(plan.state_path, plan.fingerprint(), ledger_domain="paper")
+    clock = [float(t0 + 300)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    spec_l = InstrumentSpec("AAAUSDT-LINEAR.BYBIT", "BYBIT", size_increment=D("0.1"), price_increment=D("0.01"))
+    spec_s = InstrumentSpec("AAA-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), price_increment=D("0.01"))
+    specs = {spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}
+    strat = _create_carry_strategy(plan, led, mode="paper")
+    strat._specs_from_cache = lambda: specs
+    led.create_position(
+        position_id="PIN-STALE",
+        symbol="AAA",
+        long_venue="BYBIT",
+        short_venue="OKX",
+        iid_long=spec_l.instrument_id,
+        iid_short=spec_s.instrument_id,
+        opened_ts=t0 - 1800,
+        entry_l=100.0,
+        entry_s=100.4,
+        entry_basis_bps=40.0,
+        target_base_qty=D("1"),
+    )
+    led.update_position_status("PIN-STALE", status="OPEN", ts_s=t0 - 1790, long_base_qty=D("1"), short_base_qty=D("1"))
+    led.record_exit_defer_target("PIN-STALE", target_ts=defer_ts, ts_s=t0)
+    # Slow legs fetched long ago (stale)
+    strat.snapshot = {
+        "AAA": {
+            "BYBIT": replace(_make_leg("BYBIT", "AAA", interval_h=8, next_settle_ts=defer_ts), fetched_ts=t0 - 5000),
+            "OKX": replace(_make_leg("OKX", "AAA", interval_h=8, next_settle_ts=defer_ts + 3600), fetched_ts=t0 - 5000),
+        }
+    }
+    strat._ingest_quote(spec_l.instrument_id, bbo_l[0], bbo_l[1], int(clock[0] * 1e9))
+    strat._ingest_quote(spec_s.instrument_id, bbo_s[0], bbo_s[1], int(clock[0] * 1e9))
+    strat._on_fast_risk_timer(None)
+    assert led.active_positions()["PIN-STALE"]["status"] == "OPEN"
+    assert led.get_exit_defer_target_ts("PIN-STALE") == defer_ts
+
+    clock[0] = float(defer_ts)
+    strat._ingest_quote(spec_l.instrument_id, bbo_l[0], bbo_l[1], int(clock[0] * 1e9))
+    strat._ingest_quote(spec_s.instrument_id, bbo_s[0], bbo_s[1], int(clock[0] * 1e9))
+    strat._on_fast_risk_timer(None)
+    assert led.active_positions()["PIN-STALE"]["status"] == "CLOSING"
+    assert led.active_positions()["PIN-STALE"]["close_reason"] == "basis_harvest"
+    led.close()
+
+
+def test_post_settlement_fast_close_funding_entitlement_live_and_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t0 = 1_800_000_000
+    settle_ts = t0 + HOUR
+    plan_base = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = replace(plan_base, state_path=tmp_path / "settle_entitle.sqlite3")
+    led = CarryLedger(plan.state_path, plan.fingerprint(), ledger_domain="paper")
+    clock = [float(t0)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    spec_l = InstrumentSpec("SOL-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.1"), price_increment=D("0.01"))
+    spec_s = InstrumentSpec("SOL-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), price_increment=D("0.01"))
+    specs = {spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}
+
+    snap_legs = {
+        "SOL": {
+            "HL": replace(_make_leg("HL", "SOL", interval_h=1, next_settle_ts=settle_ts + HOUR, r8=-1.0, cur_rate=-1.0, bid=99.99, ask=100.01), fetched_ts=settle_ts + 120),
+            "OKX": replace(_make_leg("OKX", "SOL", interval_h=8, next_settle_ts=settle_ts + 8 * HOUR, r8=2.0, cur_rate=2.0, bid=99.99, ask=100.01), fetched_ts=settle_ts + 120),
+        }
+    }
+    strat = _create_carry_strategy(plan, led, mode="paper")
+    strat._specs_from_cache = lambda: specs
+    strat.feed = SimpleNamespace(
+        recent_settlements=lambda venue, _sym: ((settle_ts, -10.0),) if venue == "HL" else ((settle_ts, 20.0),),
+    )
+
+    # Scenario A: Active position PART-1 held 1.0 SOL across settle_ts, partially closed to 0.4 before slow poll,
+    # plus a late fee reconciliation event on opening order that must NOT shift filled_ts!
+    led.create_position(
+        position_id="PART-1",
+        symbol="SOL",
+        long_venue="HL",
+        short_venue="OKX",
+        iid_long=spec_l.instrument_id,
+        iid_short=spec_s.instrument_id,
+        opened_ts=t0,
+        entry_l=100.0,
+        entry_s=100.4,
+        entry_basis_bps=40.0,
+        target_base_qty=D("1.0"),
+    )
+    for coid, iid, venue, side, role, px in (
+        ("p-op-l", spec_l.instrument_id, "HL", "BUY", "MAKER_OPEN", D("100.0")),
+        ("p-op-s", spec_s.instrument_id, "OKX", "SELL", "HEDGE_OPEN", D("100.4")),
+    ):
+        led.register_order_intent(
+            client_order_id=coid, position_id="PART-1", venue=venue, instrument_id=iid,
+            side=side, role=role, order_type="LIMIT", qty_contracts=D("1.0"), base_qty=D("1.0"), price=px, ts_s=t0 + 1,
+        )
+        led.update_order_state(coid, status="FILLED", filled_base_qty=D("1.0"), fill_price=px, ts_s=t0 + 2)
+    for coid, iid, venue, side, role, px in (
+        ("p-cl-l", spec_l.instrument_id, "HL", "SELL", "MAKER_CLOSE", D("100.2")),
+        ("p-cl-s", spec_s.instrument_id, "OKX", "BUY", "HEDGE_CLOSE", D("100.0")),
+    ):
+        led.register_order_intent(
+            client_order_id=coid, position_id="PART-1", venue=venue, instrument_id=iid,
+            side=side, role=role, order_type="LIMIT", qty_contracts=D("0.6"), base_qty=D("0.6"), price=px, ts_s=settle_ts + 3,
+        )
+        led.update_order_state(coid, status="FILLED", filled_base_qty=D("0.6"), fill_price=px, ts_s=settle_ts + 4)
+    led.update_position_status("PART-1", status="CLOSING", ts_s=settle_ts + 4, long_base_qty=D("0.4"), short_base_qty=D("0.4"), close_reason="basis_harvest")
+    led.set_order_fee_and_reconcile_closed(
+        "p-op-l", D("0.0150"),
+        maker_fee_bps_by_venue=plan.policy.maker_fee_bps_by_venue,
+        taker_fee_bps_by_venue=plan.policy.taker_fee_bps_by_venue,
+        ts_s=settle_ts + 50,
+    )
+
+    # Scenario B: Position FAST-1 fast-closed completely right at settle_ts (+2s) BEFORE slow poll
+    led.create_position(
+        position_id="FAST-1",
+        symbol="SOL",
+        long_venue="HL",
+        short_venue="OKX",
+        iid_long=spec_l.instrument_id,
+        iid_short=spec_s.instrument_id,
+        opened_ts=t0,
+        entry_l=100.0,
+        entry_s=100.4,
+        entry_basis_bps=40.0,
+        target_base_qty=D("1.0"),
+    )
+    for coid, iid, venue, side, role, px, ts_fill in (
+        ("f-op-l", spec_l.instrument_id, "HL", "BUY", "MAKER_OPEN", D("100.0"), t0 + 2),
+        ("f-op-s", spec_s.instrument_id, "OKX", "SELL", "HEDGE_OPEN", D("100.4"), t0 + 3),
+        ("f-cl-l", spec_l.instrument_id, "HL", "SELL", "MAKER_CLOSE", D("100.2"), settle_ts + 2),
+        ("f-cl-s", spec_s.instrument_id, "OKX", "BUY", "HEDGE_CLOSE", D("100.0"), settle_ts + 2),
+    ):
+        led.register_order_intent(
+            client_order_id=coid, position_id="FAST-1", venue=venue, instrument_id=iid,
+            side=side, role=role, order_type="LIMIT", qty_contracts=D("1.0"), base_qty=D("1.0"), price=px, ts_s=ts_fill - 1,
+        )
+        led.update_order_state(coid, status="FILLED", filled_base_qty=D("1.0"), fill_price=px, ts_s=ts_fill)
+    led.update_position_status(
+        "FAST-1", status="CLOSED", ts_s=settle_ts + 2,
+        long_base_qty=D("0"), short_base_qty=D("0"),
+        price_pnl_usd=D("0.6000"), funding_pnl_usd=D("0.0000"), fee_usd=D("0.1000"), realized_pnl_usd=D("0.5000"),
+        close_reason="basis_harvest",
+    )
+
+    # Scenario C: Position PRE-1 closed BEFORE settle_ts -> must receive 0 funding
+    led.create_position(
+        position_id="PRE-1",
+        symbol="SOL",
+        long_venue="HL",
+        short_venue="OKX",
+        iid_long=spec_l.instrument_id,
+        iid_short=spec_s.instrument_id,
+        opened_ts=t0,
+        entry_l=100.0,
+        entry_s=100.4,
+        entry_basis_bps=40.0,
+        target_base_qty=D("1.0"),
+    )
+    led.update_position_status(
+        "PRE-1", status="CLOSED", ts_s=settle_ts - 60,
+        long_base_qty=D("0"), short_base_qty=D("0"),
+        price_pnl_usd=D("0.1000"), funding_pnl_usd=D("0.0000"), fee_usd=D("0.1000"), realized_pnl_usd=D("0.0000"),
+        close_reason="basis_harvest",
+    )
+    initial_day_pnl = led.daily_stats(settle_ts + 2)[0]
+    assert initial_day_pnl == D("0.5000")
+
+    # Verify _on_slow_timer includes recently CLOSED position symbol in priority_symbols
+    captured_prio: list[frozenset[str]] = []
+    strat._trigger_slow_poll = lambda *, now_s, priority_symbols: captured_prio.append(priority_symbols) or True  # type: ignore[assignment]
+    clock[0] = float(settle_ts + 120)
+    strat._on_slow_timer(None)
+    assert captured_prio and "SOL" in captured_prio[-1]
+
+    # Run slow snapshot reconciliation (and verify strict idempotence on 2nd run)
+    strat._apply_slow_snapshot(snap_legs, poll_ts_s=settle_ts + 120)
+    strat._apply_slow_snapshot(snap_legs, poll_ts_s=settle_ts + 120)
+
+    # Expected: HL -(-10bps) * 1.0 * 100 = +0.1000; OKX +(+20bps) * 1.0 * 100 = +0.2000 -> +0.3000 on BOTH PART-1 and FAST-1
+    assert led.get_position_funding_pnl("PART-1") == D("0.3000")
+    part_qtys = [
+        r["base_qty"]
+        for r in led.conn.execute("SELECT base_qty FROM funding_settlements WHERE position_id='PART-1'").fetchall()
+    ]
+    assert part_qtys == ["1.0", "1.0"]
+
+    fast_row = dict(
+        led.conn.execute("SELECT funding_pnl_usd, realized_pnl_usd FROM positions WHERE position_id='FAST-1'").fetchone()
+    )
+    assert D(fast_row["funding_pnl_usd"]) == D("0.3000")
+    assert D(fast_row["realized_pnl_usd"]) == D("0.8000")
+    assert led.daily_stats(settle_ts + 2)[0] == D("0.8000")
+    assert led.get_position_funding_pnl("PRE-1") == D("0.0000")
+    led.close()
+
+    # Replay: deferred exit across CEX settle_ts (OKX +8h) fast-closed right after settle_ts (with and without trailing slow snapshot)
+    hl_iid, okx_iid = spec_l.instrument_id, spec_s.instrument_id
+    for include_trailing_slow in (True, False):
+        tape_dir = tmp_path / f"tape_fast_settle_{include_trailing_slow}"
+        tape_dir.mkdir()
+        slow_rows = [
+            {
+                "ts": t0,
+                "legs": [
+                    _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + HOUR, r8=0.0, cr=0.0, b=99.98, a=100.02),
+                    _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=2.0, cr=2.0, b=100.38, a=100.42),
+                ],
+            },
+            {
+                "ts": t0 + 7 * HOUR + 2700,
+                "legs": [
+                    _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + 8 * HOUR, r8=0.0, cr=0.0, b=100.24, a=100.26),
+                    _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=2.0, cr=2.0, b=99.99, a=100.01),
+                ],
+            },
+        ]
+        if include_trailing_slow:
+            slow_rows.append(
+                {
+                    "ts": t0 + 8 * HOUR + 300,
+                    "legs": [
+                        _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + 9 * HOUR, r8=0.0, cr=0.0, b=100.24, a=100.26),
+                        _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 16 * HOUR, r8=2.0, cr=2.0, b=99.99, a=100.01),
+                    ],
+                }
+            )
+        _write_gz(tape_dir / "slow_snapshots_20270121.jsonl.gz", slow_rows)
+        _write_gz(
+            tape_dir / "fast_bbo_20270121.jsonl.gz",
+            [
+                {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+                {"ts": t0 + 1.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+                # Converged inside CEX defer window BEFORE slow snapshot -> pinned to t0 + 8*HOUR
+                {"ts": t0 + 7 * HOUR + 2700 - 0.5, "iid": okx_iid, "b": 99.99, "a": 100.01, "m": 100.00},
+                {"ts": t0 + 7 * HOUR + 2700 - 0.4, "iid": hl_iid, "b": 100.24, "a": 100.26, "m": 100.25},
+                # Pin expires at t0 + 8*HOUR and closes completely by +8h+2s
+                {"ts": t0 + 8 * HOUR + 0.2, "iid": okx_iid, "b": 99.99, "a": 100.01, "m": 100.00},
+                {"ts": t0 + 8 * HOUR + 0.4, "iid": hl_iid, "b": 100.24, "a": 100.26, "m": 100.25},
+                {"ts": t0 + 8 * HOUR + 1.0, "iid": hl_iid, "b": 100.28, "a": 100.30, "m": 100.29},
+                {"ts": t0 + 8 * HOUR + 2.0, "iid": hl_iid, "b": 100.31, "a": 100.33, "m": 100.32},
+                {"ts": t0 + 8 * HOUR + 3.0, "iid": hl_iid, "b": 100.34, "a": 100.36, "m": 100.35},
+            ],
+        )
+        rep = replay_tape(
+            tape_dir=tape_dir,
+            plan=plan,
+            policy_override=replace(plan.policy, basis_harvest_min_net_bps=D("25"), basis_harvest_horizon_h=D("0")),
+            execution_mode="hybrid",
+        )
+        assert rep["diagnostics"]["basis_harvest_defers"] >= 1
+        assert rep["summary"]["basis_harvest_trades"] == 1
+        assert D(rep["summary"]["funding_pnl_usd"]) > D("0")
+        t_row = rep["trades"][0]
+        assert t_row["closed_ts"] <= t0 + 8 * HOUR + 10
+        assert D(t_row["funding_pnl_usd"]) == D(rep["summary"]["funding_pnl_usd"])
+        assert D(t_row["net_pnl_usd"]) == D(t_row["price_pnl_usd"]) + D(t_row["funding_pnl_usd"]) - D(t_row["fee_usd"])
+
+    # Replay: partial close right after settle_ts still credits full pre-close qty at settle_ts
+    tape_part = tmp_path / "tape_part_settle"
+    tape_part.mkdir()
+    _write_gz(
+        tape_part / "slow_snapshots_20270122.jsonl.gz",
+        [
+            {
+                "ts": t0,
+                "legs": [
+                    _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + HOUR, r8=-1.0, cr=-1.0, b=99.98, a=100.02),
+                    _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=2.0, cr=2.0, b=100.38, a=100.42),
+                ],
+            },
+            {
+                "ts": t0 + 8 * HOUR + 300,
+                "legs": [
+                    _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + 9 * HOUR, r8=-1.0, cr=-1.0, b=99.98, a=100.02),
+                    _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 16 * HOUR, r8=2.0, cr=2.0, b=100.38, a=100.42),
+                ],
+            },
+        ],
+    )
+    _write_gz(
+        tape_part / "fast_bbo_20270122.jsonl.gz",
+        [
+            {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+            {"ts": t0 + 1.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+            # Close slice 1 right after settle_ts (leaving half qty open before slow snapshot at +8h+300s)
+            {"ts": t0 + 8 * HOUR + 1.0, "iid": okx_iid, "b": 99.99, "a": 100.01, "m": 100.00},
+            {"ts": t0 + 8 * HOUR + 1.1, "iid": hl_iid, "b": 100.24, "a": 100.26, "m": 100.25},
+            {"ts": t0 + 8 * HOUR + 2.0, "iid": hl_iid, "b": 100.28, "a": 100.30, "m": 100.29},
+            # Bounce wide so second half stays open at +8h+300s
+            {"ts": t0 + 8 * HOUR + 3.0, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+            {"ts": t0 + 8 * HOUR + 3.1, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+        ],
+    )
+    rep_part = replay_tape(
+        tape_dir=tape_part,
+        plan=plan,
+        policy_override=replace(plan.policy, basis_harvest_min_net_bps=D("25"), basis_harvest_horizon_h=D("0")),
+        execution_mode="hybrid",
+    )
+    assert rep_part["summary"]["open_positions_count"] == 1
+    # Open pos was 1.0 SOL across HL +1h and OKX +8h: HL -(-1)*100/10k*1 = +0.01, OKX +2*8*100/10k*1 = +0.16 -> ~0.17 (NOT 0.5* = 0.085)
+    assert D(rep_part["open_positions"][0]["funding_pnl_usd"]) >= D("0.15")
+
+
+def test_replay_bounce_cadence_parity(tmp_path: Path) -> None:
+    t0 = 1_800_050_400
+    hl_iid, okx_iid = "SOL-USD-PERP.HYPERLIQUID", "SOL-USDT-SWAP.OKX"
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+
+    def _run_case(bounce_ticks: list[dict], name: str) -> dict:
+        td = tmp_path / name
+        td.mkdir()
+        _write_gz(
+            td / "slow_snapshots_20270123.jsonl.gz",
+            [
+                {
+                    "ts": t0,
+                    "legs": [
+                        _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + HOUR, r8=0.0, cr=0.0, b=99.98, a=100.02),
+                        _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=2.0, cr=2.0, b=100.38, a=100.42),
+                    ],
+                },
+                {
+                    "ts": t0 + 2 * HOUR,
+                    "legs": [
+                        _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + 3 * HOUR, r8=0.0, cr=0.0, b=100.24, a=100.26),
+                        _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=1.0, cr=1.0, b=99.99, a=100.01),
+                    ],
+                },
+            ],
+        )
+        _write_gz(
+            td / "fast_bbo_20270123.jsonl.gz",
+            [
+                {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+                {"ts": t0 + 1.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+                # Converged right before +2h -> slow snapshot at +2h submits CLOSING(basis_harvest) maker at ts=t0+2h
+                {"ts": t0 + 2 * HOUR - 0.5, "iid": okx_iid, "b": 99.99, "a": 100.01, "m": 100.00},
+                {"ts": t0 + 2 * HOUR - 0.4, "iid": hl_iid, "b": 100.24, "a": 100.26, "m": 100.25},
+                *bounce_ticks,
+            ],
+        )
+        return replay_tape(
+            tape_dir=td,
+            plan=plan,
+            policy_override=replace(plan.policy, basis_harvest_min_net_bps=D("25"), basis_harvest_horizon_h=D("6")),
+            execution_mode="hybrid",
+        )
+
+    # Sub-second flicker within (t0+2h, t0+2h+1) must NOT abort resting maker before next 1s risk poll
+    rep_flicker = _run_case(
+        [
+            {"ts": t0 + 2 * HOUR + 0.2, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+            {"ts": t0 + 2 * HOUR + 0.3, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+            {"ts": t0 + 2 * HOUR + 0.5, "iid": okx_iid, "b": 99.99, "a": 100.01, "m": 100.00},
+            {"ts": t0 + 2 * HOUR + 0.6, "iid": hl_iid, "b": 100.28, "a": 100.30, "m": 100.29},
+            {"ts": t0 + 2 * HOUR + 0.7, "iid": hl_iid, "b": 100.31, "a": 100.33, "m": 100.32},
+            {"ts": t0 + 2 * HOUR + 0.8, "iid": hl_iid, "b": 100.34, "a": 100.36, "m": 100.35},
+        ],
+        "tape_cadence_flicker",
+    )
+    assert rep_flicker["diagnostics"]["basis_harvest_bounces"] == 0
+    assert rep_flicker["summary"]["basis_harvest_trades"] == 1
+
+    # Persistent bounce past 1s fast_risk_poll boundary DOES abort resting maker
+    rep_persist = _run_case(
+        [
+            {"ts": t0 + 2 * HOUR + 1.2, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+            {"ts": t0 + 2 * HOUR + 1.3, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+        ],
+        "tape_cadence_persist",
+    )
+    assert rep_persist["diagnostics"]["basis_harvest_bounces"] == 1
+    assert rep_persist["summary"]["total_trades"] == 0
+
+
+def test_replay_slow_snapshot_carry_exit_priority_over_basis_harvest(tmp_path: Path) -> None:
+    t0 = 1_800_050_400
+    hl_iid, okx_iid = "SOL-USD-PERP.HYPERLIQUID", "SOL-USDT-SWAP.OKX"
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+
+    for case_name, slow_extra, expected_reason in (
+        (
+            "decay_priority",
+            [
+                {
+                    "ts": t0 + 7 * HOUR,
+                    "legs": [
+                        _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + 8 * HOUR, r8=0.0, cr=0.0, b=100.24, a=100.26),
+                        _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 16 * HOUR, r8=0.1, cr=0.1, b=99.99, a=100.01),
+                    ],
+                },
+            ],
+            "carry_decay",
+        ),
+        (
+            "inversion_priority",
+            [
+                {
+                    "ts": t0 + 1800,
+                    "legs": [
+                        _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + 2 * HOUR, r8=2.0, cr=2.5, b=99.98, a=100.02),
+                        _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=2.0, cr=-2.5, b=100.38, a=100.42),
+                    ],
+                },
+                {
+                    "ts": t0 + 1860,
+                    "legs": [
+                        _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + 2 * HOUR, r8=2.0, cr=2.5, b=99.98, a=100.02),
+                        _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=2.0, cr=-2.5, b=100.38, a=100.42),
+                    ],
+                },
+                {
+                    "ts": t0 + 1920,
+                    "legs": [
+                        _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + 2 * HOUR, r8=2.0, cr=2.5, b=100.24, a=100.26),
+                        _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=2.0, cr=-2.5, b=99.99, a=100.01),
+                    ],
+                },
+            ],
+            "carry_inversion_2m",
+        ),
+    ):
+        td = tmp_path / f"tape_{case_name}"
+        td.mkdir()
+        trigger_ts = int(slow_extra[-1]["ts"])
+        # Place converged BBO at (trigger_ts - 1) + 0.2s AFTER a wide tick at (trigger_ts - 1) + 0.0s,
+        # so fast_risk already polled at trigger_ts - 1 and the slow snapshot at trigger_ts is the first
+        # check at ts_s = trigger_ts where BOTH basis_harvest AND carry_decay/inversion simultaneously qualify.
+        _write_gz(
+            td / "slow_snapshots_20270124.jsonl.gz",
+            [
+                {
+                    "ts": t0,
+                    "legs": [
+                        _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + HOUR, r8=0.0, cr=0.0, b=99.98, a=100.02),
+                        _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=2.0, cr=2.0, b=100.38, a=100.42),
+                    ],
+                },
+                *slow_extra,
+            ],
+        )
+        _write_gz(
+            td / "fast_bbo_20270124.jsonl.gz",
+            [
+                {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+                {"ts": t0 + 1.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+                {"ts": trigger_ts - 1.0, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+                {"ts": trigger_ts - 0.8, "iid": okx_iid, "b": 99.99, "a": 100.01, "m": 100.00},
+                {"ts": trigger_ts - 0.7, "iid": hl_iid, "b": 100.24, "a": 100.26, "m": 100.25},
+                {"ts": trigger_ts + 1.0, "iid": hl_iid, "b": 100.28, "a": 100.30, "m": 100.29},
+                {"ts": trigger_ts + 2.0, "iid": hl_iid, "b": 100.31, "a": 100.33, "m": 100.32},
+                {"ts": trigger_ts + 3.0, "iid": hl_iid, "b": 100.34, "a": 100.36, "m": 100.35},
+            ],
+        )
+        rep = replay_tape(
+            tape_dir=td,
+            plan=plan,
+            policy_override=replace(plan.policy, basis_harvest_min_net_bps=D("25"), basis_harvest_horizon_h=D("0")),
+            risk_override=replace(plan.risk, carry_inversion_persist_mins=2),
+            execution_mode="hybrid",
+        )
+        assert rep["summary"]["total_trades"] == 1
+        assert rep["trades"][0]["close_reason"] == expected_reason
+        assert rep["diagnostics"]["basis_harvest_triggers"] == 0

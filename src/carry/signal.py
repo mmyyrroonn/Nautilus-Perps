@@ -737,6 +737,8 @@ def should_exit_basis_harvest(
             net_win = _dual_leg_window_net_funding_bps(leg_l, leg_s, now_s, defer_ts)
             if net_win is None or net_win > 1e-12:
                 return False, "defer_collect_cex_settlement"
+    elif pinned_defer_ts is not None and now_s < pinned_defer_ts:
+        return False, "defer_collect_cex_settlement"
 
     return True, "basis_harvest"
 

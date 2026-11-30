@@ -1107,7 +1107,7 @@ def _create_carry_strategy(
                 rt_fee_bps=rt_fee,
             )
             if net_gain is None:
-                return False
+                return True
             if net_gain < float(self.plan.policy.basis_harvest_min_net_bps):
                 return True
             if self.plan.policy.basis_harvest_horizon_h > Decimal("0") and ll is not None and ls is not None:
@@ -1143,20 +1143,29 @@ def _create_carry_strategy(
                     continue
                 bbo_l = self.live_quotes.get(iid_l)
                 bbo_s = self.live_quotes.get(iid_s)
-                if bbo_l is None or bbo_s is None:
-                    continue
-                vmap = self.snapshot.get(str(pos["symbol"]), {})
-                raw_l = vmap.get(str(pos["long_venue"]))
-                raw_s = vmap.get(str(pos["short_venue"]))
-                ll = raw_l if (raw_l is not None and (raw_l.fetched_ts <= 0 or (now_s - raw_l.fetched_ts) <= max_slow_age_s)) else None
-                ls = raw_s if (raw_s is not None and (raw_s.fetched_ts <= 0 or (now_s - raw_s.fetched_ts) <= max_slow_age_s)) else None
-                entry_exec_basis = self.ledger.compute_position_entry_exec_basis_bps(pid)
-                if entry_exec_basis is None:
-                    continue
                 status = str(pos["status"])
                 close_reason = str(pos.get("close_reason") or "").strip().lower()
                 if status == "CLOSING" and close_reason == "basis_harvest":
-                    if self._is_basis_harvest_bounced(
+                    if bbo_l is None or bbo_s is None:
+                        res = self.controller.abort_basis_harvest_close(
+                            pid,
+                            specs=specs,
+                            live_mids=fresh_mids,
+                            live_quotes=self.live_quotes,
+                            now_s=now_s,
+                            abort_reason="basis_harvest_missing_bbo",
+                        )
+                        if res == "reverted":
+                            self._exit_defer_target_ts.pop(pid, None)
+                            self._exit_defer_loaded.discard(pid)
+                        continue
+                    vmap = self.snapshot.get(str(pos["symbol"]), {})
+                    raw_l = vmap.get(str(pos["long_venue"]))
+                    raw_s = vmap.get(str(pos["short_venue"]))
+                    ll = raw_l if (raw_l is not None and (raw_l.fetched_ts <= 0 or (now_s - raw_l.fetched_ts) <= max_slow_age_s)) else None
+                    ls = raw_s if (raw_s is not None and (raw_s.fetched_ts <= 0 or (now_s - raw_s.fetched_ts) <= max_slow_age_s)) else None
+                    entry_exec_basis = self.ledger.compute_position_entry_exec_basis_bps(pid)
+                    if entry_exec_basis is None or self._is_basis_harvest_bounced(
                         pos=pos,
                         entry_exec_basis=entry_exec_basis,
                         bbo_l=bbo_l,
@@ -1171,11 +1180,22 @@ def _create_carry_strategy(
                             live_mids=fresh_mids,
                             live_quotes=self.live_quotes,
                             now_s=now_s,
+                            abort_reason="basis_harvest_bounce",
                         )
                         if res == "reverted":
                             self._exit_defer_target_ts.pop(pid, None)
                             self._exit_defer_loaded.discard(pid)
                 elif allow_open_trigger and status == "OPEN":
+                    if bbo_l is None or bbo_s is None:
+                        continue
+                    vmap = self.snapshot.get(str(pos["symbol"]), {})
+                    raw_l = vmap.get(str(pos["long_venue"]))
+                    raw_s = vmap.get(str(pos["short_venue"]))
+                    ll = raw_l if (raw_l is not None and (raw_l.fetched_ts <= 0 or (now_s - raw_l.fetched_ts) <= max_slow_age_s)) else None
+                    ls = raw_s if (raw_s is not None and (raw_s.fetched_ts <= 0 or (now_s - raw_s.fetched_ts) <= max_slow_age_s)) else None
+                    entry_exec_basis = self.ledger.compute_position_entry_exec_basis_bps(pid)
+                    if entry_exec_basis is None:
+                        continue
                     if Decimal(str(pos["long_base_qty"])) <= Decimal("0") or Decimal(str(pos["short_base_qty"])) <= Decimal("0"):
                         continue
                     if pid not in self._exit_defer_loaded:
@@ -1213,6 +1233,7 @@ def _create_carry_strategy(
                             mids=fresh_mids,
                             reason="basis_harvest",
                             now_s=now_s,
+                            snapshot=self.snapshot or None,
                         )
                         self._exit_defer_target_ts.pop(pid, None)
                         self._exit_defer_loaded.discard(pid)
@@ -1344,19 +1365,30 @@ def _create_carry_strategy(
             recent_fn = getattr(self.feed, "recent_settlements", None)
             if not callable(recent_fn):
                 return 0
+            recent_window_s = max(48 * 3600, 4 * int(self.plan.runtime.slow_poll_secs))
+            positions_to_check = dict(self.ledger.recently_closed_positions(since_ts=now_s - recent_window_s))
+            positions_to_check.update(active)
             booked = 0
-            for pid, pos in sorted(active.items()):
-                if str(pos["status"]) not in ("OPENING", "OPEN", "CLOSING"):
+            for pid, pos in sorted(positions_to_check.items()):
+                status = str(pos["status"])
+                if status not in ("OPENING", "OPEN", "CLOSING", "CLOSED"):
                     continue
                 sym = str(pos["symbol"])
                 opened_ts = int(pos["opened_ts"])
-                legs = (
-                    ("LONG", str(pos["long_venue"]), Decimal(str(pos["long_base_qty"])), str(pos["iid_long"]), float(pos["entry_l"])),
-                    ("SHORT", str(pos["short_venue"]), Decimal(str(pos["short_base_qty"])), str(pos["iid_short"]), float(pos["entry_s"])),
-                )
-                for side, venue, qty, iid, entry_px in legs:
-                    if qty <= Decimal("0"):
+                if status == "CLOSED":
+                    closed_ts_raw = pos.get("closed_ts")
+                    if closed_ts_raw is None:
                         continue
+                    max_settle_ts = min(now_s, int(closed_ts_raw))
+                else:
+                    max_settle_ts = now_s
+                if max_settle_ts <= opened_ts:
+                    continue
+                legs = (
+                    ("LONG", str(pos["long_venue"]), str(pos["iid_long"]), float(pos["entry_l"])),
+                    ("SHORT", str(pos["short_venue"]), str(pos["iid_short"]), float(pos["entry_s"])),
+                )
+                for side, venue, iid, entry_px in legs:
                     snap_leg = self.snapshot.get(sym, {}).get(venue)
                     mark_px = float(snap_leg.mark_price) if (snap_leg is not None and snap_leg.mark_price > 0) else 0.0
                     if mark_px <= 0.0:
@@ -1366,21 +1398,26 @@ def _create_carry_strategy(
                     if mark_px <= 0.0:
                         continue
                     for settle_ts, rate_bps in recent_fn(venue, sym):
-                        if opened_ts < int(settle_ts) <= now_s:
-                            inserted = self.ledger.record_funding_settlement(
-                                position_id=pid,
-                                symbol=sym,
-                                venue=venue,
-                                side=side,
-                                settle_ts=int(settle_ts),
-                                rate_bps=float(rate_bps),
-                                base_qty=qty,
-                                mark_price=mark_px,
-                                source=f"{venue.lower()}_public_history",
-                                recorded_ts=now_s,
-                            )
-                            if inserted:
-                                booked += 1
+                        s_ts = int(settle_ts)
+                        if not (opened_ts < s_ts <= max_settle_ts):
+                            continue
+                        qty = self.ledger.leg_base_qty_at_ts(pid, side=side, at_ts=s_ts)
+                        if qty <= Decimal("0"):
+                            continue
+                        inserted = self.ledger.record_funding_settlement(
+                            position_id=pid,
+                            symbol=sym,
+                            venue=venue,
+                            side=side,
+                            settle_ts=s_ts,
+                            rate_bps=float(rate_bps),
+                            base_qty=qty,
+                            mark_price=mark_px,
+                            source=f"{venue.lower()}_public_history",
+                            recorded_ts=now_s,
+                        )
+                        if inserted:
+                            booked += 1
             return booked
 
         def _apply_slow_snapshot(
@@ -1643,7 +1680,13 @@ def _create_carry_strategy(
                         self._exit_defer_loaded.discard(pid)
                     elif do_harvest:
                         self.controller.start_sliced_close(
-                            pid, specs=specs, quotes=self.live_quotes, mids=exec_mids, reason="basis_harvest", now_s=now_s
+                            pid,
+                            specs=specs,
+                            quotes=self.live_quotes,
+                            mids=exec_mids,
+                            reason="basis_harvest",
+                            now_s=now_s,
+                            snapshot=self.snapshot or None,
                         )
                         self._exit_defer_target_ts.pop(pid, None)
                         self._exit_defer_loaded.discard(pid)
@@ -1722,7 +1765,14 @@ def _create_carry_strategy(
             if self._shutdown_requested.is_set() or self.controller.is_stopping:
                 return
             now_s = int(time.time())
-            open_syms = frozenset(str(p["symbol"]) for p in self.ledger.active_positions().values())
+            recent_window_s = max(4 * int(self.plan.runtime.slow_poll_secs), 3600)
+            open_syms = frozenset(
+                str(p["symbol"])
+                for p in (
+                    list(self.ledger.active_positions().values())
+                    + list(self.ledger.recently_closed_positions(since_ts=now_s - recent_window_s).values())
+                )
+            )
             started = self._trigger_slow_poll(now_s=now_s, priority_symbols=open_syms)
             if not started and self._slow_poll_inflight:
                 try:
