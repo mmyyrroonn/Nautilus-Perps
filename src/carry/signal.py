@@ -333,6 +333,12 @@ def evaluate_entry_candidates(
                     ok, _ = _passes_split_and_market_sanity(leg_l, leg_s, policy)
                     if not ok:
                         continue
+                    # Enforce minimum per-leg Open Interest if configured
+                    if policy.min_oi_usd > Decimal("0"):
+                        if leg_l.oi_usd is None or leg_s.oi_usd is None:
+                            continue
+                        if Decimal(leg_l.oi_usd) < policy.min_oi_usd or Decimal(leg_s.oi_usd) < policy.min_oi_usd:
+                            continue
                     if leg_l.r8_bps_h is None or leg_s.r8_bps_h is None or leg_l.r24_bps_h is None or leg_s.r24_bps_h is None:
                         continue
                     c8 = leg_s.r8_bps_h - leg_l.r8_bps_h
