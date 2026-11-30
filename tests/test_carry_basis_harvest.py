@@ -1552,6 +1552,7 @@ def test_replay_bounce_cadence_parity(tmp_path: Path) -> None:
         [
             {"ts": t0 + 2 * HOUR + 1.2, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
             {"ts": t0 + 2 * HOUR + 1.3, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+            {"ts": t0 + 2 * HOUR + 2.0, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
         ],
         "tape_cadence_persist",
     )
@@ -1830,3 +1831,68 @@ def test_replay_elapsed_fast_risk_bounce_cancels_maker_before_later_crossing_tic
     assert D(rep["open_positions"][0]["short_base_qty"]) == D("0.9980")
     assert rep["summary"]["maker_orders_submitted"] == 1
     assert rep["summary"]["maker_orders_filled"] == 0  # closing maker was canceled at T+1.0s before T+1.3s
+
+
+def test_replay_unchanged_1s_tick_equivalence_on_subsecond_transient_bounce(tmp_path: Path) -> None:
+    t0 = 1_800_050_400
+    hl_iid, okx_iid = "SOL-USD-PERP.HYPERLIQUID", "SOL-USDT-SWAP.OKX"
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+
+    def _run_with_optional_1s_tick(include_1s_tick: bool) -> dict:
+        td = tmp_path / f"tape_1s_eq_{include_1s_tick}"
+        td.mkdir()
+        _write_gz(
+            td / "slow_snapshots_20270126.jsonl.gz",
+            [
+                {
+                    "ts": t0,
+                    "legs": [
+                        _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + HOUR, r8=0.0, cr=0.0, b=99.98, a=100.02),
+                        _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=2.0, cr=2.0, b=100.38, a=100.42),
+                    ],
+                },
+                {
+                    # Opens CLOSING(basis_harvest) maker at T = t0 + 2*HOUR (SELL HL @ 100.26)
+                    "ts": t0 + 2 * HOUR,
+                    "legs": [
+                        _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + 3 * HOUR, r8=0.0, cr=0.0, b=100.24, a=100.26),
+                        _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=1.0, cr=1.0, b=99.99, a=100.01),
+                    ],
+                },
+            ],
+        )
+        fast_rows = [
+            {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+            {"ts": t0 + 1.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+            {"ts": t0 + 2 * HOUR - 0.5, "iid": okx_iid, "b": 99.99, "a": 100.01, "m": 100.00},
+            {"ts": t0 + 2 * HOUR - 0.4, "iid": hl_iid, "b": 100.24, "a": 100.26, "m": 100.25},
+        ]
+        if include_1s_tick:
+            # Benign unchanged quote right on T + 1.0s
+            fast_rows.append({"ts": t0 + 2 * HOUR + 1.0, "iid": hl_iid, "b": 100.24, "a": 100.26, "m": 100.25})
+        fast_rows.extend(
+            [
+                # Transient edge loss at T + 1.3s, recovery + cross by T + 1.8s (all inside [T+1, T+2))
+                {"ts": t0 + 2 * HOUR + 1.3, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+                {"ts": t0 + 2 * HOUR + 1.35, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+                {"ts": t0 + 2 * HOUR + 1.5, "iid": okx_iid, "b": 99.99, "a": 100.01, "m": 100.00},
+                {"ts": t0 + 2 * HOUR + 1.6, "iid": hl_iid, "b": 100.28, "a": 100.30, "m": 100.29},
+                {"ts": t0 + 2 * HOUR + 1.7, "iid": hl_iid, "b": 100.31, "a": 100.33, "m": 100.32},
+                {"ts": t0 + 2 * HOUR + 1.8, "iid": hl_iid, "b": 100.34, "a": 100.36, "m": 100.35},
+            ]
+        )
+        _write_gz(td / "fast_bbo_20270126.jsonl.gz", fast_rows)
+        return replay_tape(
+            tape_dir=td,
+            plan=plan,
+            policy_override=replace(plan.policy, basis_harvest_min_net_bps=D("25"), basis_harvest_horizon_h=D("6")),
+            execution_mode="hybrid",
+        )
+
+    rep_with = _run_with_optional_1s_tick(True)
+    rep_without = _run_with_optional_1s_tick(False)
+    for rep in (rep_with, rep_without):
+        assert rep["diagnostics"]["basis_harvest_bounces"] == 0
+        assert rep["summary"]["total_trades"] == 1
+        assert rep["summary"]["basis_harvest_trades"] == 1
+    assert rep_with["summary"]["net_pnl_usd"] == rep_without["summary"]["net_pnl_usd"]
