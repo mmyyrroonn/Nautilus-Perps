@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime, timezone
 from decimal import Decimal
 import gzip
 import json
@@ -838,3 +839,63 @@ def test_runtime_and_replay_parity_before_first_multi_venue_overlap(
     assert runtime_open == 1
     assert rep["summary"]["open_positions_count"] == 1
     assert rep["diagnostics"]["skip_price_range_exceeded"] == 0
+
+
+def test_replay_sliced_day_starts_mid_outage_blocks_recorded_spike(tmp_path: Path) -> None:
+    """Replaying a sliced day file that starts during a single-venue outage must consume all recorded marks."""
+    base_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
+    day1_ts = int(datetime(2027, 1, 15, 21, 0, 0, tzinfo=timezone.utc).timestamp())
+    day2_t0 = int(datetime(2027, 1, 16, 0, 0, 0, tzinfo=timezone.utc).timestamp())
+
+    full_tape = tmp_path / "full_tape"
+    rec = CarryRecorder(full_tape, bbo_interval_secs=1)
+
+    hl_base = _make_leg("HL", "FIGHT", r8=0.0, r24=0.0, cur_rate=0.0, pred_rate=0.0, bid=99.98, ask=100.02, mark_price=100.0)
+    okx_base = _make_leg(
+        "OKX",
+        "FIGHT",
+        interval_h=8,
+        next_settle_ts=day2_t0 + 4 * HOUR,
+        r8=3.0,
+        r24=3.0,
+        cur_rate=3.0,
+        pred_rate=3.0,
+        bid=100.18,
+        ask=100.22,
+        mark_price=100.20,
+    )
+
+    rec.record_slow_snapshot(
+        ts_s=day1_ts,
+        snapshot={"FIGHT": {"HL": replace(hl_base, fetched_ts=day1_ts), "OKX": replace(okx_base, next_settle_ts=day1_ts + 4 * HOUR, fetched_ts=day1_ts)}},
+        candidates=[],
+        active_count=0,
+        subscribed_count=0,
+    )
+    rec.record_bbo(instrument_id=hl_base.instrument_id, bid=hl_base.bid, ask=hl_base.ask, mid=hl_base.mid, now_s=float(day1_ts))
+    rec.record_bbo(instrument_id=okx_base.instrument_id, bid=okx_base.bid, ask=okx_base.ask, mid=okx_base.mid, now_s=float(day1_ts))
+
+    for dt in range(0, 961, 60):
+        t = day2_t0 + dt
+        if dt == 0:
+            snap = {"FIGHT": {"HL": replace(hl_base, bid=119.98, ask=120.02, mark_price=120.0, fetched_ts=t)}}
+        else:
+            snap = {"FIGHT": {"HL": replace(hl_base, fetched_ts=t), "OKX": replace(okx_base, fetched_ts=t)}}
+            rec.record_bbo(instrument_id=hl_base.instrument_id, bid=hl_base.bid, ask=hl_base.ask, mid=hl_base.mid, now_s=float(t))
+            rec.record_bbo(instrument_id=okx_base.instrument_id, bid=okx_base.bid, ask=okx_base.ask, mid=okx_base.mid, now_s=float(t))
+        rec.record_slow_snapshot(ts_s=t, snapshot=snap, candidates=[], active_count=0, subscribed_count=0)
+
+    rec.record_bbo(instrument_id=hl_base.instrument_id, bid=hl_base.bid, ask=hl_base.ask, mid=hl_base.mid, now_s=float(day2_t0 + 961))
+    rec.record_bbo(instrument_id=okx_base.instrument_id, bid=okx_base.bid, ask=okx_base.ask, mid=okx_base.mid, now_s=float(day2_t0 + 961))
+    rec.close()
+
+    day2_only = tmp_path / "day2_only"
+    day2_only.mkdir()
+    for fname in ("slow_snapshots_20270116.jsonl.gz", "fast_bbo_20270116.jsonl.gz"):
+        (day2_only / fname).write_bytes((full_tape / fname).read_bytes())
+
+    for label_dir in (full_tape, day2_only):
+        rep = replay_tape(tape_dir=label_dir, plan=base_plan, execution_mode="hybrid")
+        assert rep["summary"]["total_trades"] == 0
+        assert rep["summary"]["open_positions_count"] == 0
+        assert rep["diagnostics"]["skip_price_range_exceeded"] >= 1

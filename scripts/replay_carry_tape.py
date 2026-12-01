@@ -386,7 +386,6 @@ def replay_tape(
     )
     price_window_tracker = MarkPriceWindowTracker(
         window_mins=effective_policy.price_range_window_mins,
-        require_multi_venue_init=True,
     )
     fast_risk = FastRiskEvaluator(risk)
     vacuum_enabled = runtime.max_close_cross_spread_bps > 0 and runtime.close_vacuum_defer_max_secs > 0
