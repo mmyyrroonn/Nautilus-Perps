@@ -87,6 +87,10 @@ class CarryPolicy:
     cex_exit_defer_dual_leg_net: bool = False
     basis_harvest_min_net_bps: Decimal = Decimal("0")
     basis_harvest_horizon_h: Decimal = Decimal("0")
+    basis_harvest_confirm_secs: int = 0
+    basis_harvest_bounce_cooldown_secs: int = 0
+    basis_harvest_reentry_cooldown_mins: int = 0
+    entry_min_edge_cost_ratio: Decimal = Decimal("0")
     min_predicted_carry_bps_h: Decimal = Decimal("0")
     prefer_predicted_funding_rate: bool = False
     maker_fee_bps_by_venue: tuple[tuple[str, Decimal], ...] = (
@@ -102,9 +106,21 @@ class CarryPolicy:
         ("OKX", Decimal("5.0")),
     )
 
-    def fee_pair_rt_bps(self, v_long: str, v_short: str) -> Decimal:
+    def fee_pair_raw_rt_bps(self, v_long: str, v_short: str) -> Decimal:
+        """Return round-trip maker+taker fee cost in bps excluding static slippage reserve."""
         mk = {**_EXTRA_DEFAULT_MAKER_FEE_BPS, **dict(self.maker_fee_bps_by_venue)}
         tk = {**_EXTRA_DEFAULT_TAKER_FEE_BPS, **dict(self.taker_fee_bps_by_venue)}
+        is_l_dex = v_long in DEX_VENUES
+        is_s_dex = v_short in DEX_VENUES
+        if is_l_dex != is_s_dex:
+            dv = v_long if is_l_dex else v_short
+            cv = v_short if is_l_dex else v_long
+            one_way = mk[dv] + tk[cv]
+        else:
+            one_way = min(mk[v_long] + tk[v_short], mk[v_short] + tk[v_long])
+        return Decimal("2") * one_way
+
+    def fee_pair_rt_bps(self, v_long: str, v_short: str) -> Decimal:
         is_l_dex = v_long in DEX_VENUES
         is_s_dex = v_short in DEX_VENUES
         if is_l_dex and is_s_dex:
@@ -113,13 +129,7 @@ class CarryPolicy:
             reserve = Decimal("8")
         else:
             reserve = Decimal("4")
-        if is_l_dex != is_s_dex:
-            dv = v_long if is_l_dex else v_short
-            cv = v_short if is_l_dex else v_long
-            one_way = mk[dv] + tk[cv]
-        else:
-            one_way = min(mk[v_long] + tk[v_short], mk[v_short] + tk[v_long])
-        return Decimal("2") * one_way + reserve
+        return self.fee_pair_raw_rt_bps(v_long, v_short) + reserve
 
 
 @dataclass(frozen=True)
@@ -225,6 +235,14 @@ class CarryPlan:
             doc["policy"].pop("basis_harvest_min_net_bps", None)
         if self.policy.basis_harvest_horizon_h == Decimal("0"):
             doc["policy"].pop("basis_harvest_horizon_h", None)
+        if self.policy.basis_harvest_confirm_secs == 0:
+            doc["policy"].pop("basis_harvest_confirm_secs", None)
+        if self.policy.basis_harvest_bounce_cooldown_secs == 0:
+            doc["policy"].pop("basis_harvest_bounce_cooldown_secs", None)
+        if self.policy.basis_harvest_reentry_cooldown_mins == 0:
+            doc["policy"].pop("basis_harvest_reentry_cooldown_mins", None)
+        if self.policy.entry_min_edge_cost_ratio == Decimal("0"):
+            doc["policy"].pop("entry_min_edge_cost_ratio", None)
         if self.policy.min_predicted_carry_bps_h == Decimal("0"):
             doc["policy"].pop("min_predicted_carry_bps_h", None)
         if not self.policy.prefer_predicted_funding_rate:
@@ -328,6 +346,8 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
             "cex_entry_blackout_before_settle_mins", "cex_exit_defer_before_settle_mins",
             "cex_exit_defer_dual_leg_net",
             "basis_harvest_min_net_bps", "basis_harvest_horizon_h",
+            "basis_harvest_confirm_secs", "basis_harvest_bounce_cooldown_secs",
+            "basis_harvest_reentry_cooldown_mins", "entry_min_edge_cost_ratio",
             "min_predicted_carry_bps_h", "prefer_predicted_funding_rate",
             "maker_fee_bps_by_venue", "taker_fee_bps_by_venue",
         },
@@ -407,6 +427,33 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         raise CarryConfigError(
             "policy.basis_harvest_horizon_h > 0 requires policy.basis_harvest_min_net_bps > 0"
         )
+    bh_confirm_secs = _int_val(
+        pol_raw.get("basis_harvest_confirm_secs", 0),
+        "policy.basis_harvest_confirm_secs",
+        0,
+        300,
+    )
+    bh_bounce_cd_secs = _int_val(
+        pol_raw.get("basis_harvest_bounce_cooldown_secs", 0),
+        "policy.basis_harvest_bounce_cooldown_secs",
+        0,
+        3600,
+    )
+    bh_reentry_cd_mins = _int_val(
+        pol_raw.get("basis_harvest_reentry_cooldown_mins", 0),
+        "policy.basis_harvest_reentry_cooldown_mins",
+        0,
+        1440,
+    )
+    if bh_min_net == Decimal("0") and (bh_confirm_secs > 0 or bh_bounce_cd_secs > 0 or bh_reentry_cd_mins > 0):
+        raise CarryConfigError(
+            "policy.basis_harvest_* debounce/cooldown options require policy.basis_harvest_min_net_bps > 0"
+        )
+    entry_min_edge_cost_ratio = exact_decimal(
+        pol_raw.get("entry_min_edge_cost_ratio", "0"),
+        "policy.entry_min_edge_cost_ratio",
+        nonnegative=True,
+    )
 
     policy = CarryPolicy(
         route_scope=route_scope,
@@ -428,6 +475,10 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         cex_exit_defer_dual_leg_net=_bool_val(pol_raw.get("cex_exit_defer_dual_leg_net", False), "policy.cex_exit_defer_dual_leg_net"),
         basis_harvest_min_net_bps=bh_min_net,
         basis_harvest_horizon_h=bh_horizon_h,
+        basis_harvest_confirm_secs=bh_confirm_secs,
+        basis_harvest_bounce_cooldown_secs=bh_bounce_cd_secs,
+        basis_harvest_reentry_cooldown_mins=bh_reentry_cd_mins,
+        entry_min_edge_cost_ratio=entry_min_edge_cost_ratio,
         min_predicted_carry_bps_h=exact_decimal(
             pol_raw.get("min_predicted_carry_bps_h", "0"),
             "policy.min_predicted_carry_bps_h",

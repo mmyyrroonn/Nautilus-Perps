@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN
 import math
-from typing import Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from .config import CEX_VENUES, CarryPolicy, CarryRiskPolicy, DEX_VENUES
 from .funding_feed import LegMarketInfo
@@ -364,6 +364,26 @@ def estimate_min_hold_window_net_funding_bps(
     return window_net_bps, recv_after_horizon
 
 
+def compute_entry_edge_cost_ratio(
+    leg_l: LegMarketInfo,
+    leg_s: LegMarketInfo,
+    *,
+    carry_bps_h: float,
+    exec_basis_bps: float,
+    entry_tax_bps: float,
+    policy: CarryPolicy,
+) -> tuple[float, float, float]:
+    """Compare min_hold expected carry + executable entry basis against real fee+spread+tax friction."""
+    raw_rt_fee = float(policy.fee_pair_raw_rt_bps(leg_l.venue, leg_s.venue))
+    rt_cost = float(policy.fee_pair_rt_bps(leg_l.venue, leg_s.venue))
+    sp_l = max(0.0, float(leg_l.spread_bps or 0.0))
+    sp_s = max(0.0, float(leg_s.spread_bps or 0.0))
+    friction_bps = max(rt_cost, raw_rt_fee + sp_l + sp_s) + max(0.0, float(entry_tax_bps))
+    edge_bps = max(0.0, float(carry_bps_h)) * float(max(1, int(policy.min_hold_h))) + float(exec_basis_bps)
+    ratio = (edge_bps / friction_bps) if friction_bps > 0.0 else float("inf")
+    return edge_bps, friction_bps, ratio
+
+
 def evaluate_entry_candidates(
     snapshot: Mapping[str, Mapping[str, LegMarketInfo]],
     *,
@@ -454,6 +474,20 @@ def evaluate_entry_candidates(
                         if vetoed_window_pairs_out is not None:
                             vetoed_window_pairs_out.append((leg_l, leg_s))
                         continue
+                    if policy.entry_min_edge_cost_ratio > Decimal("0"):
+                        eff_exec_basis = taker_exec_b if (taker_fast > 0 and taker_exec_b >= taker_fast) else maker_exec_b
+                        _, _, edge_ratio = compute_entry_edge_cost_ratio(
+                            leg_l,
+                            leg_s,
+                            carry_bps_h=min(c8, c24),
+                            exec_basis_bps=eff_exec_basis,
+                            entry_tax_bps=entry_tax_bps,
+                            policy=policy,
+                        )
+                        if edge_ratio < float(policy.entry_min_edge_cost_ratio):
+                            if skip_reasons_out is not None:
+                                skip_reasons_out["low_edge_cost_ratio"] = skip_reasons_out.get("low_edge_cost_ratio", 0) + 1
+                            continue
                     rt_cost = float(policy.fee_pair_rt_bps(lv, sv))
                     score = min(c8, c24) - (rt_cost + entry_tax_bps) / 24.0
                     if score <= 0:
@@ -813,6 +847,84 @@ def should_exit_basis_harvest(
         return False, "defer_collect_cex_settlement"
 
     return True, "basis_harvest"
+
+
+@dataclass
+class _HarvestDebounceState:
+    started_ts: int | None = None
+    last_ok_ts: int | None = None
+    cooldown_until_ts: int = 0
+
+
+class BasisHarvestDebounceTracker:
+    """Debounces OPEN -> CLOSING(basis_harvest) triggers with confirmation duration and post-bounce cooldown."""
+
+    def __init__(
+        self,
+        *,
+        confirm_secs: int = 0,
+        bounce_cooldown_secs: int = 0,
+        max_gap_secs: int = 15,
+    ) -> None:
+        self.confirm_secs = max(0, int(confirm_secs))
+        self.bounce_cooldown_secs = max(0, int(bounce_cooldown_secs))
+        self.max_gap_secs = max(1, int(max_gap_secs))
+        self._states: dict[str, _HarvestDebounceState] = {}
+
+    def prune(self, active_position_ids: Iterable[str]) -> None:
+        keep = set(active_position_ids)
+        for pid in list(self._states):
+            if pid not in keep:
+                self._states.pop(pid, None)
+
+    def reset_confirm(self, position_id: str) -> None:
+        st = self._states.get(position_id)
+        if st is not None:
+            st.started_ts = None
+            st.last_ok_ts = None
+
+    def clear(self, position_id: str) -> None:
+        self._states.pop(position_id, None)
+
+    def record_bounce(self, position_id: str, now_s: int) -> None:
+        st = self._states.setdefault(position_id, _HarvestDebounceState())
+        st.started_ts = None
+        st.last_ok_ts = None
+        if self.bounce_cooldown_secs > 0:
+            until = int(now_s) + self.bounce_cooldown_secs
+            if until > st.cooldown_until_ts:
+                st.cooldown_until_ts = until
+
+    def observe(self, *, position_id: str, eligible: bool, now_s: int) -> tuple[bool, str]:
+        now_i = int(now_s)
+        st = self._states.setdefault(position_id, _HarvestDebounceState())
+        if not eligible:
+            st.started_ts = None
+            st.last_ok_ts = None
+            return False, "not_eligible"
+        if st.cooldown_until_ts > 0 and now_i < st.cooldown_until_ts:
+            st.started_ts = None
+            st.last_ok_ts = None
+            return False, "basis_harvest_bounce_cooldown"
+        if self.confirm_secs <= 0:
+            st.started_ts = None
+            st.last_ok_ts = None
+            return True, "basis_harvest"
+        if (
+            st.started_ts is None
+            or st.last_ok_ts is None
+            or now_i < st.last_ok_ts
+            or (now_i - st.last_ok_ts) > self.max_gap_secs
+        ):
+            st.started_ts = now_i
+            st.last_ok_ts = now_i
+            return False, "basis_harvest_confirming"
+        st.last_ok_ts = now_i
+        if (now_i - st.started_ts) >= self.confirm_secs:
+            st.started_ts = None
+            st.last_ok_ts = None
+            return True, "basis_harvest"
+        return False, "basis_harvest_confirming"
 
 
 class SubscriptionManager:

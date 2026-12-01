@@ -16,7 +16,7 @@ from scripts.replay_carry_tape import (
     replay_tape,
     scan_basis_harvest_params,
 )
-from src.carry.config import CarryConfigError, CarryPolicy, load_carry_plan
+from src.carry.config import CarryConfigError, CarryPolicy, CarryRiskPolicy, load_carry_plan
 from src.carry.executor import CarryExecutionController, PaperVenueGateway
 from src.carry.funding_feed import HOUR
 from src.carry.ledger import (
@@ -28,10 +28,13 @@ from src.carry.ledger import (
 from src.carry.limits import LimitValidationError
 from src.carry.runtime import _create_carry_strategy
 from src.carry.signal import (
+    BasisHarvestDebounceTracker,
     InstrumentSpec,
     compute_basis_harvest_net_gain_bps,
+    compute_entry_edge_cost_ratio,
     estimate_exec_basis_bps,
     estimate_exec_close_basis_bps,
+    evaluate_entry_candidates,
     select_cex_exit_defer_ts,
     should_exit_basis_harvest,
 )
@@ -2030,3 +2033,460 @@ def test_scan_basis_harvest_parallel_workers_parity(tmp_path: Path) -> None:
     )
     with pytest.raises((CarryConfigError, ValueError), match="workers"):
         scan_basis_harvest_params(tape_dir=td, plan=plan, workers=0)
+
+
+def test_issue204_config_validation_and_fingerprint_invariance(tmp_path: Path) -> None:
+    default_pol = CarryPolicy()
+    assert default_pol.basis_harvest_confirm_secs == 0
+    assert default_pol.basis_harvest_bounce_cooldown_secs == 0
+    assert default_pol.basis_harvest_reentry_cooldown_mins == 0
+    assert default_pol.entry_min_edge_cost_ratio == D("0")
+
+    for name in (
+        "carry-paper.toml",
+        "carry-live.toml",
+        "carry-paper-bitget.toml",
+        "carry-paper-gate.toml",
+        "carry-paper-7v.toml",
+    ):
+        base_plan = load_carry_plan(REPO_ROOT / "config" / name)
+        base_text = (REPO_ROOT / "config" / name).read_text(encoding="utf-8")
+        cfg_z = tmp_path / f"{name}_204_zero.toml"
+        cfg_z.write_text(
+            base_text.replace(
+                'min_24h_vol_usd = "500000"',
+                'min_24h_vol_usd = "500000"\n'
+                'basis_harvest_confirm_secs = 0\n'
+                'basis_harvest_bounce_cooldown_secs = 0\n'
+                'basis_harvest_reentry_cooldown_mins = 0\n'
+                'entry_min_edge_cost_ratio = "0.0"',
+            ),
+            encoding="utf-8",
+        )
+        p_z = load_carry_plan(cfg_z)
+        assert replace(p_z, state_path=base_plan.state_path).fingerprint() == base_plan.fingerprint()
+        assert replace(p_z, state_path=base_plan.state_path).legacy_fingerprint() == base_plan.legacy_fingerprint()
+
+    base_text = (REPO_ROOT / "config" / "carry-paper.toml").read_text(encoding="utf-8")
+    paper_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    cfg_on = tmp_path / "bh_204_on.toml"
+    cfg_on.write_text(
+        base_text.replace(
+            'min_24h_vol_usd = "500000"',
+            'min_24h_vol_usd = "500000"\n'
+            'basis_harvest_min_net_bps = "25"\n'
+            'basis_harvest_horizon_h = "4"\n'
+            'basis_harvest_confirm_secs = 10\n'
+            'basis_harvest_bounce_cooldown_secs = 60\n'
+            'basis_harvest_reentry_cooldown_mins = 30\n'
+            'entry_min_edge_cost_ratio = "1.2"',
+        ),
+        encoding="utf-8",
+    )
+    p_on = load_carry_plan(cfg_on)
+    assert p_on.policy.basis_harvest_confirm_secs == 10
+    assert p_on.policy.basis_harvest_bounce_cooldown_secs == 60
+    assert p_on.policy.basis_harvest_reentry_cooldown_mins == 30
+    assert p_on.policy.entry_min_edge_cost_ratio == D("1.2")
+    assert replace(p_on, state_path=paper_plan.state_path).fingerprint() != paper_plan.fingerprint()
+
+    # Nonzero debounce/cooldown must fail if basis_harvest_min_net_bps == 0
+    for bad_line in (
+        "basis_harvest_confirm_secs = 5",
+        "basis_harvest_bounce_cooldown_secs = 30",
+        "basis_harvest_reentry_cooldown_mins = 15",
+    ):
+        bad_cfg = tmp_path / f"bad_{bad_line.split('=')[0].strip()}.toml"
+        bad_cfg.write_text(
+            base_text.replace('min_24h_vol_usd = "500000"', f'min_24h_vol_usd = "500000"\n{bad_line}'),
+            encoding="utf-8",
+        )
+        with pytest.raises(CarryConfigError, match="basis_harvest_min_net_bps"):
+            load_carry_plan(bad_cfg)
+
+    for bad_line in (
+        'basis_harvest_min_net_bps = "25"\nbasis_harvest_confirm_secs = 301',
+        'basis_harvest_min_net_bps = "25"\nbasis_harvest_bounce_cooldown_secs = -1',
+        'basis_harvest_min_net_bps = "25"\nbasis_harvest_reentry_cooldown_mins = 1441',
+        'entry_min_edge_cost_ratio = "-0.5"',
+    ):
+        bad_cfg = tmp_path / f"bad_range_{abs(hash(bad_line))}.toml"
+        bad_cfg.write_text(
+            base_text.replace('min_24h_vol_usd = "500000"', f'min_24h_vol_usd = "500000"\n{bad_line}'),
+            encoding="utf-8",
+        )
+        with pytest.raises((CarryConfigError, LimitValidationError)):
+            load_carry_plan(bad_cfg)
+
+
+def test_basis_harvest_debounce_tracker_lifecycle() -> None:
+    tr_off = BasisHarvestDebounceTracker(confirm_secs=0, bounce_cooldown_secs=0)
+    assert tr_off.observe(position_id="P0", eligible=True, now_s=100) == (True, "basis_harvest")
+
+    tr = BasisHarvestDebounceTracker(confirm_secs=5, bounce_cooldown_secs=30, max_gap_secs=15)
+    assert tr.observe(position_id="P1", eligible=True, now_s=100) == (False, "basis_harvest_confirming")
+    assert tr.observe(position_id="P1", eligible=True, now_s=104) == (False, "basis_harvest_confirming")
+    # Flicker resets confirm window
+    assert tr.observe(position_id="P1", eligible=False, now_s=105) == (False, "not_eligible")
+    assert tr.observe(position_id="P1", eligible=True, now_s=106) == (False, "basis_harvest_confirming")
+    assert tr.observe(position_id="P1", eligible=True, now_s=110) == (False, "basis_harvest_confirming")
+    assert tr.observe(position_id="P1", eligible=True, now_s=111) == (True, "basis_harvest")
+
+    # Gap > max_gap_secs resets streak start
+    assert tr.observe(position_id="P2", eligible=True, now_s=200) == (False, "basis_harvest_confirming")
+    assert tr.observe(position_id="P2", eligible=True, now_s=220) == (False, "basis_harvest_confirming")
+    assert tr.observe(position_id="P2", eligible=True, now_s=225) == (True, "basis_harvest")
+
+    # Bounce arms cooldown; post-cooldown still requires fresh confirm_secs
+    tr.record_bounce("P1", 300)
+    assert tr.observe(position_id="P1", eligible=True, now_s=310) == (False, "basis_harvest_bounce_cooldown")
+    assert tr.observe(position_id="P1", eligible=True, now_s=329) == (False, "basis_harvest_bounce_cooldown")
+    assert tr.observe(position_id="P1", eligible=True, now_s=330) == (False, "basis_harvest_confirming")
+    assert tr.observe(position_id="P1", eligible=True, now_s=334) == (False, "basis_harvest_confirming")
+    assert tr.observe(position_id="P1", eligible=True, now_s=335) == (True, "basis_harvest")
+
+
+def test_runtime_and_executor_debounce_cooldown_and_guard_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    t0 = 1_800_100_000
+    clock = [float(t0)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    plan_base = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = replace(
+        plan_base,
+        state_path=tmp_path / "rt_debounce.sqlite3",
+        policy=replace(
+            plan_base.policy,
+            basis_harvest_min_net_bps=D("20"),
+            basis_harvest_horizon_h=D("6"),
+            basis_harvest_confirm_secs=5,
+            basis_harvest_bounce_cooldown_secs=20,
+            basis_harvest_reentry_cooldown_mins=30,
+        ),
+    )
+    led = CarryLedger(plan.state_path, plan.fingerprint(), ledger_domain="paper")
+    spec_l = InstrumentSpec("SOL-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.1"), price_increment=D("0.01"))
+    spec_s = InstrumentSpec("SOL-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), price_increment=D("0.01"))
+    specs = {spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}
+
+    strat = _create_carry_strategy(plan, led, mode="paper")
+    strat._specs_from_cache = lambda: specs
+    strat.paper_gateway.register_spec(spec_l, D("100.0"))
+    strat.paper_gateway.register_spec(spec_s, D("100.4"))
+
+    led.create_position(
+        position_id="DB-1",
+        symbol="SOL",
+        long_venue="HL",
+        short_venue="OKX",
+        iid_long=spec_l.instrument_id,
+        iid_short=spec_s.instrument_id,
+        opened_ts=t0 - 300,
+        entry_l=100.0,
+        entry_s=100.4,
+        entry_basis_bps=40.0,
+        target_base_qty=D("1.0"),
+    )
+    led.update_position_status("DB-1", status="OPEN", ts_s=t0 - 290, long_base_qty=D("1.0"), short_base_qty=D("1.0"))
+    strat.snapshot = {
+        "SOL": {
+            "HL": replace(_make_leg("HL", "SOL", interval_h=1, next_settle_ts=t0 + 3600, r8=0.0, cur_rate=0.0), fetched_ts=t0),
+            "OKX": replace(_make_leg("OKX", "SOL", interval_h=8, next_settle_ts=t0 + 8 * HOUR, r8=1.0, cur_rate=1.0), fetched_ts=t0),
+        }
+    }
+
+    # Converged quotes at t0 -> confirming, must NOT submit maker until t0 + 5
+    strat._ingest_quote(spec_l.instrument_id, 100.09, 100.11, int(clock[0] * 1e9))
+    strat._ingest_quote(spec_s.instrument_id, 99.89, 99.91, int(clock[0] * 1e9))
+    strat._on_fast_risk_timer(None)
+    assert led.active_positions()["DB-1"]["status"] == "OPEN"
+    assert not strat.controller.has_active_maker_for_position("DB-1")
+
+    clock[0] = float(t0 + 5)
+    strat._ingest_quote(spec_l.instrument_id, 100.09, 100.11, int(clock[0] * 1e9))
+    strat._ingest_quote(spec_s.instrument_id, 99.89, 99.91, int(clock[0] * 1e9))
+    strat._on_fast_risk_timer(None)
+    assert led.active_positions()["DB-1"]["status"] == "CLOSING"
+    assert led.active_positions()["DB-1"]["close_reason"] == "basis_harvest"
+
+    # Bounce at t0 + 7 MUST abort immediately (never delayed by confirm/cooldown) and arm 20s bounce cooldown
+    clock[0] = float(t0 + 7)
+    strat._ingest_quote(spec_l.instrument_id, 99.99, 100.01, int(clock[0] * 1e9))
+    strat._ingest_quote(spec_s.instrument_id, 100.34, 100.36, int(clock[0] * 1e9))
+    strat._on_fast_risk_timer(None)
+    assert led.active_positions()["DB-1"]["status"] == "OPEN"
+    assert not strat.controller.has_active_maker_for_position("DB-1")
+
+    # Converged again during cooldown (t0 + 15) -> blocked by bounce cooldown
+    clock[0] = float(t0 + 15)
+    strat._ingest_quote(spec_l.instrument_id, 100.09, 100.11, int(clock[0] * 1e9))
+    strat._ingest_quote(spec_s.instrument_id, 99.89, 99.91, int(clock[0] * 1e9))
+    strat._on_fast_risk_timer(None)
+    assert led.active_positions()["DB-1"]["status"] == "OPEN"
+
+    # Missing-BBO abort does NOT arm bounce cooldown: verify via executor directly
+    assert strat.harvest_debouncer.observe(position_id="DB-1", eligible=True, now_s=t0 + 27) == (False, "basis_harvest_confirming")
+    assert strat.harvest_debouncer.observe(position_id="DB-1", eligible=True, now_s=t0 + 32) == (True, "basis_harvest")
+    assert strat.controller.start_sliced_close("DB-1", specs=specs, quotes=strat.live_quotes, mids={spec_l.instrument_id: 100.1, spec_s.instrument_id: 99.9}, reason="basis_harvest", now_s=t0 + 32)
+    assert strat.controller.abort_basis_harvest_close("DB-1", specs=specs, live_mids={spec_l.instrument_id: 100.1, spec_s.instrument_id: 99.9}, live_quotes=strat.live_quotes, now_s=t0 + 33, abort_reason="basis_harvest_missing_bbo") == "reverted"
+    assert strat.harvest_debouncer.observe(position_id="DB-1", eligible=True, now_s=t0 + 34)[1] == "basis_harvest_confirming"
+    assert strat.harvest_debouncer.observe(position_id="DB-1", eligible=True, now_s=t0 + 39) == (True, "basis_harvest")
+
+    # Ledger post-harvest reentry cooldown excludes basis_harvest symbols within window and expires cleanly
+    led.update_position_status("DB-1", status="CLOSED", ts_s=t0 + 100, long_base_qty=D("0"), short_base_qty=D("0"), close_reason="basis_harvest")
+    led.create_position(
+        position_id="CD-1",
+        symbol="ETH",
+        long_venue="HL",
+        short_venue="OKX",
+        iid_long="ETH-USD-PERP.HYPERLIQUID",
+        iid_short="ETH-USDT-SWAP.OKX",
+        opened_ts=t0,
+        entry_l=2000.0,
+        entry_s=2002.0,
+        entry_basis_bps=10.0,
+        target_base_qty=D("0.1"),
+    )
+    led.update_position_status("CD-1", status="CLOSED", ts_s=t0 + 100, long_base_qty=D("0"), short_base_qty=D("0"), close_reason="carry_decay")
+    assert "SOL" in led.stop_loss_cooldown_symbols(now_s=t0 + 1000, cooldown_hours=24, basis_harvest_cooldown_mins=30)
+    assert "ETH" not in led.stop_loss_cooldown_symbols(now_s=t0 + 1000, cooldown_hours=24, basis_harvest_cooldown_mins=30)
+    assert "SOL" not in led.stop_loss_cooldown_symbols(now_s=t0 + 100 + 30 * 60, cooldown_hours=24, basis_harvest_cooldown_mins=30)
+    led.close()
+
+
+def test_compute_entry_edge_cost_ratio_and_entry_filtering() -> None:
+    t0 = 1_800_200_000
+    base_pol = CarryPolicy(entry_min_edge_cost_ratio=D("1.2"), min_hold_h=6)
+    risk = CarryRiskPolicy()
+
+    # 1. Narrow basis (12 bps) + low carry (1.0 bps/h) on OKX->BYBIT (rt_cost=18, fee=15, sp=1+1)
+    # edge = 1.0*6 + ~11.0 = 17.0 < 1.2 * 18.0 (21.6) -> rejected with low_edge_cost_ratio
+    leg_l_okx = _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=t0 + 8 * HOUR, r8=0.5, r24=0.5, cur_rate=0.5, bid=99.99, ask=100.01)
+    leg_s_byb = _make_leg("BYBIT", "SOL", interval_h=8, next_settle_ts=t0 + 8 * HOUR, r8=1.5, r24=1.5, cur_rate=1.5, bid=100.11, ask=100.13)
+    skips: dict[str, int] = {}
+    cands = evaluate_entry_candidates(
+        {"SOL": {"OKX": leg_l_okx, "BYBIT": leg_s_byb}},
+        open_symbols=set(),
+        venue_notional_used={},
+        excluded_symbols=set(),
+        policy=base_pol,
+        risk=risk,
+        now_s=t0,
+        skip_reasons_out=skips,
+    )
+    assert cands == []
+    assert skips.get("low_edge_cost_ratio", 0) == 1
+
+    # 2. Same low carry (1.0 bps/h) with wide basis (30 bps) -> edge ~35 > 21.6 -> accepted
+    leg_s_byb_wide = _make_leg("BYBIT", "SOL", interval_h=8, next_settle_ts=t0 + 8 * HOUR, r8=1.5, r24=1.5, cur_rate=1.5, bid=100.29, ask=100.31)
+    assert len(
+        evaluate_entry_candidates(
+            {"SOL": {"OKX": leg_l_okx, "BYBIT": leg_s_byb_wide}},
+            open_symbols=set(),
+            venue_notional_used={},
+            excluded_symbols=set(),
+            policy=base_pol,
+            risk=risk,
+            now_s=t0,
+        )
+    ) == 1
+
+    # 3. Wide spreads (sp_l=8 + sp_s=8 = 16, raw_rt_fee=14 -> friction=30) raise hurdle above static reserve
+    leg_l_sp = _make_leg("OKX", "BTC", interval_h=8, next_settle_ts=t0 + 8 * HOUR, r8=0.5, r24=0.5, cur_rate=0.5, bid=99.96, ask=100.04)
+    leg_s_sp = _make_leg("BYBIT", "BTC", interval_h=8, next_settle_ts=t0 + 8 * HOUR, r8=3.5, r24=3.5, cur_rate=3.5, bid=100.16, ask=100.24)
+    edge, fric, ratio = compute_entry_edge_cost_ratio(
+        leg_l_sp, leg_s_sp, carry_bps_h=3.0, exec_basis_bps=12.0, entry_tax_bps=0.0, policy=base_pol
+    )
+    assert fric == pytest.approx(30.0, abs=0.2)
+    assert edge == pytest.approx(30.0, abs=0.2)
+    assert ratio < 1.2
+
+    # 4. DEX legs with spread_bps == 0 fall back to static rt_cost reserve (HL->OKX: raw=13, static=21)
+    leg_hl_zero = _make_leg("HL", "ETH", interval_h=1, next_settle_ts=t0 + HOUR, r8=0.0, r24=0.0, cur_rate=0.0, bid=100.0, ask=100.0)
+    leg_okx_zero = _make_leg("OKX", "ETH", interval_h=8, next_settle_ts=t0 + 8 * HOUR, r8=3.0, r24=3.0, cur_rate=3.0, bid=100.12, ask=100.12)
+    _, fric_dex, _ = compute_entry_edge_cost_ratio(
+        leg_hl_zero, leg_okx_zero, carry_bps_h=3.0, exec_basis_bps=12.0, entry_tax_bps=0.0, policy=base_pol
+    )
+    assert fric_dex == float(base_pol.fee_pair_rt_bps("HL", "OKX"))
+
+
+def test_replay_basis_harvest_debounce_reentry_and_edge_cost_ratio_parity(tmp_path: Path) -> None:
+    t0 = 1_800_250_000
+    hl_iid, okx_iid = "SOL-USD-PERP.HYPERLIQUID", "SOL-USDT-SWAP.OKX"
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+
+    # Part A: 1s transient convergence flicker must be suppressed by confirm_secs=5, while sustained convergence fires
+    td_conf = tmp_path / "tape_confirm"
+    td_conf.mkdir()
+    _write_gz(
+        td_conf / "slow_snapshots_20270201.jsonl.gz",
+        [
+            {
+                "ts": t0,
+                "legs": [
+                    _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + HOUR, r8=0.0, cr=0.0, b=99.98, a=100.02),
+                    _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=2.0, cr=2.0, b=100.38, a=100.42),
+                ],
+            },
+            {
+                "ts": t0 + 2 * HOUR,
+                "legs": [
+                    _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + 3 * HOUR, r8=0.0, cr=0.0, b=100.24, a=100.26),
+                    _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=1.0, cr=1.0, b=99.99, a=100.01),
+                ],
+            },
+        ],
+    )
+    _write_gz(
+        td_conf / "fast_bbo_20270201.jsonl.gz",
+        [
+            {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+            {"ts": t0 + 1.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+            # Transient 1s convergence at +1h (immediately reverts at +1h+2s)
+            {"ts": t0 + HOUR - 0.1, "iid": okx_iid, "b": 99.99, "a": 100.01, "m": 100.00},
+            {"ts": t0 + HOUR, "iid": hl_iid, "b": 100.24, "a": 100.26, "m": 100.25},
+            {"ts": t0 + HOUR + 2.0, "iid": okx_iid, "b": 100.38, "a": 100.42, "m": 100.40},
+            {"ts": t0 + HOUR + 2.1, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+            # Sustained convergence at +2h -> +2h+6s
+            {"ts": t0 + 2 * HOUR + 0.1, "iid": okx_iid, "b": 99.99, "a": 100.01, "m": 100.00},
+            {"ts": t0 + 2 * HOUR + 0.2, "iid": hl_iid, "b": 100.24, "a": 100.26, "m": 100.25},
+            {"ts": t0 + 2 * HOUR + 1.0, "iid": hl_iid, "b": 100.24, "a": 100.26, "m": 100.25},
+            {"ts": t0 + 2 * HOUR + 6.0, "iid": hl_iid, "b": 100.28, "a": 100.30, "m": 100.29},
+            {"ts": t0 + 2 * HOUR + 7.0, "iid": hl_iid, "b": 100.32, "a": 100.34, "m": 100.33},
+            {"ts": t0 + 2 * HOUR + 8.0, "iid": hl_iid, "b": 100.35, "a": 100.37, "m": 100.36},
+        ],
+    )
+    rep_no_deb = replay_tape(
+        tape_dir=td_conf,
+        plan=plan,
+        policy_override=replace(plan.policy, basis_harvest_min_net_bps=D("25"), basis_harvest_horizon_h=D("0")),
+        execution_mode="hybrid",
+    )
+    rep_deb = replay_tape(
+        tape_dir=td_conf,
+        plan=plan,
+        policy_override=replace(
+            plan.policy,
+            basis_harvest_min_net_bps=D("25"),
+            basis_harvest_horizon_h=D("0"),
+            basis_harvest_confirm_secs=5,
+            basis_harvest_bounce_cooldown_secs=30,
+        ),
+        execution_mode="hybrid",
+    )
+    assert rep_no_deb["diagnostics"]["basis_harvest_bounces"] >= 1
+    assert rep_deb["diagnostics"]["basis_harvest_bounces"] == 0
+    assert rep_deb["diagnostics"]["basis_harvest_confirm_skips"] >= 1
+    assert rep_deb["summary"]["basis_harvest_trades"] == 1
+
+    # Part B: Reentry cooldown blocks re-opening same symbol on slow snapshot within window, and edge_cost_ratio blocks marginal entries
+    td_re = tmp_path / "tape_reentry"
+    td_re.mkdir()
+    _write_gz(
+        td_re / "slow_snapshots_20270202.jsonl.gz",
+        [
+            {
+                "ts": t0,
+                "legs": [
+                    _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + HOUR, r8=0.0, cr=0.0, b=99.99, a=100.01),
+                    _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=1.0, cr=1.0, b=100.14, a=100.16),
+                ],
+            },
+            {
+                "ts": t0 + 600,
+                "legs": [
+                    _snap_leg("SOL", "HL", hl_iid, ih=1, ns=t0 + HOUR, r8=0.0, cr=0.0, b=99.99, a=100.01),
+                    _snap_leg("SOL", "OKX", okx_iid, ih=8, ns=t0 + 8 * HOUR, r8=1.0, cr=1.0, b=100.14, a=100.16),
+                ],
+            },
+        ],
+    )
+    _write_gz(
+        td_re / "fast_bbo_20270202.jsonl.gz",
+        [
+            {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.14, "a": 100.16, "m": 100.15},
+            {"ts": t0 + 1.0, "iid": hl_iid, "b": 99.97, "a": 99.99, "m": 99.98},
+            {"ts": t0 + 1.5, "iid": hl_iid, "b": 99.95, "a": 99.97, "m": 99.96},
+            {"ts": t0 + 2.0, "iid": hl_iid, "b": 99.93, "a": 99.95, "m": 99.94},
+            # Rapid convergence closes position at t0 + 30..32
+            {"ts": t0 + 29.0, "iid": okx_iid, "b": 99.74, "a": 99.76, "m": 99.75},
+            {"ts": t0 + 30.0, "iid": hl_iid, "b": 100.24, "a": 100.26, "m": 100.25},
+            {"ts": t0 + 31.0, "iid": hl_iid, "b": 100.30, "a": 100.32, "m": 100.31},
+            {"ts": t0 + 32.0, "iid": hl_iid, "b": 100.34, "a": 100.36, "m": 100.35},
+        ],
+    )
+    rep_re_off = replay_tape(
+        tape_dir=td_re,
+        plan=plan,
+        policy_override=replace(plan.policy, basis_harvest_min_net_bps=D("20"), basis_harvest_horizon_h=D("0")),
+        execution_mode="hybrid",
+    )
+    rep_re_on = replay_tape(
+        tape_dir=td_re,
+        plan=plan,
+        policy_override=replace(
+            plan.policy,
+            basis_harvest_min_net_bps=D("20"),
+            basis_harvest_horizon_h=D("0"),
+            basis_harvest_reentry_cooldown_mins=30,
+        ),
+        execution_mode="hybrid",
+    )
+    assert rep_re_off["summary"]["total_trades"] == 1
+    assert rep_re_off["summary"]["open_positions_count"] == 1  # re-opened at t0+600
+    assert rep_re_on["summary"]["total_trades"] == 1
+    assert rep_re_on["summary"]["open_positions_count"] == 0  # blocked by 30m reentry cooldown
+
+    rep_edge = replay_tape(
+        tape_dir=td_re,
+        plan=plan,
+        policy_override=replace(plan.policy, entry_min_edge_cost_ratio=D("1.2")),
+        execution_mode="hybrid",
+    )
+    assert rep_edge["summary"]["total_trades"] == 0
+    assert rep_edge["summary"]["open_positions_count"] == 0
+    assert rep_edge["diagnostics"]["skip_low_edge_cost_ratio"] >= 1
+
+    # CLI validation parity
+    assert (
+        replay_main(
+            [
+                "--tape-dir",
+                str(td_conf),
+                "--config",
+                str(REPO_ROOT / "config" / "carry-paper.toml"),
+                "--basis-harvest-confirm-secs",
+                "5",
+            ]
+        )
+        == 2
+    )
+    out_json = tmp_path / "cli_204.json"
+    assert (
+        replay_main(
+            [
+                "--tape-dir",
+                str(td_conf),
+                "--config",
+                str(REPO_ROOT / "config" / "carry-paper.toml"),
+                "--basis-harvest-min-net-bps",
+                "25",
+                "--basis-harvest-confirm-secs",
+                "5",
+                "--basis-harvest-bounce-cooldown-secs",
+                "30",
+                "--basis-harvest-reentry-cooldown-mins",
+                "30",
+                "--entry-min-edge-cost-ratio",
+                "0.8",
+                "--json-out",
+                str(out_json),
+            ]
+        )
+        == 0
+    )
+    loaded = json.loads(out_json.read_text(encoding="utf-8"))
+    assert loaded["policy"]["basis_harvest_confirm_secs"] == 5
+    assert loaded["policy"]["entry_min_edge_cost_ratio"] == "0.8"

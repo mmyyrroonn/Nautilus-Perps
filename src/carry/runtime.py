@@ -37,6 +37,7 @@ from .ledger import CarryLedger, LedgerOwnershipError
 from .recorder import CarryRecorder
 from .risk import BasisStopTracker, CarryInversionTracker, FastRiskEvaluator
 from .signal import (
+    BasisHarvestDebounceTracker,
     InstrumentSpec,
     SubscriptionManager,
     compute_basis_harvest_net_gain_bps,
@@ -457,6 +458,11 @@ def _create_carry_strategy(
                 max_gap_secs=max(180, plan.runtime.slow_poll_secs * 2 + 30),
                 prefer_predicted_rate=plan.policy.prefer_predicted_funding_rate,
             )
+            self.harvest_debouncer = BasisHarvestDebounceTracker(
+                confirm_secs=plan.policy.basis_harvest_confirm_secs,
+                bounce_cooldown_secs=plan.policy.basis_harvest_bounce_cooldown_secs,
+                max_gap_secs=max(int(plan.runtime.quote_stale_secs), 15),
+            )
             self._exit_defer_target_ts: dict[str, int] = {}
             self._exit_defer_loaded: set[str] = set()
             self.fast_risk = FastRiskEvaluator(plan.risk)
@@ -496,6 +502,7 @@ def _create_carry_strategy(
                 risk=plan.risk,
                 runtime=plan.runtime,
                 policy=plan.policy,
+                harvest_debouncer=self.harvest_debouncer,
             )
             self.live_mids: dict[str, float] = {}
             self.live_mid_ts: dict[str, float] = {}
@@ -1255,6 +1262,7 @@ def _create_carry_strategy(
                             self._exit_defer_loaded.discard(pid)
                 elif allow_open_trigger and status == "OPEN":
                     if bbo_l is None or bbo_s is None:
+                        self.harvest_debouncer.reset_confirm(pid)
                         continue
                     vmap = self.snapshot.get(str(pos["symbol"]), {})
                     raw_l = vmap.get(str(pos["long_venue"]))
@@ -1263,8 +1271,10 @@ def _create_carry_strategy(
                     ls = raw_s if (raw_s is not None and (raw_s.fetched_ts <= 0 or (now_s - raw_s.fetched_ts) <= max_slow_age_s)) else None
                     entry_exec_basis = self.ledger.compute_position_entry_exec_basis_bps(pid)
                     if entry_exec_basis is None:
+                        self.harvest_debouncer.reset_confirm(pid)
                         continue
                     if Decimal(str(pos["long_base_qty"])) <= Decimal("0") or Decimal(str(pos["short_base_qty"])) <= Decimal("0"):
+                        self.harvest_debouncer.reset_confirm(pid)
                         continue
                     if pid not in self._exit_defer_loaded:
                         self._exit_defer_loaded.add(pid)
@@ -1293,18 +1303,26 @@ def _create_carry_strategy(
                         if defer_ts is not None:
                             self._exit_defer_target_ts[pid] = defer_ts
                             self.ledger.record_exit_defer_target(pid, target_ts=defer_ts, ts_s=now_s)
-                    elif do_h:
-                        self.controller.start_sliced_close(
-                            pid,
-                            specs=specs,
-                            quotes=self.live_quotes,
-                            mids=fresh_mids,
-                            reason="basis_harvest",
+                    if do_h:
+                        confirmed, _ = self.harvest_debouncer.observe(
+                            position_id=pid,
+                            eligible=True,
                             now_s=now_s,
-                            snapshot=self.snapshot or None,
                         )
-                        self._exit_defer_target_ts.pop(pid, None)
-                        self._exit_defer_loaded.discard(pid)
+                        if confirmed:
+                            self.controller.start_sliced_close(
+                                pid,
+                                specs=specs,
+                                quotes=self.live_quotes,
+                                mids=fresh_mids,
+                                reason="basis_harvest",
+                                now_s=now_s,
+                                snapshot=self.snapshot or None,
+                            )
+                            self._exit_defer_target_ts.pop(pid, None)
+                            self._exit_defer_loaded.discard(pid)
+                    else:
+                        self.harvest_debouncer.reset_confirm(pid)
 
         def _trigger_slow_poll(self, *, now_s: int, priority_symbols: frozenset[str]) -> bool:
             with self._slow_poll_lock:
@@ -1552,6 +1570,7 @@ def _create_carry_strategy(
                 now_s=now_s,
                 cooldown_hours=self.plan.risk.stop_loss_cooldown_hours,
                 margin_guard_cooldown_hours=self.plan.risk.margin_guard_cooldown_hours,
+                basis_harvest_cooldown_mins=self.plan.policy.basis_harvest_reentry_cooldown_mins,
             )
             base_excl = set(self.plan.excluded_symbols)
             skip_reasons: dict[str, int] = {}
@@ -1656,8 +1675,10 @@ def _create_carry_strategy(
             }
             oi_suffix = f" oi_skip=({','.join(f'{k}:{v}' for k, v in oi_skips.items())})" if oi_skips else ""
             pred_suffix = f" pred_skip=({','.join(f'{k}:{v}' for k, v in pred_skips.items())})" if pred_skips else ""
+            edge_cnt = skip_reasons.get("low_edge_cost_ratio", 0)
+            edge_suffix = f" edge_skip={edge_cnt}" if edge_cnt else ""
             self.log.info(
-                f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)}){oi_suffix}{pred_suffix}"
+                f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)}){oi_suffix}{pred_suffix}{edge_suffix}"
             )
             if not self._can_trade():
                 return
@@ -1667,6 +1688,7 @@ def _create_carry_strategy(
 
             active_pids = set(active)
             self.inversion_tracker.prune(active_pids)
+            self.harvest_debouncer.prune(active_pids)
             for stale_pid in list(self._exit_defer_target_ts):
                 if stale_pid not in active_pids:
                     self._exit_defer_target_ts.pop(stale_pid, None)
@@ -1759,39 +1781,49 @@ def _create_carry_strategy(
                         elif bbo_l is None or bbo_s is None:
                             h_rsn = "invalid_close_bbo"
                     if do_exit:
+                        self.harvest_debouncer.clear(pid)
                         self.controller.start_sliced_close(
                             pid, specs=specs, quotes=self.live_quotes, mids=exec_mids, reason=rsn, now_s=now_s
                         )
                         self._exit_defer_target_ts.pop(pid, None)
                         self._exit_defer_loaded.discard(pid)
                     elif do_harvest:
-                        self.controller.start_sliced_close(
-                            pid,
-                            specs=specs,
-                            quotes=self.live_quotes,
-                            mids=exec_mids,
-                            reason="basis_harvest",
+                        confirmed, _ = self.harvest_debouncer.observe(
+                            position_id=pid,
+                            eligible=True,
                             now_s=now_s,
-                            snapshot=self.snapshot or None,
                         )
-                        self._exit_defer_target_ts.pop(pid, None)
-                        self._exit_defer_loaded.discard(pid)
-                    elif (
-                        (rsn == "defer_collect_cex_settlement" and self.plan.policy.cex_exit_defer_dual_leg_net)
-                        or h_rsn == "defer_collect_cex_settlement"
-                    ):
-                        if pid not in self._exit_defer_target_ts:
-                            defer_ts = select_cex_exit_defer_ts(ll, ls, self.plan.policy, now_s)
-                            if defer_ts is not None:
-                                self._exit_defer_target_ts[pid] = defer_ts
-                                self.ledger.record_exit_defer_target(pid, target_ts=defer_ts, ts_s=now_s)
-                    elif (
-                        rsn in ("carry_healthy", "min_hold_active")
-                        and h_rsn not in ("defer_collect_cex_settlement", "invalid_close_bbo", "missing_carry_rate")
-                    ):
-                        if pid in self._exit_defer_target_ts:
+                        if confirmed:
+                            self.controller.start_sliced_close(
+                                pid,
+                                specs=specs,
+                                quotes=self.live_quotes,
+                                mids=exec_mids,
+                                reason="basis_harvest",
+                                now_s=now_s,
+                                snapshot=self.snapshot or None,
+                            )
                             self._exit_defer_target_ts.pop(pid, None)
-                            self.ledger.clear_exit_defer_target(pid, ts_s=now_s)
+                            self._exit_defer_loaded.discard(pid)
+                    else:
+                        if str(pos["status"]) == "OPEN":
+                            self.harvest_debouncer.reset_confirm(pid)
+                        if (
+                            (rsn == "defer_collect_cex_settlement" and self.plan.policy.cex_exit_defer_dual_leg_net)
+                            or h_rsn == "defer_collect_cex_settlement"
+                        ):
+                            if pid not in self._exit_defer_target_ts:
+                                defer_ts = select_cex_exit_defer_ts(ll, ls, self.plan.policy, now_s)
+                                if defer_ts is not None:
+                                    self._exit_defer_target_ts[pid] = defer_ts
+                                    self.ledger.record_exit_defer_target(pid, target_ts=defer_ts, ts_s=now_s)
+                        elif (
+                            rsn in ("carry_healthy", "min_hold_active")
+                            and h_rsn not in ("defer_collect_cex_settlement", "invalid_close_bbo", "missing_carry_rate")
+                        ):
+                            if pid in self._exit_defer_target_ts:
+                                self._exit_defer_target_ts.pop(pid, None)
+                                self.ledger.clear_exit_defer_target(pid, ts_s=now_s)
                 else:
                     self.inversion_tracker.observe(position_id=pid, live_carry_bps_h=None, now_s=now_s)
             if self.plan.policy.basis_harvest_min_net_bps > Decimal("0"):

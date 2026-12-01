@@ -875,8 +875,9 @@ class CarryLedger:
         now_s: int,
         cooldown_hours: int,
         margin_guard_cooldown_hours: int | None = None,
+        basis_harvest_cooldown_mins: int = 0,
     ) -> set[str]:
-        """Return symbols closed by risk stops within their stratified cooldown windows."""
+        """Return symbols closed by risk stops or post-harvest cooldown within their configured windows."""
         out: set[str] = set()
         mg_hours = cooldown_hours if margin_guard_cooldown_hours is None else int(margin_guard_cooldown_hours)
         if cooldown_hours > 0:
@@ -906,6 +907,17 @@ class CarryLedger:
                   )
                 """,
                 (cutoff_mg,),
+            ).fetchall()
+            out.update(str(r["symbol"]).upper() for r in rows)
+        if basis_harvest_cooldown_mins > 0:
+            cutoff_bh = now_s - basis_harvest_cooldown_mins * 60
+            rows = self.conn.execute(
+                """
+                SELECT DISTINCT symbol FROM positions
+                WHERE status='CLOSED' AND closed_ts IS NOT NULL AND closed_ts > ?
+                  AND close_reason = 'basis_harvest'
+                """,
+                (cutoff_bh,),
             ).fetchall()
             out.update(str(r["symbol"]).upper() for r in rows)
         return out
