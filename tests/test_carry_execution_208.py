@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.replay_carry_tape import main as replay_main, replay_tape
+from scripts.replay_carry_tape import _anchored_maker_px, main as replay_main, replay_tape
 from src.carry.config import CarryConfigError, CarryPolicy, CarryRuntimePolicy, load_carry_plan
 from src.carry.executor import CarryExecutionController, PaperVenueGateway
 from src.carry.funding_feed import HOUR, LegMarketInfo
@@ -1108,3 +1108,89 @@ def test_round1_fix8_replay_fee_breakdown_reconciles_with_closed_trades(tmp_path
     assert sm["open_positions_count"] == 1
     assert abs((D(sm["maker_fee_usd"]) + D(sm["taker_fee_usd"])) - D(sm["fee_usd"])) <= D("0.0002")
     assert (D(sm["all_fills_maker_fee_usd"]) + D(sm["all_fills_taker_fee_usd"])) > D(sm["fee_usd"])
+
+
+def test_round2_fix1_degenerate_dex_slow_requires_fresh_bbo_regardless_of_prior(tmp_path: Path) -> None:
+    tape = tmp_path / "tape_r2_fix1"
+    tape.mkdir()
+    t0 = 1_800_050_400
+    hl_iid, okx_iid = "SOL-USD-PERP.HYPERLIQUID", "SOL-USDT-SWAP.OKX"
+    _write_gz(
+        tape / "slow_snapshots_20270115.jsonl.gz",
+        [{"ts": t0, "legs": [
+            _tape_leg("SOL", "HL", hl_iid, 1, t0 + HOUR, 0.0, 0.0, 100.00, 100.00),
+            _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 2.0, 100.25, 100.27),
+        ]}],
+    )
+    # Only OKX has fresh fast BBO (exceeding taker_fast_entry_basis_bps=20); HL has no fast BBO.
+    _write_gz(
+        tape / "fast_bbo_20270115.jsonl.gz",
+        [{"ts": t0 - 1.0, "iid": okx_iid, "b": 100.25, "a": 100.27, "m": 100.26}],
+    )
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    for prior in (D("0"), D("0.0001"), D("6.0")):
+        rep = replay_tape(
+            tape_dir=tape,
+            plan=plan,
+            policy_override=replace(plan.policy, dex_default_spread_bps=prior),
+        )
+        assert rep["diagnostics"]["candidates_passed"] == 1
+        assert rep["summary"]["maker_orders_submitted"] == 0
+        assert rep["summary"]["taker_orders_submitted"] == 0
+        assert rep["summary"]["open_positions_count"] == 0
+
+
+def test_round2_fix2_hl_direction_aware_decade_and_integer_stepping(tmp_path: Path) -> None:
+    assert effective_price_tick("HL", D("1"), D("123456")) == D("1")
+    assert effective_price_tick("HL", D("0.01"), D("999.98")) == D("0.01")
+    assert effective_price_tick("HL", D("0.01"), D("1000.00")) == D("0.1")
+
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    led = CarryLedger(tmp_path / "r2_fix2.sqlite3", plan.fingerprint(), ledger_domain="paper")
+    gw = PaperVenueGateway(fill_maker_immediately=False, use_realistic_bbo=True)
+    ctrl = CarryExecutionController(
+        ledger=led, gateway=gw, risk=plan.risk, runtime=replace(plan.runtime, maker_price_improve_ticks=1), policy=plan.policy
+    )
+    spec_eth = InstrumentSpec("ETH-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.01"), price_increment=D("0.01"))
+    spec_btc = InstrumentSpec("BTC-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.001"), price_increment=D("1"))
+
+    # 1) ETH 999.98 / 1000.00 (decade boundary): both closing BUY and SELL step passively to 999.99, never away from book.
+    for side in ("BUY", "SELL"):
+        px_ctrl = ctrl._anchored_maker_price(
+            hedge_mid=D("1000.00"), maker_bid=D("999.98"), maker_ask=D("1000.00"),
+            side=side, spec_maker=spec_eth, is_opening=False, improve_ticks=1,
+        )
+        px_rep = _anchored_maker_px(
+            1000.00, 999.98, 1000.00, side,
+            is_opening=False, improve_ticks=1, venue="HL", observed_tick=D("0.01"),
+        )
+        assert px_ctrl == D("999.99")
+        assert px_rep == D("999.99")
+
+    # 2) Multi-tick step across decade boundary 999.99 -> 1000.00 -> 1000.1 on 999.99 / 1000.50.
+    assert ctrl._anchored_maker_price(
+        hedge_mid=D("1005.0"), maker_bid=D("999.99"), maker_ask=D("1000.50"),
+        side="BUY", spec_maker=spec_eth, is_opening=False, improve_ticks=2,
+    ) == D("1000.1")
+    assert _anchored_maker_px(
+        1005.0, 999.99, 1000.50, "BUY",
+        is_opening=False, improve_ticks=2, venue="HL", observed_tick=D("0.01"),
+    ) == D("1000.1")
+
+    # 3) BTC >= 100,000 integer prices: 123456 / 123457 stays at BBO; 123456 / 123459 steps 1 integer tick inward.
+    for b, a, side, exp in (
+        ("123456", "123457", "BUY", D("123456")),
+        ("123456", "123457", "SELL", D("123457")),
+        ("123456", "123459", "BUY", D("123457")),
+        ("123456", "123459", "SELL", D("123458")),
+    ):
+        px_c = ctrl._anchored_maker_price(
+            hedge_mid=D(a), maker_bid=D(b), maker_ask=D(a),
+            side=side, spec_maker=spec_btc, is_opening=False, improve_ticks=1,
+        )
+        px_r = _anchored_maker_px(
+            float(a), float(b), float(a), side,
+            is_opening=False, improve_ticks=1, venue="HL", observed_tick=D("1"),
+        )
+        assert px_c == exp
+        assert px_r == exp

@@ -5,7 +5,7 @@ import argparse
 import concurrent.futures
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
+from decimal import Decimal
 import heapq
 import json
 import math
@@ -43,13 +43,13 @@ from carry.signal import (  # noqa: E402
     check_entry_oi_gates,
     compute_basis_harvest_net_gain_bps,
     compute_entry_edge_cost_ratio_parts,
-    effective_price_tick,
     estimate_exec_basis_bps,
     evaluate_entry_candidates,
     resolve_leg_funding_rate_bps_h,
     select_cex_exit_defer_ts,
     should_exit_basis_harvest,
     should_exit_carry_decay,
+    step_passive_maker_price,
 )
 
 _PNL_QUANT = Decimal("0.0001")
@@ -338,27 +338,6 @@ def _quote_tick_decimal(bid: float, ask: float) -> Decimal:
     return Decimal(1).scaleb(exp)
 
 
-def _infer_tick_decimal(
-    bid: float,
-    ask: float,
-    *,
-    venue: str = "",
-    observed_tick: Decimal | None = None,
-) -> Decimal:
-    b_dec = Decimal(str(bid)).normalize()
-    a_dec = Decimal(str(ask)).normalize()
-    tick = _quote_tick_decimal(bid, ask)
-    if observed_tick is not None and observed_tick > 0:
-        tick = min(tick, observed_tick)
-    tick = effective_price_tick(venue, tick, max(b_dec, a_dec))
-    spread = a_dec - b_dec
-    if spread > 0 and tick > spread:
-        if venue.upper() in ("HL", "HYPERLIQUID"):
-            return tick
-        return spread / Decimal("10")
-    return tick
-
-
 def _anchored_maker_px(
     hedge_mid: float,
     maker_bid: float,
@@ -378,17 +357,22 @@ def _anchored_maker_px(
             return min(h_dec, b_dec)
         return max(h_dec, a_dec)
 
-    tick_dec = _infer_tick_decimal(maker_bid, maker_ask, venue=venue, observed_tick=observed_tick)
-    step = Decimal(improve_ticks) * tick_dec
-    if side == "BUY":
-        step_px = min(b_dec + step, a_dec - tick_dec) if (a_dec - b_dec) > tick_dec else b_dec
-        raw = min(h_dec, a_dec - tick_dec, step_px) if is_opening else min(a_dec - tick_dec, step_px)
-        steps = (raw / tick_dec).to_integral_value(rounding=ROUND_DOWN)
-        return max(tick_dec, steps * tick_dec)
-    step_px = max(a_dec - step, b_dec + tick_dec) if (a_dec - b_dec) > tick_dec else a_dec
-    raw = max(h_dec, b_dec + tick_dec, step_px) if is_opening else max(b_dec + tick_dec, step_px)
-    steps = (raw / tick_dec).to_integral_value(rounding=ROUND_CEILING)
-    return max(tick_dec, steps * tick_dec)
+    base_inc = _quote_tick_decimal(maker_bid, maker_ask)
+    if observed_tick is not None and observed_tick > 0:
+        base_inc = min(base_inc, observed_tick)
+    spread = a_dec - b_dec
+    if spread > 0 and base_inc > spread and venue.upper() not in ("HL", "HYPERLIQUID"):
+        base_inc = spread / Decimal("10")
+    return step_passive_maker_price(
+        venue=venue,
+        price_increment=base_inc,
+        side=side,
+        maker_bid=b_dec,
+        maker_ask=a_dec,
+        hedge_mid=h_dec,
+        is_opening=is_opening,
+        improve_ticks=improve_ticks,
+    )
 
 
 def _exec_basis_bps_dec(long_px: Decimal, short_px: Decimal) -> Decimal:
@@ -502,7 +486,7 @@ def replay_tape(
     live_mids: dict[str, tuple[float, float]] = {}
     observed_spreads = ObservedSpreadCache()
     observed_ticks: dict[str, Decimal] = {}
-    synthetic_fused_iids: set[str] = set()
+    degenerate_dex_slow_iids: set[str] = set()
     last_leg_info: dict[tuple[str, str], LegMarketInfo] = {}
     leg_last_settled_ns: dict[tuple[str, str], int] = {}
     leg_observed_step_h: dict[tuple[str, str], tuple[int, int]] = {}
@@ -2004,7 +1988,7 @@ def replay_tape(
 
         snap = _decode_slow_snapshot(row, ts_s)
         dex_prior = float(effective_policy.dex_default_spread_bps)
-        synthetic_fused_iids = set()
+        degenerate_dex_slow_iids = set()
         for vmap in snap.values():
             for v, leg in list(vmap.items()):
                 q = _fresh_bbo(leg.instrument_id, ts)
@@ -2012,6 +1996,8 @@ def replay_tape(
                     vmap[v] = LegMarketInfo(**{**leg.__dict__, "bid": q[0], "ask": q[1]})
                 else:
                     live_mids[leg.instrument_id] = (leg.mid, ts)
+                    if leg.venue in DEX_VENUES and leg.bid > 0.0 and leg.ask <= leg.bid:
+                        degenerate_dex_slow_iids.add(leg.instrument_id)
                     if dex_prior > 0.0:
                         fused_leg, fuse_src = apply_dex_spread_to_leg(
                             leg,
@@ -2021,7 +2007,6 @@ def replay_tape(
                         )
                         if fused_leg is not leg:
                             vmap[v] = fused_leg
-                            synthetic_fused_iids.add(leg.instrument_id)
                             if fuse_src == "observed":
                                 diagnostics["dex_spread_observed_fused"] += 1
                             elif fuse_src == "prior":
@@ -2212,8 +2197,8 @@ def replay_tape(
             )
             fresh_l = _fresh_bbo(cand.long_leg.instrument_id, ts)
             fresh_s = _fresh_bbo(cand.short_leg.instrument_id, ts)
-            if (fresh_l is None and cand.long_leg.instrument_id in synthetic_fused_iids) or (
-                fresh_s is None and cand.short_leg.instrument_id in synthetic_fused_iids
+            if (fresh_l is None and cand.long_leg.instrument_id in degenerate_dex_slow_iids) or (
+                fresh_s is None and cand.short_leg.instrument_id in degenerate_dex_slow_iids
             ):
                 continue
             bbo_l = fresh_l or (cand.long_leg.bid, cand.long_leg.ask)

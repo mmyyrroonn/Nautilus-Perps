@@ -18,9 +18,9 @@ from .signal import (
     check_entry_oi_gates,
     compute_basis_harvest_net_gain_bps,
     compute_entry_edge_cost_ratio_parts,
-    effective_price_tick,
     estimate_first_settle_entry_tax_bps,
     should_exit_basis_harvest,
+    step_passive_maker_price,
 )
 
 
@@ -534,18 +534,16 @@ class CarryExecutionController:
                 raw = max(raw, maker_ask)
             return max(tick, spec_maker.round_price(raw))
 
-        tick = effective_price_tick(spec_maker.venue, spec_maker.price_increment, max(maker_bid, maker_ask))
-        step = Decimal(improve_ticks) * tick
-        if side == "BUY":
-            step_px = min(maker_bid + step, maker_ask - tick) if (maker_ask - maker_bid) > tick else maker_bid
-            raw = min(hedge_mid, maker_ask - tick, step_px) if is_opening else min(maker_ask - tick, step_px)
-            steps = (raw / tick).to_integral_value(rounding=ROUND_DOWN)
-            return max(tick, steps * tick)
-
-        step_px = max(maker_ask - step, maker_bid + tick) if (maker_ask - maker_bid) > tick else maker_ask
-        raw = max(hedge_mid, maker_bid + tick, step_px) if is_opening else max(maker_bid + tick, step_px)
-        steps = (raw / tick).to_integral_value(rounding=ROUND_CEILING)
-        return max(tick, steps * tick)
+        return step_passive_maker_price(
+            venue=spec_maker.venue,
+            price_increment=spec_maker.price_increment,
+            side=side,
+            maker_bid=maker_bid,
+            maker_ask=maker_ask,
+            hedge_mid=hedge_mid,
+            is_opening=is_opening,
+            improve_ticks=improve_ticks,
+        )
 
     def _resolve_opening_entry_metrics(
         self,

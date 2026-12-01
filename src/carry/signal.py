@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
 import math
 from typing import Iterable, Mapping, Sequence
 
@@ -33,13 +33,75 @@ class InstrumentSpec:
 
 
 def effective_price_tick(venue: str, price_increment: Decimal, ref_price: Decimal) -> Decimal:
-    """Return effective minimum price step, enforcing Hyperliquid's 5-sig-fig grid."""
+    """Return effective minimum price step at ref_price, respecting Hyperliquid 5-sig-fig & integer rules."""
     tick = price_increment if price_increment > 0 else Decimal("0.0001")
     if venue.upper() in ("HL", "HYPERLIQUID") and ref_price > 0:
-        sig_step = Decimal(1).scaleb(ref_price.adjusted() - 4)
+        sig_step = min(Decimal("1"), Decimal(1).scaleb(ref_price.adjusted() - 4))
         if sig_step > tick:
             return sig_step
     return tick
+
+
+def _step_price_up(venue: str, price_increment: Decimal, px: Decimal) -> Decimal:
+    step = effective_price_tick(venue, price_increment, px)
+    return ((px / step).to_integral_value(rounding=ROUND_DOWN) + Decimal("1")) * step
+
+
+def _step_price_down(venue: str, price_increment: Decimal, px: Decimal) -> Decimal:
+    base_inc = price_increment if price_increment > 0 else Decimal("0.0001")
+    probe = px - base_inc if px > base_inc else px
+    step = effective_price_tick(venue, price_increment, probe)
+    nxt = ((px / step).to_integral_value(rounding=ROUND_CEILING) - Decimal("1")) * step
+    return max(step, nxt)
+
+
+def step_passive_maker_price(
+    *,
+    venue: str,
+    price_increment: Decimal,
+    side: str,
+    maker_bid: Decimal,
+    maker_ask: Decimal,
+    hedge_mid: Decimal,
+    is_opening: bool,
+    improve_ticks: int,
+) -> Decimal:
+    """Compute strictly passive Maker price with direction-aware tick improvement."""
+    base_inc = price_increment if price_increment > 0 else Decimal("0.0001")
+    if side == "BUY":
+        if maker_ask <= maker_bid:
+            px = _step_price_down(venue, base_inc, maker_ask)
+        else:
+            px = maker_bid
+            for _ in range(max(0, int(improve_ticks))):
+                nxt = _step_price_up(venue, base_inc, px)
+                if nxt < maker_ask:
+                    px = nxt
+                else:
+                    break
+        if is_opening and hedge_mid < px:
+            step_h = effective_price_tick(venue, base_inc, hedge_mid)
+            px = max(step_h, (hedge_mid / step_h).to_integral_value(rounding=ROUND_DOWN) * step_h)
+            if px >= maker_ask:
+                px = _step_price_down(venue, base_inc, maker_ask)
+        return px
+
+    if maker_bid >= maker_ask:
+        px = _step_price_up(venue, base_inc, maker_bid)
+    else:
+        px = maker_ask
+        for _ in range(max(0, int(improve_ticks))):
+            nxt = _step_price_down(venue, base_inc, px)
+            if nxt > maker_bid:
+                px = nxt
+            else:
+                break
+    if is_opening and hedge_mid > px:
+        step_h = effective_price_tick(venue, base_inc, hedge_mid)
+        px = max(step_h, (hedge_mid / step_h).to_integral_value(rounding=ROUND_CEILING) * step_h)
+        if px <= maker_bid:
+            px = _step_price_up(venue, base_inc, maker_bid)
+    return px
 
 
 @dataclass(frozen=True)
