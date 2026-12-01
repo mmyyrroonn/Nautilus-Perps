@@ -1046,6 +1046,51 @@ def compute_trailing_rates(settle_events: list[tuple[int, float]], now_s: int, d
     return r8, r24, iv
 
 
+def _is_finite_rate(val: float | None) -> bool:
+    return val is not None and not isinstance(val, bool) and math.isfinite(val)
+
+
+def _live_or_pred_rate_bps_h(leg: LegMarketInfo) -> float | None:
+    if _is_finite_rate(leg.predicted_rate_bps_h):
+        return float(leg.predicted_rate_bps_h)  # type: ignore[arg-type]
+    if _is_finite_rate(leg.current_rate_bps_h):
+        return float(leg.current_rate_bps_h)  # type: ignore[arg-type]
+    return None
+
+
+def _score_binance_oi_candidate(
+    vmap: Mapping[str, LegMarketInfo],
+    *,
+    min_24h_vol_usd: float,
+) -> tuple[bool, bool, float]:
+    """Return (has_multi_venue_liquidity, has_detail_pair, max_cross_venue_carry_diff_bps_h)."""
+    bn_leg = vmap["BINANCE"]
+    elig_others = [ol for ov, ol in vmap.items() if ov != "BINANCE" and ol.vol24_usd >= min_24h_vol_usd]
+    has_multi_vol = (bn_leg.vol24_usd >= min_24h_vol_usd) and bool(elig_others)
+    if not has_multi_vol:
+        return False, False, 0.0
+
+    best_diff = 0.0
+    has_detail_pair = False
+    bn_has_det = _is_finite_rate(bn_leg.r8_bps_h) and _is_finite_rate(bn_leg.r24_bps_h)
+    bn_live = _live_or_pred_rate_bps_h(bn_leg)
+    for ol in elig_others:
+        if bn_has_det and _is_finite_rate(ol.r8_bps_h) and _is_finite_rate(ol.r24_bps_h):
+            has_detail_pair = True
+        for a, b in (
+            (bn_leg.current_rate_bps_h, ol.current_rate_bps_h),
+            (bn_leg.predicted_rate_bps_h, ol.predicted_rate_bps_h),
+            (bn_leg.r8_bps_h, ol.r8_bps_h),
+            (bn_leg.r24_bps_h, ol.r24_bps_h),
+        ):
+            if _is_finite_rate(a) and _is_finite_rate(b):
+                best_diff = max(best_diff, abs(float(a) - float(b)))  # type: ignore[arg-type]
+        ol_live = _live_or_pred_rate_bps_h(ol)
+        if bn_live is not None and ol_live is not None:
+            best_diff = max(best_diff, abs(bn_live - ol_live))
+    return True, has_detail_pair, best_diff
+
+
 class PublicCarryFeed:
     """Slow-layer (60s) read-only public REST aggregator across HL, LIGHTER, OKX, BYBIT."""
 
@@ -1058,7 +1103,9 @@ class PublicCarryFeed:
         max_detail_refreshes_per_cycle: int = 35,
         detail_max_workers: int = 4,
         max_binance_oi_refreshes_per_cycle: int = 60,
-        binance_oi_ttl_secs: int = 300,
+        binance_oi_ttl_secs: int = 900,
+        binance_oi_priority_ttl_secs: int | None = None,
+        min_binance_oi_priority_carry_bps_h: float = 0.35,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if environment not in ("mainnet", "testnet"):
@@ -1087,6 +1134,17 @@ class PublicCarryFeed:
         self._detail_max_workers = max(1, int(detail_max_workers))
         self._max_binance_oi_refreshes = max(0, int(max_binance_oi_refreshes_per_cycle))
         self._binance_oi_ttl_secs = max(1, int(binance_oi_ttl_secs))
+        self._binance_oi_priority_ttl_secs = max(
+            1,
+            min(
+                self._binance_oi_ttl_secs,
+                600 if binance_oi_priority_ttl_secs is None else int(binance_oi_priority_ttl_secs),
+            ),
+        )
+        raw_prio_carry = float(min_binance_oi_priority_carry_bps_h)
+        self._min_binance_oi_priority_carry_bps_h = (
+            raw_prio_carry if (math.isfinite(raw_prio_carry) and raw_prio_carry > 0.0) else 0.35
+        )
         self._okx_inst_cache: Any = None
         self._okx_inst_ts: int = 0
         self._byb_iv_cache: dict[str, int] = {}
@@ -1779,6 +1837,7 @@ class PublicCarryFeed:
         prio: set[str],
         min_24h_vol_usd: float,
         preferred_symbols: set[str] | frozenset[str] = frozenset(),
+        min_priority_carry_bps_h: float | None = None,
     ) -> None:
         for vmap in by_sym.values():
             leg = vmap.get("BINANCE")
@@ -1791,57 +1850,101 @@ class PublicCarryFeed:
                     oi_usd=_opt_nonneg_float(cached[1] * leg.mark_price),
                 )
 
-        if self._binance_in_cooldown(ts) is not None or self._max_binance_oi_refreshes <= 0:
+        def _apply_rate_limit_stale_fallback() -> None:
+            for vmap in by_sym.values():
+                cur_leg = vmap.get("BINANCE")
+                if cur_leg is None or cur_leg.oi_usd is not None:
+                    continue
+                cached = self._binance_oi_cache.get(cur_leg.raw_symbol)
+                if cached is not None and 0 <= (ts - cached[0]) < 2 * self._binance_oi_ttl_secs:
+                    vmap["BINANCE"] = replace(
+                        cur_leg,
+                        oi_usd=_opt_nonneg_float(cached[1] * cur_leg.mark_price),
+                    )
+
+        if self._binance_in_cooldown(ts) is not None:
+            _apply_rate_limit_stale_fallback()
+            return
+        if self._max_binance_oi_refreshes <= 0:
             return
 
+        if min_priority_carry_bps_h is not None:
+            raw_min_carry = float(min_priority_carry_bps_h)
+            eff_min_carry = (
+                raw_min_carry
+                if (math.isfinite(raw_min_carry) and raw_min_carry > 0.0)
+                else self._min_binance_oi_priority_carry_bps_h
+            )
+        else:
+            eff_min_carry = self._min_binance_oi_priority_carry_bps_h
+
         is_multi_venue = len(self.venues) >= 2
-        cands: list[tuple[bool, bool, int, float, str, str]] = []
+        cands: list[tuple[int, int, int, float, float, str, str]] = []
         for sym, vmap in by_sym.items():
             leg = vmap.get("BINANCE")
             if leg is None:
                 continue
-            cached = self._binance_oi_cache.get(leg.raw_symbol)
-            if cached is not None and 0 <= (ts - cached[0]) < self._binance_oi_ttl_secs:
-                continue
             is_prio = sym in prio
             is_pref = sym in preferred_symbols
             if is_multi_venue:
-                if len(vmap) < 2:
+                if len(vmap) < 2 and not is_prio:
                     continue
                 if not (is_prio or is_pref or leg.vol24_usd >= min_24h_vol_usd):
                     continue
+                has_multi_vol, has_detail_pair, carry_diff = (
+                    _score_binance_oi_candidate(vmap, min_24h_vol_usd=min_24h_vol_usd)
+                    if len(vmap) >= 2
+                    else (False, False, 0.0)
+                )
+                if is_prio:
+                    tier = 0
+                elif has_multi_vol and carry_diff >= eff_min_carry and has_detail_pair:
+                    tier = 1
+                elif has_multi_vol and carry_diff >= eff_min_carry:
+                    tier = 2
+                elif has_multi_vol or (is_pref and leg.vol24_usd >= min_24h_vol_usd):
+                    tier = 3
+                else:
+                    tier = 4
             else:
                 if not (is_prio or leg.vol24_usd >= min_24h_vol_usd):
                     continue
+                carry_diff = 0.0
+                tier = 0 if is_prio else 4
+
+            cached = self._binance_oi_cache.get(leg.raw_symbol)
+            eff_ttl = self._binance_oi_priority_ttl_secs if tier <= 2 else self._binance_oi_ttl_secs
+            if cached is not None and 0 <= (ts - cached[0]) < eff_ttl:
+                continue
+            hard_valid = cached is not None and 0 <= (ts - cached[0]) < self._binance_oi_ttl_secs
+            group = (1 if hard_valid else 0) if tier <= 2 else 2
             last_att = self._last_binance_oi_attempt_ts.get(sym, -1)
-            cands.append((not is_prio, not is_pref, last_att, -leg.vol24_usd, sym, leg.raw_symbol))
+            cands.append((group, tier, last_att, -carry_diff, -leg.vol24_usd, sym, leg.raw_symbol))
 
         if not cands:
             return
         cands.sort()
-        targets = [(sym, raw_sym) for _, _, _, _, sym, raw_sym in cands[: self._max_binance_oi_refreshes]]
-        for sym, _raw_sym in targets:
-            self._last_binance_oi_attempt_ts[sym] = ts
+        targets = [(sym, raw_sym) for *_, sym, raw_sym in cands[: self._max_binance_oi_refreshes]]
 
         rate_limited = threading.Event()
 
-        def _fetch_one(sym: str, raw_sym: str) -> tuple[str, str, float | None, bool]:
-            if rate_limited.is_set():
-                return sym, raw_sym, None, False
+        def _fetch_one(sym: str, raw_sym: str) -> tuple[str, str, float | None, bool, bool]:
+            if rate_limited.is_set() or self._binance_in_cooldown(ts) is not None:
+                return sym, raw_sym, None, False, False
             q = urllib.parse.quote(raw_sym, safe="")
             try:
                 payload = self._binance_request(f"/fapi/v1/openInterest?symbol={q}", now_s=ts)
             except _BinanceRateLimitError:
                 rate_limited.set()
-                return sym, raw_sym, None, True
+                return sym, raw_sym, None, True, True
             except Exception:
-                return sym, raw_sym, None, False
+                return sym, raw_sym, None, False, True
             if not isinstance(payload, dict):
-                return sym, raw_sym, None, False
+                return sym, raw_sym, None, False, True
             oi_base = _opt_nonneg_float(payload.get("openInterest"))
-            return sym, raw_sym, oi_base, False
+            return sym, raw_sym, oi_base, False, True
 
-        results: list[tuple[str, str, float | None, bool]] = []
+        results: list[tuple[str, str, float | None, bool, bool]] = []
         if len(targets) <= 1 or self._detail_max_workers <= 1:
             for sym, raw_sym in targets:
                 res = _fetch_one(sym, raw_sym)
@@ -1858,7 +1961,9 @@ class PublicCarryFeed:
                     except Exception:
                         pass
 
-        for sym, raw_sym, oi_base, _is_rl in results:
+        for sym, raw_sym, oi_base, is_rl, attempted in results:
+            if attempted and not is_rl:
+                self._last_binance_oi_attempt_ts[sym] = ts
             if oi_base is not None:
                 self._binance_oi_cache[raw_sym] = (ts, oi_base)
                 cur_leg = by_sym.get(sym, {}).get("BINANCE")
@@ -1867,6 +1972,8 @@ class PublicCarryFeed:
                         cur_leg,
                         oi_usd=_opt_nonneg_float(oi_base * cur_leg.mark_price),
                     )
+        if rate_limited.is_set() or any(is_rl for _, _, _, is_rl, _ in results):
+            _apply_rate_limit_stale_fallback()
 
     def _fetch_hl_oi_cap(self, *, is_xyz: bool) -> frozenset[str] | None:
         """Fetch Hyperliquid perpsAtOpenInterestCap with cache fallback; cold-cache failures return None."""
@@ -1990,6 +2097,7 @@ class PublicCarryFeed:
         priority_symbols: set[str] | None = None,
         min_24h_vol_usd: float = 500_000.0,
         include_details: bool = True,
+        min_priority_carry_bps_h: float | None = None,
     ) -> dict[str, dict[str, LegMarketInfo]]:
         """Poll bulk snapshots across all configured venues and enrich active overlapping legs."""
         ts = int(time.time()) if now_s is None else now_s
@@ -2001,6 +2109,7 @@ class PublicCarryFeed:
                 priority_symbols=priority_symbols,
                 min_24h_vol_usd=min_24h_vol_usd,
                 include_details=include_details,
+                min_priority_carry_bps_h=min_priority_carry_bps_h,
             )
         finally:
             self._binance_poll_start_mono = prev_poll_start_mono
@@ -2012,6 +2121,7 @@ class PublicCarryFeed:
         priority_symbols: set[str] | None,
         min_24h_vol_usd: float,
         include_details: bool,
+        min_priority_carry_bps_h: float | None = None,
     ) -> dict[str, dict[str, LegMarketInfo]]:
         self._refresh_venue_metadata(ts)
         prio = {s.upper() for s in (priority_symbols or set())}
@@ -2383,6 +2493,7 @@ class PublicCarryFeed:
                     ts=ts,
                     prio=prio,
                     min_24h_vol_usd=min_24h_vol_usd,
+                    min_priority_carry_bps_h=min_priority_carry_bps_h,
                 )
             return by_sym
 
@@ -2460,6 +2571,7 @@ class PublicCarryFeed:
                 prio=prio,
                 min_24h_vol_usd=min_24h_vol_usd,
                 preferred_symbols=set(selected),
+                min_priority_carry_bps_h=min_priority_carry_bps_h,
             )
 
         return by_sym

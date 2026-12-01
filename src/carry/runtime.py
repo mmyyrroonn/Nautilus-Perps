@@ -443,7 +443,16 @@ def _create_carry_strategy(
                 if account_reader is not None
                 else CarryStartupAccountReader(environment=plan.environment, environ=environ)
             )
-            self.feed = PublicCarryFeed(venues=plan.venues, environment=plan.environment)
+            oi_prio_carry = (
+                min(float(plan.runtime.watch_fill_min_carry_bps_h), float(plan.policy.entry_carry_bps_h))
+                if plan.runtime.watch_fill_min_carry_bps_h > Decimal("0")
+                else float(plan.policy.entry_carry_bps_h)
+            )
+            self.feed = PublicCarryFeed(
+                venues=plan.venues,
+                environment=plan.environment,
+                min_binance_oi_priority_carry_bps_h=oi_prio_carry,
+            )
             self.subs = SubscriptionManager(
                 top_k=plan.runtime.watch_top_k,
                 unsubscribe_hysteresis_secs=plan.runtime.unsubscribe_hysteresis_secs,

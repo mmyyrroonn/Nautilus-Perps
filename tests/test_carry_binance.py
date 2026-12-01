@@ -1778,3 +1778,400 @@ def test_carry_paper_7v_config_and_baseline_fingerprints(capsys: pytest.CaptureF
             replace(bg_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper-bitget.sqlite3")).fingerprint()
             == "f704411754bd2e38351f0611b30b37add00aadb1d84280ad3359072ccabc8a84"
         )
+
+
+def test_binance_oi_priority_queue_tiered_ttl_and_zero_false_kills() -> None:
+    now_s = 1_800_000_000
+    all_syms = ["PRIO", "DETA", "DETB", "PRED", "ZVOL1", "ZVOL2", "ZVOL3", "BNONLY1", "BNONLY2", "LOWVOL"]
+    vols = {
+        "PRIO": 1_000_000,
+        "DETA": 2_000_000,
+        "DETB": 8_000_000,
+        "PRED": 3_000_000,
+        "ZVOL1": 80_000_000,
+        "ZVOL2": 70_000_000,
+        "ZVOL3": 60_000_000,
+        "BNONLY1": 90_000_000,
+        "BNONLY2": 85_000_000,
+        "LOWVOL": 100_000,
+    }
+    ex_info = {
+        "symbols": [
+            {
+                "symbol": f"{s}USDT",
+                "contractType": "PERPETUAL",
+                "status": "TRADING",
+                "quoteAsset": "USDT",
+                "marginAsset": "USDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.01", "minQty": "0.01"},
+                ],
+            }
+            for s in all_syms
+        ]
+    }
+    bn_rates = {
+        "PRIO": "0.0001",
+        "DETA": "-0.0009",
+        "DETB": "-0.0004",
+        "PRED": "0.0008",
+        "ZVOL1": "0.0001",
+        "ZVOL2": "0.0001",
+        "ZVOL3": "0.0001",
+        "BNONLY1": "0.0008",
+        "BNONLY2": "0.0008",
+        "LOWVOL": "0.0010",
+    }
+    oi_calls: list[str] = []
+    fail_oi_syms: set[str] = set()
+
+    def fake_http(url: str, body: dict | None = None, *, headers: dict[str, str] | None = None):
+        if "hyperliquid.xyz" in url:
+            if (body or {}).get("dex") == "xyz":
+                return [{"universe": []}, []]
+            rt = (body or {}).get("type")
+            if rt == "perpsAtOpenInterestCap":
+                return []
+            if rt == "metaAndAssetCtxs":
+                hl_syms = ["DETA", "DETB", "ZVOL1", "ZVOL2", "ZVOL3", "LOWVOL"]
+                return [
+                    {"universe": [{"name": s} for s in hl_syms]},
+                    [
+                        {
+                            "markPx": "10.0",
+                            "midPx": "10.0",
+                            "oraclePx": "10.0",
+                            "funding": ("0.00001" if s not in ("DETA", "DETB") else ("0.00002" if s == "DETA" else "0.0")),
+                            "dayNtlVlm": str(vols[s]),
+                            "openInterest": "200000",
+                        }
+                        for s in hl_syms
+                    ],
+                ]
+            if rt == "fundingHistory":
+                coin = (body or {}).get("req", {}).get("coin") or (body or {}).get("coin")
+                rate = "0.00002" if coin == "DETA" else ("0.0" if coin == "DETB" else "0.00001")
+                return [{"time": (now_s - k * HOUR) * 1000, "fundingRate": rate} for k in range(1, 25)]
+            if rt == "candleSnapshot":
+                return [
+                    {"t": (now_s - 7200) * 1000, "c": "10", "v": "500"},
+                    {"t": (now_s - 3600) * 1000, "c": "10", "v": "500"},
+                ]
+        if "bitget.com" in url:
+            if "contracts" in url:
+                return {"code": "00000", "data": [{"symbol": "PREDUSDT", "symbolType": "perpetual", "baseCoin": "PRED", "quoteCoin": "USDT", "symbolStatus": "normal", "sizeMultiplier": "0.01", "minTradeNum": "0.01", "minTradeUSDT": "5", "priceEndStep": "1", "pricePlace": "2", "volumePlace": "2"}]}
+            if "tickers" in url:
+                return {"code": "00000", "data": [{"symbol": "PREDUSDT", "bidPr": "9.99", "askPr": "10.01", "lastPr": "10.0", "markPrice": "10.0", "usdtVolume": "3000000", "holdingAmount": "200000", "fundingRate": "0.00016", "nextFundingTime": str((now_s + 3600) * 1000)}]}
+            if "current-fund-rate" in url:
+                return {"code": "00000", "data": [{"symbol": "PREDUSDT", "fundingRate": "0.00016", "fundingRateInterval": "8", "nextUpdate": str((now_s + 3600) * 1000)}]}
+            if "history-fund-rate" in url:
+                return {"code": "00000", "data": [{"fundingTime": str((now_s - (k * 8 + 1) * HOUR) * 1000), "fundingRate": "0.00016"} for k in range(3)]}
+            if "candles" in url:
+                return {"code": "00000", "data": [[str((now_s - 7200) * 1000), "10", "10", "10", "10", "100", "10000"], [str((now_s - 3600) * 1000), "10", "10", "10", "10", "100", "10000"]]}
+        if "gateio.ws" in url:
+            if "/contracts" in url:
+                return [
+                    {
+                        "name": f"{s}_USDT",
+                        "type": "direct",
+                        "in_delisting": False,
+                        "quanto_multiplier": "1",
+                        "order_size_min": 1,
+                        "order_price_round": "0.01",
+                        "funding_interval": 28800,
+                        "funding_next_apply": now_s + 3600,
+                        "funding_rate": "0.0001",
+                        "mark_price": "10.0",
+                    }
+                    for s in ("BNONLY1", "BNONLY2")
+                ]
+            if "/tickers" in url:
+                return [
+                    {
+                        "contract": f"{s}_USDT",
+                        "last": "10.0",
+                        "mark_price": "10.0",
+                        "highest_bid": "9.99",
+                        "lowest_ask": "10.01",
+                        "volume_24h_quote": "50000",
+                        "total_size": "100000",
+                    }
+                    for s in ("BNONLY1", "BNONLY2")
+                ]
+        if "fapi.binance.com" in url:
+            if "/fapi/v1/exchangeInfo" in url:
+                return ex_info
+            if "/fapi/v1/ticker/24hr" in url:
+                return [{"symbol": f"{s}USDT", "lastPrice": "10.0", "quoteVolume": str(vols[s])} for s in all_syms]
+            if "/fapi/v1/ticker/bookTicker" in url:
+                return [{"symbol": f"{s}USDT", "bidPrice": "9.99", "askPrice": "10.01"} for s in all_syms]
+            if "/fapi/v1/premiumIndex" in url:
+                return [{"symbol": f"{s}USDT", "markPrice": "10.0", "lastFundingRate": bn_rates[s], "nextFundingTime": str((now_s + 3600) * 1000)} for s in all_syms]
+            if "/fapi/v1/fundingInfo" in url:
+                return []
+            if "/fapi/v1/fundingRate" in url:
+                qsym = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["symbol"][0]
+                return [{"symbol": qsym, "fundingTime": (now_s - (k * 8 + 1) * HOUR) * 1000, "fundingRate": bn_rates[qsym[:-4]]} for k in range(3)]
+            if "/fapi/v1/klines" in url:
+                return [
+                    [(now_s - 7200) * 1000, "10", "10", "10", "10", "500", (now_s - 3600) * 1000 - 1, "5000"],
+                    [(now_s - 3600) * 1000, "10", "10", "10", "10", "500", now_s * 1000 - 1, "5000"],
+                ]
+            if "/fapi/v1/openInterest" in url:
+                qsym = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["symbol"][0]
+                oi_calls.append(qsym)
+                if qsym in fail_oi_syms:
+                    raise RuntimeError("transient_oi_error")
+                return {"symbol": qsym, "openInterest": "200000"}
+        raise AssertionError(f"unexpected url {url}")
+
+    feed = PublicCarryFeed(
+        venues=("HL", "BITGET", "GATE", "BINANCE"),
+        http_get=fake_http,
+        max_detail_refreshes_per_cycle=2,
+        detail_max_workers=1,
+        max_binance_oi_refreshes_per_cycle=4,
+    )
+    assert feed._binance_oi_ttl_secs == 900
+    assert feed._binance_oi_priority_ttl_secs == 600
+
+    # Cycle 0: PRIO (Tier 0), DETA & DETB (Tier 1, highest carry diffs win over high-vol ZVOL/BNONLY), and PRED (Tier 2)
+    snap0 = feed.poll_snapshot(now_s=now_s, priority_symbols={"PRIO"})
+    assert set(oi_calls) == {"PRIOUSDT", "DETAUSDT", "DETBUSDT", "PREDUSDT"}
+    assert oi_calls[0] == "PRIOUSDT"
+    assert oi_calls.index("DETAUSDT") < oi_calls.index("DETBUSDT")
+    assert snap0["DETA"]["BINANCE"].oi_usd == pytest.approx(2_000_000.0)
+    assert snap0["ZVOL1"]["BINANCE"].oi_usd is None
+
+    # Signal evaluation on Cycle 0 sees zero oi_missing false kills on BINANCE->HL candidates
+    pol = replace(
+        CarryPolicy(),
+        route_scope="ALL",
+        min_oi_usd=D("500000"),
+        min_entry_basis_bps=D("-50"),
+        min_exec_basis_bps=D("-50"),
+        taker_fast_entry_basis_bps=D("0"),
+    )
+    skips: dict[str, int] = {}
+    cands = evaluate_entry_candidates(
+        snap0,
+        open_symbols=set(),
+        venue_notional_used={},
+        excluded_symbols=set(),
+        policy=pol,
+        risk=load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml").risk,
+        now_s=now_s,
+        respect_capacity=False,
+        skip_reasons_out=skips,
+    )
+    assert ("DETA", "BINANCE", "HL") in {(c.symbol, c.long_venue, c.short_venue) for c in cands}
+
+    # Verify high-carry candidates specifically (DETA, DETB, PRED) incur zero oi_missing kills on Cycle 0
+    cand_skips: dict[str, int] = {}
+    evaluate_entry_candidates(
+        {k: snap0[k] for k in ("DETA", "DETB", "PRED")},
+        open_symbols=set(),
+        venue_notional_used={},
+        excluded_symbols=set(),
+        policy=pol,
+        risk=load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml").risk,
+        now_s=now_s,
+        respect_capacity=False,
+        skip_reasons_out=cand_skips,
+    )
+    assert cand_skips.get("oi_missing", 0) == 0
+
+    # Cycles 1..2: remaining Tier 3/4 symbols fill in; at +599s high-carry candidates still hit cache
+    oi_calls.clear()
+    snap1 = feed.poll_snapshot(now_s=now_s + 60, priority_symbols={"PRIO"})
+    assert set(oi_calls) == {"ZVOL1USDT", "ZVOL2USDT", "ZVOL3USDT", "BNONLY1USDT"}
+    assert snap1["ZVOL1"]["BINANCE"].oi_usd == pytest.approx(2_000_000.0)
+
+    oi_calls.clear()
+    snap_cached = feed.poll_snapshot(now_s=now_s + 599, priority_symbols={"PRIO"})
+    assert "DETAUSDT" not in oi_calls and "PRIOUSDT" not in oi_calls
+    assert snap_cached["DETA"]["BINANCE"].oi_usd == pytest.approx(2_000_000.0)
+
+    # At +600s: Tier 0..2 proactively refresh (600s priority TTL), while ZVOL1..3 remain cached (< 900s).
+    # Even if DETA hits a transient error during [600s, 900s), cached OI (<900s) stays populated.
+    oi_calls.clear()
+    fail_oi_syms.add("DETAUSDT")
+    snap_proactive = feed.poll_snapshot(now_s=now_s + 600, priority_symbols={"PRIO"})
+    assert set(oi_calls) == {"PRIOUSDT", "DETAUSDT", "DETBUSDT", "PREDUSDT"}
+    assert snap_proactive["DETA"]["BINANCE"].oi_usd == pytest.approx(2_000_000.0)
+    assert snap_proactive["ZVOL1"]["BINANCE"].oi_usd == pytest.approx(2_000_000.0)
+
+    # At +960s: ZVOL1..3 (cached at +60s -> age 900s) hard-expire & refresh; DETA (still failing) expired at +960s -> None
+    oi_calls.clear()
+    snap_exp = feed.poll_snapshot(now_s=now_s + 960, priority_symbols={"PRIO"})
+    assert set(oi_calls) == {"DETAUSDT", "ZVOL1USDT", "ZVOL2USDT", "ZVOL3USDT"}
+    assert snap_exp["DETA"]["BINANCE"].oi_usd is None
+    assert snap_exp["ZVOL1"]["BINANCE"].oi_usd == pytest.approx(2_000_000.0)
+
+
+def test_binance_oi_429_cooldown_bounded_stale_fallback_and_attempt_preservation() -> None:
+    now_s = 1_800_000_000
+    syms = ["ALPHA", "BETA", "GAMMA", "DELTA"]
+    ex_info = {
+        "symbols": [
+            {
+                "symbol": f"{s}USDT",
+                "contractType": "PERPETUAL",
+                "status": "TRADING",
+                "quoteAsset": "USDT",
+                "marginAsset": "USDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.1"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.01", "minQty": "0.01"},
+                ],
+            }
+            for s in syms
+        ]
+    }
+    mark_alpha = ["100.0"]
+    oi_calls: list[str] = []
+    rl_on_beta = [False]
+    rl_detail_on_alpha = [False]
+
+    def fake_http(url: str, body: dict | None = None):
+        if "hyperliquid.xyz" in url:
+            if (body or {}).get("dex") == "xyz":
+                return [{"universe": []}, []]
+            rt = (body or {}).get("type")
+            if rt == "perpsAtOpenInterestCap":
+                return []
+            if rt == "metaAndAssetCtxs":
+                return [
+                    {"universe": [{"name": s} for s in syms]},
+                    [{"markPx": "100", "midPx": "100", "funding": "0.0", "dayNtlVlm": "5000000"} for _ in syms],
+                ]
+            if rt == "fundingHistory":
+                return [{"time": (now_s - HOUR) * 1000, "fundingRate": "0.0"}]
+            return [{"t": (now_s - 3600) * 1000, "c": "100", "v": "500"}]
+        if "/fapi/v1/exchangeInfo" in url:
+            return ex_info
+        if "/fapi/v1/ticker/24hr" in url:
+            return [{"symbol": f"{s}USDT", "lastPrice": "100", "quoteVolume": str(10_000_000 - i * 1_000_000)} for i, s in enumerate(syms)]
+        if "/fapi/v1/ticker/bookTicker" in url:
+            return [{"symbol": f"{s}USDT", "bidPrice": "99.9", "askPrice": "100.1"} for s in syms]
+        if "/fapi/v1/premiumIndex" in url:
+            return [
+                {"symbol": f"{s}USDT", "markPrice": (mark_alpha[0] if s == "ALPHA" else "100"), "lastFundingRate": "0.0008", "nextFundingTime": str((now_s + 3600) * 1000)}
+                for s in syms
+            ]
+        if "/fapi/v1/fundingInfo" in url:
+            return []
+        if "/fapi/v1/fundingRate" in url:
+            if rl_detail_on_alpha[0]:
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", {"Retry-After": "120"}, io.BytesIO(b""))
+            return [{"symbol": "ALPHAUSDT", "fundingTime": (now_s - 8 * HOUR) * 1000, "fundingRate": "0.0008"}]
+        if "/fapi/v1/klines" in url:
+            return [[(now_s - 3600) * 1000, "100", "100", "100", "100", "50", now_s * 1000 - 1, "5000"]]
+        if "/fapi/v1/openInterest" in url:
+            qsym = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["symbol"][0]
+            oi_calls.append(qsym)
+            if qsym == "BETAUSDT" and rl_on_beta[0]:
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", {"Retry-After": "120"}, io.BytesIO(b""))
+            return {"symbol": qsym, "openInterest": "1000"}
+        raise AssertionError(f"unexpected url {url}")
+
+    feed = PublicCarryFeed(
+        venues=("HL", "BINANCE"),
+        http_get=fake_http,
+        detail_max_workers=1,
+        max_binance_oi_refreshes_per_cycle=4,
+        binance_oi_ttl_secs=300,
+        monotonic=lambda: 100.0,
+    )
+    # Seed ALPHA, BETA, GAMMA at now_s; hold DELTA uncached via max=3 for round 1
+    feed._max_binance_oi_refreshes = 3
+    snap0 = feed.poll_snapshot(now_s=now_s, include_details=False)
+    assert oi_calls == ["ALPHAUSDT", "BETAUSDT", "GAMMAUSDT"]
+    assert snap0["ALPHA"]["BINANCE"].oi_usd == pytest.approx(100_000.0)
+    assert snap0["DELTA"]["BINANCE"].oi_usd is None
+
+    # Re-enable max=4; DELTA has last_att=-1 so DELTA goes first at +350s, then ALPHA, then BETA hits 429 & short-circuits GAMMA.
+    # Bounded stale fallback (< 2 * 300s = 600s) preserves GAMMA using fresh markPrice, while BETA & GAMMA do NOT advance last_att.
+    feed._max_binance_oi_refreshes = 4
+    oi_calls.clear()
+    rl_on_beta[0] = True
+    mark_alpha[0] = "105.0"
+    snap_rl = feed.poll_snapshot(now_s=now_s + 350, include_details=False)
+    assert oi_calls == ["DELTAUSDT", "ALPHAUSDT", "BETAUSDT"]
+    assert snap_rl["DELTA"]["BINANCE"].oi_usd == pytest.approx(100_000.0)
+    assert snap_rl["ALPHA"]["BINANCE"].oi_usd == pytest.approx(105_000.0)
+    assert snap_rl["BETA"]["BINANCE"].oi_usd == pytest.approx(100_000.0)
+    assert snap_rl["GAMMA"]["BINANCE"].oi_usd == pytest.approx(100_000.0)
+    assert feed._last_binance_oi_attempt_ts["BETA"] == now_s
+    assert feed._last_binance_oi_attempt_ts["GAMMA"] == now_s
+
+    # Same-poll 429 triggered during detail refresh skips OI HTTP requests and applies bounded < 2*TTL fallback
+    feed2 = PublicCarryFeed(
+        venues=("HL", "BINANCE"),
+        http_get=fake_http,
+        detail_max_workers=1,
+        max_binance_oi_refreshes_per_cycle=4,
+        binance_oi_ttl_secs=300,
+        monotonic=lambda: 100.0,
+    )
+    rl_on_beta[0] = False
+    mark_alpha[0] = "100.0"
+    feed2.poll_snapshot(now_s=now_s, include_details=False)
+    oi_calls.clear()
+    rl_detail_on_alpha[0] = True
+    mark_alpha[0] = "110.0"
+    snap_det_rl = feed2.poll_snapshot(now_s=now_s + 400, include_details=True)
+    assert oi_calls == []
+    assert snap_det_rl["ALPHA"]["BINANCE"].oi_usd == pytest.approx(110_000.0)
+
+    # Beyond 2 * TTL (age=600s) after cooldown clears (Wait >120s cooldown by using age=600s and forcing non-refresh via max=0),
+    # bounded stale fallback does NOT retain stale OI even during cooldown
+    feed3 = PublicCarryFeed(
+        venues=("HL", "BINANCE"),
+        http_get=fake_http,
+        detail_max_workers=1,
+        max_binance_oi_refreshes_per_cycle=4,
+        binance_oi_ttl_secs=300,
+        monotonic=lambda: 100.0,
+    )
+    rl_detail_on_alpha[0] = False
+    mark_alpha[0] = "100.0"
+    feed3.poll_snapshot(now_s=now_s, include_details=False)
+    oi_calls.clear()
+    # Set cooldown far enough to cover +600s and verify age == 2*TTL does NOT retain stale OI
+    feed3._binance_cooldown_until_ts = now_s + 700
+    snap_expired = feed3.poll_snapshot(now_s=now_s + 600, include_details=False)
+    assert "BINANCE" not in snap_expired["ALPHA"]
+    # Also verify directly via _refresh_binance_oi during cooldown when age == 2*TTL -> stays None
+    by_sym_exp = {
+        "ALPHA": {
+            "BINANCE": replace(snap_det_rl["ALPHA"]["BINANCE"], oi_usd=None),
+        }
+    }
+    feed3._refresh_binance_oi(by_sym_exp, ts=now_s + 600, prio=set(), min_24h_vol_usd=500_000.0)
+    assert by_sym_exp["ALPHA"]["BINANCE"].oi_usd is None
+
+
+def test_carry_strategy_wires_oi_priority_carry_threshold(tmp_path: Path) -> None:
+    plan_7v = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
+    led = CarryLedger(tmp_path / "p7v.sqlite3", plan_7v.fingerprint(), ledger_domain="paper")
+    try:
+        strat = _create_carry_strategy(replace(plan_7v, state_path=tmp_path / "p7v.sqlite3"), led, mode="paper")
+        assert strat.feed._min_binance_oi_priority_carry_bps_h == pytest.approx(0.35)
+        assert strat.feed._binance_oi_ttl_secs == 900
+        assert strat.feed._binance_oi_priority_ttl_secs == 600
+    finally:
+        led.close()
+
+    plan_zero_watch = replace(
+        plan_7v,
+        state_path=tmp_path / "p7v_zero.sqlite3",
+        runtime=replace(plan_7v.runtime, watch_fill_min_carry_bps_h=D("0")),
+    )
+    led_zero = CarryLedger(plan_zero_watch.state_path, plan_zero_watch.fingerprint(), ledger_domain="paper")
+    try:
+        strat_zero = _create_carry_strategy(plan_zero_watch, led_zero, mode="paper")
+        assert strat_zero.feed._min_binance_oi_priority_carry_bps_h == pytest.approx(0.75)
+    finally:
+        led_zero.close()
