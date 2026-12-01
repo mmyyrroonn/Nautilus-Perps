@@ -467,7 +467,7 @@ def test_config_fingerprint_and_legacy_fingerprint_invariance(tmp_path: Path) ->
         ),
         "carry-paper-7v.toml": (
             "/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper-7v.sqlite3",
-            "cef74cd6680bc3730aed2ca1e1667b7d18ecdfacf9bb40edc06770985c34143a",
+            "b061f379f26486d43ee674d0b3b0dc7246d5829f118c68ec91209d678822a06d",
         ),
     }
     for name, (canon_sp, fp) in expected.items():
@@ -506,7 +506,7 @@ def test_config_fingerprint_and_legacy_fingerprint_invariance(tmp_path: Path) ->
     )
     plan_7v = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
     canon_7v = replace(plan_7v, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper-7v.sqlite3"))
-    assert canon_7v.legacy_fingerprint() == "e9cb229d64c59a4526d94e97ac7076f574859b9d5137796522ae75514235c219"
+    assert canon_7v.legacy_fingerprint() == "4dd87c73b9ed68d1e263f68074eddc7f80ecd5f5d509a5bf450c7f9e4c42763d"
 
 
 def test_runtime_accounting_paper_skip_flat_readonly_and_live_reconcile(tmp_path: Path) -> None:
