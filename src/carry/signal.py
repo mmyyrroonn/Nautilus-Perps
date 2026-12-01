@@ -283,8 +283,7 @@ def check_entry_live_carry_gate(
             or not math.isfinite(leg_s.current_rate_bps_h)
         ):
             return None
-        c_live = Decimal(str(leg_s.current_rate_bps_h)) - Decimal(str(leg_l.current_rate_bps_h))
-        if c_live < policy.exit_carry_8h_bps_h:
+        if (leg_s.current_rate_bps_h - leg_l.current_rate_bps_h) < float(policy.exit_carry_8h_bps_h):
             return "low_live_carry"
         return None
 
@@ -379,7 +378,11 @@ class MarkPriceWindowTracker:
             if mps:
                 mps.sort()
                 n = len(mps)
-                med_px = mps[n // 2] if (n % 2 == 1) else 0.5 * (mps[n // 2 - 1] + mps[n // 2])
+                med_px = (
+                    mps[n // 2]
+                    if (n % 2 == 1)
+                    else float((Decimal(str(mps[n // 2 - 1])) + Decimal(str(mps[n // 2]))) / Decimal("2"))
+                )
                 dqs = self._sym_samples.setdefault(sym, deque())
                 self._append_sample(dqs, ts_s, med_px, self.window_secs)
 

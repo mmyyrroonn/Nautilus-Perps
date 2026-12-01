@@ -16,6 +16,7 @@ from src.carry.config import CarryConfigError, CarryPolicy, load_carry_plan
 from src.carry.funding_feed import HOUR, LegMarketInfo
 from src.carry.ledger import CarryLedger
 from src.carry.limits import LimitValidationError
+from src.carry.recorder import CarryRecorder
 from src.carry.runtime import _create_carry_strategy
 from src.carry.signal import (
     InstrumentSpec,
@@ -150,9 +151,16 @@ def test_entry_guards_config_validation_and_fingerprint_invariance(tmp_path: Pat
             assert replace(p_dis, state_path=base_plan.state_path).fingerprint() == base_plan.fingerprint()
             assert replace(p_dis, state_path=base_plan.state_path).legacy_fingerprint() == base_plan.legacy_fingerprint()
 
-    # Stripping #203 additions from carry-paper-7v.toml reproduces exact pre-#203 7V hashes.
+    # Stripping #203 additions from carry-paper-7v.toml reproduces exact origin/main (3b23f27) 7V hashes
+    # while preserving #212 basis-harvest / edge-ratio settings.
     plan_7v = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
     assert plan_7v.policy.asset_classes == ("CRYPTO",)
+    assert plan_7v.policy.basis_harvest_min_net_bps == D("25")
+    assert plan_7v.policy.basis_harvest_horizon_h == D("4")
+    assert plan_7v.policy.basis_harvest_confirm_secs == 10
+    assert plan_7v.policy.basis_harvest_bounce_cooldown_secs == 60
+    assert plan_7v.policy.basis_harvest_reentry_cooldown_mins == 30
+    assert plan_7v.policy.entry_min_edge_cost_ratio == D("0.9")
     assert plan_7v.policy.min_live_carry_bps_h == D("0.75")
     assert plan_7v.policy.prefer_predicted_funding_rate is True
     assert plan_7v.policy.max_abs_leg_funding_bps_h == D("15")
@@ -171,8 +179,8 @@ def test_entry_guards_config_validation_and_fingerprint_invariance(tmp_path: Pat
             price_range_window_mins=0,
         ),
     )
-    assert pre203_7v.fingerprint() == "cef74cd6680bc3730aed2ca1e1667b7d18ecdfacf9bb40edc06770985c34143a"
-    assert pre203_7v.legacy_fingerprint() == "e9cb229d64c59a4526d94e97ac7076f574859b9d5137796522ae75514235c219"
+    assert pre203_7v.fingerprint() == "b061f379f26486d43ee674d0b3b0dc7246d5829f118c68ec91209d678822a06d"
+    assert pre203_7v.legacy_fingerprint() == "4dd87c73b9ed68d1e263f68074eddc7f80ecd5f5d509a5bf450c7f9e4c42763d"
 
     # Enabling each individual opt-in guard changes fingerprint().
     paper_base = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
@@ -239,6 +247,39 @@ def test_entry_guards_config_validation_and_fingerprint_invariance(tmp_path: Pat
         with pytest.raises(CarryConfigError, match="price_range_window_mins"):
             load_carry_plan(cfg_uncoupled)
 
+    # Enabled window must be >= 2 * slow_poll_secs to avoid permanent cold-start warmup.
+    cfg_short_win = tmp_path / "short_win.toml"
+    cfg_short_win.write_text(
+        paper_txt.replace(
+            'min_24h_vol_usd = "500000"',
+            'min_24h_vol_usd = "500000"\nmax_entry_price_range_pct = "10"\nprice_range_window_mins = 1',
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(CarryConfigError, match="slow_poll_secs"):
+        load_carry_plan(cfg_short_win)
+
+    cfg_slow120 = tmp_path / "slow120_win3.toml"
+    cfg_slow120.write_text(
+        paper_txt.replace(
+            'min_24h_vol_usd = "500000"',
+            'min_24h_vol_usd = "500000"\nmax_entry_price_range_pct = "10"\nprice_range_window_mins = 3',
+        ).replace("slow_poll_secs = 60", "slow_poll_secs = 120"),
+        encoding="utf-8",
+    )
+    with pytest.raises(CarryConfigError, match="slow_poll_secs"):
+        load_carry_plan(cfg_slow120)
+
+    cfg_min_valid = tmp_path / "valid_min_win.toml"
+    cfg_min_valid.write_text(
+        paper_txt.replace(
+            'min_24h_vol_usd = "500000"',
+            'min_24h_vol_usd = "500000"\nmax_entry_price_range_pct = "10"\nprice_range_window_mins = 2',
+        ),
+        encoding="utf-8",
+    )
+    assert load_carry_plan(cfg_min_valid).policy.price_range_window_mins == 2
+
 
 def test_live_carry_gate_and_decimal_boundary() -> None:
     plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
@@ -296,7 +337,13 @@ def test_live_carry_gate_and_decimal_boundary() -> None:
     leg_s_both_none = replace(_make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 2 * HOUR, r8=2.0, r24=2.0, bid=100.18, ask=100.22), current_rate_bps_h=None, predicted_rate_bps_h=None)
     assert check_entry_live_carry_gate(leg_l_0, leg_s_both_none, pol_pred) == "live_rate_missing"
 
-    # 4. Exact Decimal boundary: IEEE-754 (1.15 - 0.4) = 0.7499999999999999 < 0.75, but Decimal passes.
+    # 4. Exact Decimal boundary when enabled vs legacy float fidelity when disabled (0.35 - 0.10 = 0.24999999999999997 < 0.25).
+    assert (0.35 - 0.10) < 0.25
+    leg_l_legacy = _make_leg("HL", "SOL", r8=0.0, r24=0.0, cur_rate=0.10, bid=99.98, ask=100.02)
+    leg_s_legacy = _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 2 * HOUR, r8=2.0, r24=2.0, cur_rate=0.35, bid=100.18, ask=100.22)
+    assert check_entry_live_carry_gate(leg_l_legacy, leg_s_legacy, plan.policy) == "low_live_carry"
+    assert check_entry_live_carry_gate(leg_l_legacy, leg_s_legacy, replace(plan.policy, min_live_carry_bps_h=D("0.25"))) is None
+
     assert (1.15 - 0.4) < 0.75
     leg_l_fp = _make_leg("HL", "SOL", r8=0.0, r24=0.0, cur_rate=0.4, bid=99.98, ask=100.02)
     leg_s_fp = _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 2 * HOUR, r8=2.0, r24=2.0, cur_rate=1.15, bid=100.18, ask=100.22)
@@ -388,6 +435,21 @@ def test_price_range_tracker_warmup_exact_decimal_and_pruning() -> None:
     # Crossing above 1.1 (1.100001) rejects immediately as price_range_exceeded.
     leg_l_over = replace(leg_l_hi, mark_price=1.100001)
     assert check_entry_price_range_gate(leg_l_over, leg_s_hi, pol_pr, price_window_tracker=tracker, now_s=t_warm + 60) == "price_range_exceeded"
+
+    # Cross-venue even-count median avoids binary-float drift: [1.0, 1.001]->1.0005 and [1.1, 1.1011]->1.10055 (exact +10%).
+    assert 0.5 * (1.1 + 1.1011) > 1.10055
+    med_tracker = MarkPriceWindowTracker(window_mins=120)
+    med_l0 = _make_leg("HL", "MED", r8=0.0, r24=0.0, cur_rate=0.0, bid=0.9995, ask=1.0005, mark_price=1.0)
+    med_s0 = _make_leg("OKX", "MED", interval_h=8, next_settle_ts=t0 + 2 * HOUR, r8=2.0, r24=2.0, cur_rate=2.0, bid=1.0005, ask=1.0015, mark_price=1.001)
+    med_tracker.observe_snapshot({"MED": {"HL": med_l0, "OKX": med_s0}}, now_s=t0)
+    med_l1 = _make_leg("HL", "MED", r8=0.0, r24=0.0, cur_rate=0.0, bid=1.0995, ask=1.1005, mark_price=1.1)
+    med_s1 = _make_leg("OKX", "MED", interval_h=8, next_settle_ts=t_warm + 2 * HOUR, r8=2.0, r24=2.0, cur_rate=2.0, bid=1.1006, ask=1.1016, mark_price=1.1011)
+    med_tracker.observe_snapshot({"MED": {"HL": med_l1, "OKX": med_s1}}, now_s=t_warm)
+    med_bg = _make_leg("BITGET", "MED", interval_h=4, next_settle_ts=t_warm + 2 * HOUR, r8=2.0, r24=2.0, cur_rate=2.0, bid=1.1000, ask=1.1011, mark_price=1.10055)
+    assert check_entry_price_range_gate(med_l1, med_bg, pol_pr, price_window_tracker=med_tracker, now_s=t_warm) is None
+    med_s2 = replace(med_s1, mark_price=1.1012)
+    med_tracker.observe_snapshot({"MED": {"HL": med_l1, "OKX": med_s2}}, now_s=t_warm + 60)
+    assert check_entry_price_range_gate(med_l1, med_bg, pol_pr, price_window_tracker=med_tracker, now_s=t_warm + 60) == "price_range_exceeded"
 
     # Cross-venue symbol median fallback warms up newly connected 3rd venue (BITGET) when HL/OKX already warmed up.
     leg_bg_new = _make_leg("BITGET", "SOL", interval_h=4, next_settle_ts=t_warm + 2 * HOUR, r8=2.0, r24=2.0, cur_rate=2.0, bid=1.099, ask=1.101, mark_price=1.1)
@@ -592,3 +654,85 @@ def test_runtime_and_replay_parity_with_entry_guards(tmp_path: Path, monkeypatch
         "--config", str(REPO_ROOT / "config" / "carry-paper.toml"),
         "--max-entry-price-range-pct", "10",
     ]) == 2
+    assert replay_main([
+        "--tape-dir", str(tape_dir),
+        "--config", str(REPO_ROOT / "config" / "carry-paper.toml"),
+        "--max-entry-price-range-pct", "10",
+        "--price-range-window-mins", "1",
+    ]) == 2
+
+
+def test_recorder_preserves_single_venue_for_known_multi_venue_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Single-venue outage mid-window on a previously multi-venue symbol must record identically to runtime."""
+    base_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
+    t0 = 1_800_000_000
+    clock = [float(t0)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    tape_dir = tmp_path / "outage_tape"
+    rec = CarryRecorder(tape_dir, bbo_interval_secs=1)
+
+    snap_t0 = {
+        "SINGLE_ONLY": {"HL": _make_leg("HL", "SINGLE_ONLY", r8=2.0, r24=2.0, mark_price=50.0, fetched_ts=t0)},
+        "FIGHT": {
+            "HL": _make_leg("HL", "FIGHT", r8=0.0, r24=0.0, cur_rate=0.0, pred_rate=0.0, bid=99.98, ask=100.02, mark_price=100.0, fetched_ts=t0),
+            "OKX": _make_leg("OKX", "FIGHT", interval_h=8, next_settle_ts=t0 + 4 * HOUR, r8=3.0, r24=3.0, cur_rate=3.0, pred_rate=3.0, bid=100.23, ask=100.27, mark_price=100.25, fetched_ts=t0),
+        },
+    }
+    snap_outage = {
+        "SINGLE_ONLY": {"HL": _make_leg("HL", "SINGLE_ONLY", r8=2.0, r24=2.0, mark_price=50.0, fetched_ts=t0 + 300)},
+        "FIGHT": {
+            "HL": _make_leg("HL", "FIGHT", r8=0.0, r24=0.0, cur_rate=0.0, pred_rate=0.0, bid=119.98, ask=120.02, mark_price=120.0, fetched_ts=t0 + 300),
+        },
+    }
+    t_recover = t0 + 900
+    snap_recover = {
+        "FIGHT": {
+            "HL": _make_leg("HL", "FIGHT", r8=0.0, r24=0.0, cur_rate=0.0, pred_rate=0.0, bid=99.98, ask=100.02, mark_price=100.0, fetched_ts=t_recover),
+            "OKX": _make_leg("OKX", "FIGHT", interval_h=8, next_settle_ts=t_recover + 4 * HOUR, r8=3.0, r24=3.0, cur_rate=3.0, pred_rate=3.0, bid=100.23, ask=100.27, mark_price=100.25, fetched_ts=t_recover),
+        },
+    }
+
+    plan_rt = replace(base_plan, state_path=tmp_path / "rt_outage.sqlite3")
+    led = CarryLedger(plan_rt.state_path, plan_rt.fingerprint(), ledger_domain="paper")
+    strat = _create_carry_strategy(plan_rt, led, mode="paper")
+    spec_l = InstrumentSpec("FIGHT-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.01"), price_increment=D("0.01"))
+    spec_s = InstrumentSpec("FIGHT-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), contract_multiplier=D("0.1"), price_increment=D("0.01"))
+    strat._specs_from_cache = lambda: {spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}
+
+    for ts_step, snap in ((t0, snap_t0), (t0 + 300, snap_outage)):
+        clock[0] = float(ts_step)
+        strat._apply_slow_snapshot(snap, poll_ts_s=ts_step)
+        rec.record_slow_snapshot(ts_s=ts_step, snapshot=snap, candidates=[], active_count=0, subscribed_count=0)
+
+    clock[0] = float(t_recover)
+    strat.live_quotes[spec_l.instrument_id] = (99.98, 100.02)
+    strat.live_quotes[spec_s.instrument_id] = (100.23, 100.27)
+    strat.live_quote_ts[spec_l.instrument_id] = clock[0]
+    strat.live_quote_ts[spec_s.instrument_id] = clock[0]
+    strat.live_mids[spec_l.instrument_id] = 100.0
+    strat.live_mids[spec_s.instrument_id] = 100.25
+    strat.live_mid_ts[spec_l.instrument_id] = clock[0]
+    strat.live_mid_ts[spec_s.instrument_id] = clock[0]
+    strat._apply_slow_snapshot(snap_recover, poll_ts_s=t_recover)
+    assert led.active_positions() == {}
+    rec.record_slow_snapshot(ts_s=t_recover, snapshot=snap_recover, candidates=[], active_count=0, subscribed_count=0)
+
+    for bbo_ts in (float(t0) + 0.5, float(t_recover) + 0.5, float(t_recover + 3600)):
+        rec.record_bbo(instrument_id=spec_l.instrument_id, bid=99.98, ask=100.02, mid=100.0, now_s=bbo_ts)
+        rec.record_bbo(instrument_id=spec_s.instrument_id, bid=100.23, ask=100.27, mid=100.25, now_s=bbo_ts)
+    rec.close()
+    strat.close_slow_poller(wait=True)
+    led.close()
+
+    slow_gz = sorted(tape_dir.glob("slow_snapshots_*.jsonl.gz"))[0]
+    with gzip.open(slow_gz, "rt", encoding="utf-8") as fh:
+        rows = [json.loads(line) for line in fh]
+    assert len(rows) == 3
+    assert all(leg["s"] != "SINGLE_ONLY" for row in rows for leg in row["legs"])
+    assert [(leg["s"], leg["v"], leg["mp"]) for leg in rows[1]["legs"]] == [("FIGHT", "HL", 120.0)]
+
+    rep = replay_tape(tape_dir=tape_dir, plan=base_plan, execution_mode="dual_taker")
+    assert rep["summary"]["total_trades"] == 0
+    assert rep["summary"]["open_positions_count"] == 0
+    assert rep["diagnostics"]["skip_price_range_exceeded"] >= 1

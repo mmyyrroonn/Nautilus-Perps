@@ -2256,7 +2256,12 @@ def _format_basis_harvest_scan_text(scan_report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _apply_policy_overrides(policy: CarryPolicy, args: argparse.Namespace) -> CarryPolicy:
+def _apply_policy_overrides(
+    policy: CarryPolicy,
+    args: argparse.Namespace,
+    *,
+    runtime: CarryRuntimePolicy | None = None,
+) -> CarryPolicy:
     updates: dict[str, Any] = {}
     for attr in (
         "entry_carry_bps_h",
@@ -2334,6 +2339,11 @@ def _apply_policy_overrides(policy: CarryPolicy, args: argparse.Namespace) -> Ca
         raise CarryConfigError(
             "policy.max_entry_price_range_pct and policy.price_range_window_mins must both be > 0 or both be 0"
         )
+    if eff_pr_win > 0 and runtime is not None and eff_pr_win * 60 < 2 * runtime.slow_poll_secs:
+        raise CarryConfigError(
+            f"policy.price_range_window_mins ({eff_pr_win}m = {eff_pr_win * 60}s) "
+            f"must be >= 2 * runtime.slow_poll_secs ({2 * runtime.slow_poll_secs}s) when enabled"
+        )
     return replace(policy, **updates) if updates else policy
 
 
@@ -2395,7 +2405,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.workers < 1:
             raise CarryConfigError(f"--workers must be >= 1, got {args.workers}")
         plan = load_carry_plan(args.config)
-        policy = _apply_policy_overrides(plan.policy, args)
+        policy = _apply_policy_overrides(plan.policy, args, runtime=plan.runtime)
         if args.scan_basis_harvest:
             min_net_vals = _parse_decimal_grid(
                 args.scan_min_net_bps,

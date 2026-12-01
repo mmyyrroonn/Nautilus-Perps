@@ -883,8 +883,8 @@ def test_predicted_funding_config_validation_and_fingerprint_invariance(tmp_path
         ),
         "carry-paper-7v.toml": (
             "paper-7v.sqlite3",
-            "b061f379f26486d43ee674d0b3b0dc7246d5829f118c68ec91209d678822a06d",
-            "4dd87c73b9ed68d1e263f68074eddc7f80ecd5f5d509a5bf450c7f9e4c42763d",
+            "7fd5474142a72f93885fcc6b26c391e4926e11e868131d6e7550c66f75e05d19",
+            "6c6b2cc901ab61cde4f961090bec0d9f1a0fbfd4113b04a82c943aab8ec2ea55",
         ),
         "carry-live.toml": (
             "live.sqlite3",

@@ -665,6 +665,12 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
             nonnegative=True,
         ),
     )
+    if policy.price_range_window_mins > 0 and policy.price_range_window_mins * 60 < 2 * runtime.slow_poll_secs:
+        raise CarryConfigError(
+            f"policy.price_range_window_mins ({policy.price_range_window_mins}m = "
+            f"{policy.price_range_window_mins * 60}s) must be >= 2 * runtime.slow_poll_secs "
+            f"({2 * runtime.slow_poll_secs}s) when enabled"
+        )
 
     return CarryPlan(
         schema_version=schema,
