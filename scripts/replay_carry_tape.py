@@ -38,14 +38,18 @@ from carry.signal import (  # noqa: E402
     BasisHarvestDebounceTracker,
     EntryCandidate,
     MarkPriceWindowTracker,
+    ObservedSpreadCache,
+    apply_dex_spread_to_leg,
     check_entry_oi_gates,
     compute_basis_harvest_net_gain_bps,
+    compute_entry_edge_cost_ratio_parts,
     estimate_exec_basis_bps,
     evaluate_entry_candidates,
     resolve_leg_funding_rate_bps_h,
     select_cex_exit_defer_ts,
     should_exit_basis_harvest,
     should_exit_carry_decay,
+    step_passive_maker_price,
 )
 
 _PNL_QUANT = Decimal("0.0001")
@@ -238,6 +242,8 @@ class _PendingMakerSlice:
     base_qty: Decimal
     submitted_ts: int
     attempts: int
+    rest_start_ts: float = 0.0
+    ref_bbo_px: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -277,6 +283,8 @@ class _SimPosition:
     close_s_qty: Decimal = Decimal("0")
     close_s_notional: Decimal = Decimal("0")
     fee_usd: Decimal = Decimal("0")
+    maker_fee_usd: Decimal = Decimal("0")
+    taker_fee_usd: Decimal = Decimal("0")
     funding_pnl_usd: Decimal = Decimal("0")
     settled_keys: set[tuple[str, int]] = field(default_factory=set)
     pending_settlements: dict[tuple[str, int], _PendingSettlement] = field(default_factory=dict)
@@ -291,6 +299,8 @@ class _SimPosition:
     entry_pay_leg_cr_bps_h: float | None = None
     entry_c_live_bps_h: float | None = None
     entry_would_block_d: bool = False
+    entry_min_carry_bps_h: float | None = None
+    entry_tax_bps: float = 0.0
     fill_events: list[tuple[int, bool, bool, Decimal]] = field(default_factory=list)
 
     def as_risk_row(self) -> dict[str, Any]:
@@ -320,10 +330,49 @@ def _choose_maker_is_long(v_long: str, v_short: str, bbo_l: tuple[float, float],
     return sp_l >= sp_s
 
 
-def _anchored_maker_px(hedge_mid: float, maker_bid: float, maker_ask: float, side: str) -> Decimal:
-    if side == "BUY":
-        return Decimal(str(min(hedge_mid, maker_bid)))
-    return Decimal(str(max(hedge_mid, maker_ask)))
+def _quote_tick_decimal(bid: float, ask: float) -> Decimal:
+    b_dec = Decimal(str(bid)).normalize()
+    a_dec = Decimal(str(ask)).normalize()
+    exp = min(int(b_dec.as_tuple().exponent), int(a_dec.as_tuple().exponent), -1)
+    exp = max(exp, -10)
+    return Decimal(1).scaleb(exp)
+
+
+def _anchored_maker_px(
+    hedge_mid: float,
+    maker_bid: float,
+    maker_ask: float,
+    side: str,
+    *,
+    is_opening: bool = True,
+    improve_ticks: int = 0,
+    venue: str = "",
+    observed_tick: Decimal | None = None,
+) -> Decimal:
+    h_dec = Decimal(str(hedge_mid))
+    b_dec = Decimal(str(maker_bid))
+    a_dec = Decimal(str(maker_ask))
+    if improve_ticks <= 0:
+        if side == "BUY":
+            return min(h_dec, b_dec)
+        return max(h_dec, a_dec)
+
+    base_inc = _quote_tick_decimal(maker_bid, maker_ask)
+    if observed_tick is not None and observed_tick > 0:
+        base_inc = min(base_inc, observed_tick)
+    spread = a_dec - b_dec
+    if spread > 0 and base_inc > spread and venue.upper() not in ("HL", "HYPERLIQUID"):
+        base_inc = spread / Decimal("10")
+    return step_passive_maker_price(
+        venue=venue,
+        price_increment=base_inc,
+        side=side,
+        maker_bid=b_dec,
+        maker_ask=a_dec,
+        hedge_mid=h_dec,
+        is_opening=is_opening,
+        improve_ticks=improve_ticks,
+    )
 
 
 def _exec_basis_bps_dec(long_px: Decimal, short_px: Decimal) -> Decimal:
@@ -352,10 +401,16 @@ def replay_tape(
     risk_override: CarryRiskPolicy | None = None,
     runtime_override: CarryRuntimePolicy | None = None,
     execution_mode: str = "hybrid",
+    maker_fill_cross_bps: Decimal = Decimal("0"),
+    maker_min_rest_secs: int = 0,
 ) -> dict[str, Any]:
     """Replay recorded slow snapshots & fast BBO streams with realistic L1 fills and net PnL."""
     if execution_mode not in ("hybrid", "maker_ioc", "dual_taker"):
         raise ValueError(f"unsupported execution_mode: {execution_mode!r}")
+    if maker_fill_cross_bps < Decimal("0"):
+        raise ValueError(f"maker_fill_cross_bps must be >= 0, got {maker_fill_cross_bps!r}")
+    if maker_min_rest_secs < 0:
+        raise ValueError(f"maker_min_rest_secs must be >= 0, got {maker_min_rest_secs!r}")
 
     base_policy = policy_override or plan.policy
     effective_policy = (
@@ -422,10 +477,17 @@ def replay_tape(
         "skip_extreme_leg_funding": 0,
         "skip_price_range_exceeded": 0,
         "skip_price_range_warmup": 0,
+        "dex_spread_observed_fused": 0,
+        "dex_spread_prior_fused": 0,
+        "basis_harvest_timeout_reverts": 0,
     }
 
     live_quotes: dict[str, tuple[float, float, float]] = {}
+    slow_fallback_quote_iids: set[str] = set()
     live_mids: dict[str, tuple[float, float]] = {}
+    observed_spreads = ObservedSpreadCache()
+    observed_ticks: dict[str, Decimal] = {}
+    degenerate_dex_slow_iids: set[str] = set()
     last_leg_info: dict[tuple[str, str], LegMarketInfo] = {}
     leg_last_settled_ns: dict[tuple[str, str], int] = {}
     leg_observed_step_h: dict[tuple[str, str], tuple[int, int]] = {}
@@ -440,7 +502,13 @@ def replay_tape(
 
     maker_orders_submitted = 0
     maker_orders_filled = 0
+    maker_open_submitted = 0
+    maker_open_filled = 0
+    maker_close_submitted = 0
+    maker_close_filled = 0
     taker_orders_submitted = 0
+    all_fills_maker_fee_usd = Decimal("0")
+    all_fills_taker_fee_usd = Decimal("0")
     pos_seq = 0
     last_basis_check_s = -1
     last_fast_check_s = -1
@@ -488,6 +556,7 @@ def replay_tape(
         px: Decimal,
         ts_s: int,
     ) -> None:
+        nonlocal all_fills_maker_fee_usd, all_fills_taker_fee_usd
         if qty <= 0 or px <= 0:
             return
         pos.fill_events.append((int(ts_s), is_long, is_opening, qty))
@@ -510,7 +579,14 @@ def replay_tape(
                 pos.close_s_qty += qty
                 pos.close_s_notional += qty * px
         bps = maker_fees.get(venue, Decimal("0")) if is_maker else taker_fees.get(venue, Decimal("0"))
-        pos.fee_usd += (qty * px * bps) / Decimal("10000")
+        fee_amt = (qty * px * bps) / Decimal("10000")
+        pos.fee_usd += fee_amt
+        if is_maker:
+            pos.maker_fee_usd += fee_amt
+            all_fills_maker_fee_usd += fee_amt
+        else:
+            pos.taker_fee_usd += fee_amt
+            all_fills_taker_fee_usd += fee_amt
 
     def _sim_bbo_spread_bps(bbo: tuple[float, float]) -> Decimal:
         bid_d = Decimal(str(bbo[0]))
@@ -598,6 +674,8 @@ def replay_tape(
                 "price_pnl_usd": str(price_q),
                 "funding_pnl_usd": str(funding_q),
                 "fee_usd": str(fee_q),
+                "maker_fee_usd": str(_q4(pos.maker_fee_usd)),
+                "taker_fee_usd": str(_q4(pos.taker_fee_usd)),
                 "net_pnl_usd": str(net_q),
                 "close_reason": reason,
                 "entry_pay_leg_cr_bps_h": pos.entry_pay_leg_cr_bps_h,
@@ -646,6 +724,168 @@ def replay_tape(
             taker_orders_submitted += 1
         _finalize_close(pos, ts_s, reason)
 
+    def _effective_maker_patience(*, is_opening: bool, close_reason: str | None) -> tuple[int, int]:
+        if is_opening or is_risk_close_reason(close_reason):
+            return runtime.maker_requote_secs, runtime.maker_max_attempts
+        req_s = (
+            runtime.regular_close_maker_requote_secs
+            if runtime.regular_close_maker_requote_secs > 0
+            else runtime.maker_requote_secs
+        )
+        max_att = (
+            runtime.regular_close_maker_max_attempts
+            if runtime.regular_close_maker_max_attempts > 0
+            else runtime.maker_max_attempts
+        )
+        return req_s, max_att
+
+    def _compute_sim_maker_px(
+        *,
+        is_opening: bool,
+        maker_is_long: bool,
+        bbo_l: tuple[float, float],
+        bbo_s: tuple[float, float],
+        mid_l_f: float,
+        mid_s_f: float,
+        long_venue: str = "",
+        short_venue: str = "",
+        maker_iid: str = "",
+        entry_min_carry_bps_h: float | None = None,
+        entry_tax_bps: float = 0.0,
+    ) -> tuple[Decimal, bool]:
+        improve_ticks = runtime.maker_price_improve_ticks
+        maker_venue = long_venue if maker_is_long else short_venue
+        obs_tick = observed_ticks.get(maker_iid) if maker_iid else None
+        if maker_is_long:
+            maker_side = "BUY" if is_opening else "SELL"
+            hedge_mid_f, m_bid, m_ask = mid_s_f, bbo_l[0], bbo_l[1]
+        else:
+            maker_side = "SELL" if is_opening else "BUY"
+            hedge_mid_f, m_bid, m_ask = mid_l_f, bbo_s[0], bbo_s[1]
+
+        px = _anchored_maker_px(
+            hedge_mid_f,
+            m_bid,
+            m_ask,
+            maker_side,
+            is_opening=is_opening,
+            improve_ticks=improve_ticks,
+            venue=maker_venue,
+            observed_tick=obs_tick,
+        )
+        if not is_opening:
+            return px, True
+
+        sp_l_f = ((bbo_l[1] - bbo_l[0]) / mid_l_f * 1e4) if mid_l_f > 0 else 0.0
+        sp_s_f = ((bbo_s[1] - bbo_s[0]) / mid_s_f * 1e4) if mid_s_f > 0 else 0.0
+
+        def _sim_opening_ok(cand_px: Decimal) -> tuple[bool, bool]:
+            est_l, est_s = (cand_px, Decimal(str(bbo_s[0]))) if maker_is_long else (Decimal(str(bbo_l[1])), cand_px)
+            est_b = _exec_basis_bps_dec(est_l, est_s)
+            if est_b > effective_policy.max_entry_basis_bps:
+                return False, False
+            if est_b < effective_policy.min_exec_basis_bps:
+                return False, True
+            if (
+                effective_policy.entry_min_edge_cost_ratio > Decimal("0")
+                and entry_min_carry_bps_h is not None
+                and long_venue
+                and short_venue
+            ):
+                _, _, ratio = compute_entry_edge_cost_ratio_parts(
+                    long_venue=long_venue,
+                    short_venue=short_venue,
+                    long_spread_bps=sp_l_f,
+                    short_spread_bps=sp_s_f,
+                    carry_bps_h=entry_min_carry_bps_h,
+                    exec_basis_bps=float(est_b),
+                    entry_tax_bps=entry_tax_bps,
+                    policy=effective_policy,
+                )
+                if ratio < float(effective_policy.entry_min_edge_cost_ratio):
+                    return False, True
+            return True, False
+
+        ok, allow_fallback = _sim_opening_ok(px)
+        if not ok and allow_fallback and improve_ticks > 0:
+            px_fb = _anchored_maker_px(
+                hedge_mid_f,
+                m_bid,
+                m_ask,
+                maker_side,
+                is_opening=True,
+                improve_ticks=0,
+                venue=maker_venue,
+                observed_tick=obs_tick,
+            )
+            ok_fb, _ = _sim_opening_ok(px_fb)
+            if ok_fb:
+                return px_fb, True
+            return px_fb, False
+        return px, ok
+
+    def _can_preserve_sim_maker(
+        pos: _SimPosition,
+        pm: _PendingMakerSlice,
+        now_f: float,
+        eff_max_att: int,
+    ) -> bool:
+        expected_status = "OPENING" if pm.is_opening else "CLOSING"
+        if (
+            not runtime.maker_requote_preserve_queue
+            or pos.status != expected_status
+            or (pos.slice_attempts + 1) >= eff_max_att
+        ):
+            return False
+        bbo_l = _fresh_bbo(pos.iid_long, now_f)
+        bbo_s = _fresh_bbo(pos.iid_short, now_f)
+        if bbo_l is None or bbo_s is None:
+            return False
+        bid_l_dec, ask_l_dec = Decimal(str(bbo_l[0])), Decimal(str(bbo_l[1]))
+        bid_s_dec, ask_s_dec = Decimal(str(bbo_s[0])), Decimal(str(bbo_s[1]))
+        if bid_l_dec <= 0 or ask_l_dec < bid_l_dec or bid_s_dec <= 0 or ask_s_dec < bid_s_dec:
+            return False
+        mid_l_dec = (bid_l_dec + ask_l_dec) / Decimal("2")
+        mid_s_dec = (bid_s_dec + ask_s_dec) / Decimal("2")
+        if mid_l_dec <= 0 or mid_s_dec <= 0:
+            return False
+        if _choose_maker_is_long(pos.long_venue, pos.short_venue, bbo_l, bbo_s) != pm.maker_side_is_long:
+            return False
+        if pm.is_opening:
+            if latest_snapshot is not None:
+                sym_snap = latest_snapshot.get(pos.symbol, {})
+                if check_entry_oi_gates(sym_snap.get(pos.long_venue), sym_snap.get(pos.short_venue), effective_policy) is not None:
+                    return False
+            ratio = mid_s_dec / mid_l_dec
+            dev = effective_policy.max_price_ratio_deviation
+            if ratio < Decimal("1") - dev or ratio > Decimal("1") + dev:
+                return False
+            sp_l = (ask_l_dec - bid_l_dec) / mid_l_dec * Decimal("10000")
+            sp_s = (ask_s_dec - bid_s_dec) / mid_s_dec * Decimal("10000")
+            if sp_l > effective_policy.max_leg_spread_bps or sp_s > effective_policy.max_leg_spread_bps:
+                return False
+            mid_basis = _exec_basis_bps_dec(mid_l_dec, mid_s_dec)
+            if not (effective_policy.min_entry_basis_bps <= mid_basis <= effective_policy.max_entry_basis_bps):
+                return False
+            if effective_policy.taker_fast_entry_basis_bps > 0:
+                taker_b = _exec_basis_bps_dec(ask_l_dec, bid_s_dec)
+                if taker_b >= effective_policy.taker_fast_entry_basis_bps:
+                    return False
+        desired_px, ok = _compute_sim_maker_px(
+            is_opening=pm.is_opening,
+            maker_is_long=pm.maker_side_is_long,
+            bbo_l=bbo_l,
+            bbo_s=bbo_s,
+            mid_l_f=float(mid_l_dec),
+            mid_s_f=float(mid_s_dec),
+            long_venue=pos.long_venue,
+            short_venue=pos.short_venue,
+            maker_iid=pm.maker_iid,
+            entry_min_carry_bps_h=pos.entry_min_carry_bps_h,
+            entry_tax_bps=pos.entry_tax_bps,
+        )
+        return ok and desired_px == pm.limit_price
+
     def _submit_slice(
         pos: _SimPosition,
         *,
@@ -655,7 +895,7 @@ def replay_tape(
         ts_s: int,
         now_f: float | None = None,
     ) -> bool:
-        nonlocal maker_orders_submitted, taker_orders_submitted
+        nonlocal maker_orders_submitted, maker_open_submitted, maker_close_submitted, taker_orders_submitted
         now_f_val = float(ts_s) if now_f is None else now_f
         if is_opening:
             if bbo_l is None or bbo_s is None:
@@ -745,9 +985,10 @@ def replay_tape(
             )
             slice_usd = min(risk.slice_usd, rem_base * mid)
             slice_qty = min(rem_base, _q4(slice_usd / mid)) if rem_base * mid > risk.slice_usd else rem_base
+            _, eff_max_att = _effective_maker_patience(is_opening=False, close_reason=pos.close_reason)
             if (
                 execution_mode == "dual_taker"
-                or pos.slice_attempts >= runtime.maker_max_attempts
+                or pos.slice_attempts >= eff_max_att
                 or vacuum_expired
                 or imbalanced
             ):
@@ -787,22 +1028,32 @@ def replay_tape(
             return False
         if maker_is_long:
             maker_side = "BUY" if is_opening else "SELL"
-            px = _anchored_maker_px(float(mid_s), bbo_l[0], bbo_l[1], maker_side)
-            if is_opening:
-                est_b = _exec_basis_bps_dec(px, Decimal(str(bbo_s[0])))
-                if est_b < effective_policy.min_exec_basis_bps or est_b > effective_policy.max_entry_basis_bps:
-                    return False
             maker_venue, hedge_venue = pos.long_venue, pos.short_venue
             maker_iid, hedge_iid = pos.iid_long, pos.iid_short
+            maker_bbo = bbo_l
         else:
             maker_side = "SELL" if is_opening else "BUY"
-            px = _anchored_maker_px(float(mid_l), bbo_s[0], bbo_s[1], maker_side)
-            if is_opening:
-                est_b = _exec_basis_bps_dec(Decimal(str(bbo_l[1])), px)
-                if est_b < effective_policy.min_exec_basis_bps or est_b > effective_policy.max_entry_basis_bps:
-                    return False
             maker_venue, hedge_venue = pos.short_venue, pos.long_venue
             maker_iid, hedge_iid = pos.iid_short, pos.iid_long
+            maker_bbo = bbo_s
+        px, px_ok = _compute_sim_maker_px(
+            is_opening=is_opening,
+            maker_is_long=maker_is_long,
+            bbo_l=bbo_l,
+            bbo_s=bbo_s,
+            mid_l_f=float(mid_l),
+            mid_s_f=float(mid_s),
+            long_venue=pos.long_venue,
+            short_venue=pos.short_venue,
+            maker_iid=maker_iid,
+            entry_min_carry_bps_h=pos.entry_min_carry_bps_h,
+            entry_tax_bps=pos.entry_tax_bps,
+        )
+        if not px_ok:
+            return False
+        ref_bbo_px = (
+            min(px, Decimal(str(maker_bbo[0]))) if maker_side == "BUY" else max(px, Decimal(str(maker_bbo[1])))
+        )
 
         pos.pending_maker = _PendingMakerSlice(
             is_opening=is_opening,
@@ -816,8 +1067,14 @@ def replay_tape(
             base_qty=slice_qty,
             submitted_ts=ts_s,
             attempts=pos.slice_attempts + 1,
+            rest_start_ts=now_f_val,
+            ref_bbo_px=ref_bbo_px,
         )
         maker_orders_submitted += 1
+        if is_opening:
+            maker_open_submitted += 1
+        else:
+            maker_close_submitted += 1
         return True
 
     def _advance_position_slices(pos: _SimPosition, ts_s: int, now_f: float) -> None:
@@ -873,6 +1130,22 @@ def replay_tape(
                 and pos.close_vacuum_defer_started_ts is not None
                 and (ts_s - pos.close_vacuum_defer_started_ts) >= runtime.close_vacuum_defer_max_secs
             )
+            _, eff_max_att = _effective_maker_patience(is_opening=False, close_reason=pos.close_reason)
+            is_balanced_basis_harvest = (
+                (pos.close_reason or "").strip().lower() == "basis_harvest"
+                and not is_risk_close_reason(pos.close_reason)
+                and not imbalanced_now
+                and pos.long_base_qty > 0
+                and pos.short_base_qty > 0
+            )
+            if (
+                is_balanced_basis_harvest
+                and runtime.basis_harvest_maker_timeout_revert
+                and pos.slice_attempts >= eff_max_att
+                and not vacuum_expired
+            ):
+                _revert_basis_harvest_to_open(pos, count_bounce=False, ts_s=ts_s, is_timeout_revert=True)
+                return
             missing_leg_bbo = (pos.long_base_qty > 0 and bbo_l is None) or (pos.short_base_qty > 0 and bbo_s is None)
             if missing_leg_bbo:
                 if vacuum_enabled and not imbalanced_now and not vacuum_expired:
@@ -882,7 +1155,7 @@ def replay_tape(
                     return
                 if (
                     execution_mode == "dual_taker"
-                    or pos.slice_attempts >= runtime.maker_max_attempts
+                    or pos.slice_attempts >= eff_max_att
                     or vacuum_expired
                     or imbalanced_now
                 ):
@@ -912,10 +1185,16 @@ def replay_tape(
 
     def _poll_pending_makers_1s(ts_s: int, now_f: float) -> None:
         """Mirror runtime _on_fast_risk_timer -> poll_active_orders closing-vacuum, deadline & timeout checks at 1s cadence."""
+        if maker_min_rest_secs > 0:
+            _check_pending_makers(ts_s, now_f)
         for pos in list(active_positions.values()):
             pm = pos.pending_maker
             if pm is None:
                 continue
+            eff_req_s, eff_max_att = _effective_maker_patience(
+                is_opening=pm.is_opening,
+                close_reason=pos.close_reason,
+            )
             if (not pm.is_opening) and vacuum_enabled:
                 expired_c = (
                     pos.close_vacuum_defer_started_ts is not None
@@ -929,13 +1208,26 @@ def replay_tape(
                 if q_h is not None and _vacuum_defer_active(pos, _sim_bbo_spread_bps(q_h), ts_s, now_f):
                     pos.pending_maker = None
                     continue
-            if ts_s - pm.submitted_ts >= runtime.maker_requote_secs:
+            risk_budget_exhausted = (
+                not pm.is_opening
+                and is_risk_close_reason(pos.close_reason)
+                and pos.slice_attempts >= eff_max_att
+            )
+            timed_out_now = (ts_s - pm.submitted_ts) >= eff_req_s
+            if not risk_budget_exhausted and timed_out_now:
+                if _can_preserve_sim_maker(pos, pm, now_f, eff_max_att):
+                    pos.slice_attempts += 1
+                    pm.submitted_ts = ts_s
+                    pm.attempts += 1
+                    continue
+            if risk_budget_exhausted or timed_out_now:
                 pos.pending_maker = None
                 pos.slice_attempts += 1
                 _advance_position_slices(pos, ts_s, now_f)
 
     def _check_pending_makers(ts_s: int, now_f: float, trigger_iid: str | None = None) -> None:
-        nonlocal maker_orders_filled, taker_orders_submitted, aborted_entries
+        nonlocal maker_orders_filled, maker_open_filled, maker_close_filled, taker_orders_submitted, aborted_entries
+        cross_frac = float(maker_fill_cross_bps) / 1e4
         for pos in list(active_positions.values()):
             pm = pos.pending_maker
             if pm is None:
@@ -945,9 +1237,38 @@ def replay_tape(
                 if q_m is not None:
                     bid_f, ask_f = q_m
                     px_f = float(pm.limit_price)
-                    crossed = (ask_f <= px_f or bid_f < px_f) if pm.side == "BUY" else (bid_f >= px_f or ask_f > px_f)
+                    ref_f = float(pm.ref_bbo_px) if pm.ref_bbo_px is not None else px_f
+                    if pm.side == "BUY":
+                        if bid_f >= px_f:
+                            pm.ref_bbo_px = pm.limit_price
+                            ref_f = px_f
+                        thresh_ask = px_f * (1.0 - cross_frac)
+                        thresh_bid = ref_f * (1.0 - cross_frac)
+                        crossed = (
+                            (ask_f <= thresh_ask or bid_f < thresh_bid)
+                            if cross_frac > 0.0
+                            else (ask_f <= px_f or bid_f < ref_f)
+                        )
+                    else:
+                        if ask_f <= px_f:
+                            pm.ref_bbo_px = pm.limit_price
+                            ref_f = px_f
+                        thresh_bid = px_f * (1.0 + cross_frac)
+                        thresh_ask = ref_f * (1.0 + cross_frac)
+                        crossed = (
+                            (bid_f >= thresh_bid or ask_f > thresh_ask)
+                            if cross_frac > 0.0
+                            else (bid_f >= px_f or ask_f > ref_f)
+                        )
+                    if crossed and maker_min_rest_secs > 0:
+                        if (now_f - pm.rest_start_ts) < float(maker_min_rest_secs):
+                            crossed = False
                     if crossed:
                         maker_orders_filled += 1
+                        if pm.is_opening:
+                            maker_open_filled += 1
+                        else:
+                            maker_close_filled += 1
                         _book_fill(
                             pos,
                             is_long=pm.maker_side_is_long,
@@ -1310,7 +1631,18 @@ def replay_tape(
             pm = pos.pending_maker
             if pm is None:
                 continue
-            due = pm.submitted_ts + runtime.maker_requote_secs
+            eff_req_s, _ = _effective_maker_patience(
+                is_opening=pm.is_opening,
+                close_reason=pos.close_reason,
+            )
+            due = pm.submitted_ts + eff_req_s
+            if (
+                maker_min_rest_secs > 0
+                and (float(last_maker_poll_s) - pm.rest_start_ts) < float(maker_min_rest_secs)
+            ):
+                rest_due = int(math.ceil(pm.rest_start_ts + float(maker_min_rest_secs)))
+                if rest_due > last_maker_poll_s:
+                    due = min(due, rest_due)
             if (not pm.is_opening) and vacuum_enabled and pos.close_vacuum_defer_started_ts is not None:
                 due = min(due, pos.close_vacuum_defer_started_ts + runtime.close_vacuum_defer_max_secs)
             if earliest is None or due < earliest:
@@ -1352,14 +1684,23 @@ def replay_tape(
         ls = raw_s if (raw_s is not None and (raw_s.fetched_ts <= 0 or (ts_s - raw_s.fetched_ts) <= max_slow_age_s)) else None
         return ll, ls
 
-    def _revert_basis_harvest_to_open(pos: _SimPosition, *, count_bounce: bool, ts_s: int) -> None:
+    def _revert_basis_harvest_to_open(
+        pos: _SimPosition,
+        *,
+        count_bounce: bool,
+        ts_s: int,
+        is_timeout_revert: bool = False,
+    ) -> None:
         pos.pending_maker = None
         pos.status = "OPEN"
         pos.close_reason = None
         pos.slice_attempts = 0
         pos.close_vacuum_defer_started_ts = None
         pos.exit_defer_target_ts = None
-        if count_bounce:
+        if is_timeout_revert:
+            diagnostics["basis_harvest_timeout_reverts"] += 1
+            harvest_debouncer.record_bounce(pos.position_id, ts_s)
+        elif count_bounce:
             diagnostics["basis_harvest_bounces"] += 1
             harvest_debouncer.record_bounce(pos.position_id, ts_s)
         else:
@@ -1634,6 +1975,11 @@ def replay_tape(
                 continue
             mid = float(row.get("m") or float((Decimal(str(bid)) + Decimal(str(ask))) * Decimal("0.5")))
             live_quotes[iid] = (bid, ask, ts)
+            slow_fallback_quote_iids.discard(iid)
+            observed_spreads.observe(iid, bid, ask, ts)
+            qt_tick = _quote_tick_decimal(bid, ask)
+            prev_tick = observed_ticks.get(iid)
+            observed_ticks[iid] = qt_tick if prev_tick is None else min(prev_tick, qt_tick)
             live_mids[iid] = (mid, ts)
             _check_pending_makers(ts_s, ts, trigger_iid=iid)
             for pos in list(active_positions.values()):
@@ -1643,13 +1989,30 @@ def replay_tape(
             continue
 
         snap = _decode_slow_snapshot(row, ts_s)
+        dex_prior = float(effective_policy.dex_default_spread_bps)
+        degenerate_dex_slow_iids = set()
         for vmap in snap.values():
             for v, leg in list(vmap.items()):
-                q = _fresh_bbo(leg.instrument_id, ts)
+                q = None if leg.instrument_id in slow_fallback_quote_iids else _fresh_bbo(leg.instrument_id, ts)
                 if q is not None:
                     vmap[v] = LegMarketInfo(**{**leg.__dict__, "bid": q[0], "ask": q[1]})
                 else:
                     live_mids[leg.instrument_id] = (leg.mid, ts)
+                    if leg.venue in DEX_VENUES and leg.bid > 0.0 and leg.ask <= leg.bid:
+                        degenerate_dex_slow_iids.add(leg.instrument_id)
+                    if dex_prior > 0.0:
+                        fused_leg, fuse_src = apply_dex_spread_to_leg(
+                            leg,
+                            observed_cache=observed_spreads,
+                            default_spread_bps=dex_prior,
+                            now_s=ts,
+                        )
+                        if fused_leg is not leg:
+                            vmap[v] = fused_leg
+                            if fuse_src == "observed":
+                                diagnostics["dex_spread_observed_fused"] += 1
+                            elif fuse_src == "prior":
+                                diagnostics["dex_spread_prior_fused"] += 1
 
         latest_snapshot = snap
         last_slow_ts = ts_s
@@ -1834,10 +2197,14 @@ def replay_tape(
             would_block_d = bool(
                 pay_leg_cr is not None and pay_leg_cr >= 8.0 and cand.net_score_bps_h < 0.25 * pay_leg_cr
             )
-            bbo_l = _fresh_bbo(cand.long_leg.instrument_id, ts) or (cand.long_leg.bid, cand.long_leg.ask)
-            bbo_s = _fresh_bbo(cand.short_leg.instrument_id, ts) or (cand.short_leg.bid, cand.short_leg.ask)
-            live_quotes[cand.long_leg.instrument_id] = (bbo_l[0], bbo_l[1], ts)
-            live_quotes[cand.short_leg.instrument_id] = (bbo_s[0], bbo_s[1], ts)
+            fresh_l = None if cand.long_leg.instrument_id in slow_fallback_quote_iids else _fresh_bbo(cand.long_leg.instrument_id, ts)
+            fresh_s = None if cand.short_leg.instrument_id in slow_fallback_quote_iids else _fresh_bbo(cand.short_leg.instrument_id, ts)
+            if (fresh_l is None and cand.long_leg.instrument_id in degenerate_dex_slow_iids) or (
+                fresh_s is None and cand.short_leg.instrument_id in degenerate_dex_slow_iids
+            ):
+                continue
+            bbo_l = fresh_l or (cand.long_leg.bid, cand.long_leg.ask)
+            bbo_s = fresh_s or (cand.short_leg.bid, cand.short_leg.ask)
             mid_entry = Decimal(str(0.5 * (cand.long_leg.mid + cand.short_leg.mid)))
             if mid_entry <= 0:
                 continue
@@ -1861,12 +2228,20 @@ def replay_tape(
                 entry_pay_leg_cr_bps_h=round(pay_leg_cr, 4) if pay_leg_cr is not None else None,
                 entry_c_live_bps_h=round(c_live_entry, 4) if c_live_entry is not None else None,
                 entry_would_block_d=would_block_d,
+                entry_min_carry_bps_h=min(float(cand.carry_8h_bps_h), float(cand.carry_24h_bps_h)),
+                entry_tax_bps=float(cand.entry_tax_bps),
             )
             active_positions[pid] = pos
             if not _submit_slice(pos, is_opening=True, bbo_l=bbo_l, bbo_s=bbo_s, ts_s=ts_s, now_f=ts):
                 active_positions.pop(pid, None)
                 aborted_entries += 1
                 continue
+            if fresh_l is None:
+                live_quotes[cand.long_leg.instrument_id] = (bbo_l[0], bbo_l[1], ts)
+                slow_fallback_quote_iids.add(cand.long_leg.instrument_id)
+            if fresh_s is None:
+                live_quotes[cand.short_leg.instrument_id] = (bbo_s[0], bbo_s[1], ts)
+                slow_fallback_quote_iids.add(cand.short_leg.instrument_id)
             break
 
     for c_pos, c_idx in closed_positions:
@@ -1948,6 +2323,16 @@ def replay_tape(
 
     n_trades = len(closed_trades)
     maker_fill_rate = round(maker_orders_filled / maker_orders_submitted, 4) if maker_orders_submitted > 0 else 0.0
+    maker_open_fill_rate = round(maker_open_filled / maker_open_submitted, 4) if maker_open_submitted > 0 else 0.0
+    maker_close_fill_rate = round(maker_close_filled / maker_close_submitted, 4) if maker_close_submitted > 0 else 0.0
+    closed_maker_fee_usd = sum((p.maker_fee_usd for p, _ in closed_positions), Decimal("0"))
+    closed_taker_fee_usd = sum((p.taker_fee_usd for p, _ in closed_positions), Decimal("0"))
+    closed_fee_total = closed_maker_fee_usd + closed_taker_fee_usd
+    taker_fee_share = round(float(closed_taker_fee_usd / closed_fee_total), 4) if closed_fee_total > 0 else 0.0
+    all_fills_total_fee = all_fills_maker_fee_usd + all_fills_taker_fee_usd
+    all_fills_taker_fee_share = (
+        round(float(all_fills_taker_fee_usd / all_fills_total_fee), 4) if all_fills_total_fee > 0 else 0.0
+    )
     win_rate = round(wins / n_trades, 4) if n_trades > 0 else 0.0
     avg_hold_hours = (
         round(sum(((t["closed_ts"] - t["opened_ts"]) / 3600.0 for t in closed_trades), 0.0) / n_trades, 4)
@@ -1974,6 +2359,8 @@ def replay_tape(
             "short_base_qty": str(p.short_base_qty),
             "funding_pnl_usd": str(_q4(p.funding_pnl_usd)),
             "fee_usd": str(_q4(p.fee_usd)),
+            "maker_fee_usd": str(_q4(p.maker_fee_usd)),
+            "taker_fee_usd": str(_q4(p.taker_fee_usd)),
             "funding_interval_adjustments": p.funding_interval_adjustments,
             "funding_r8_fallback_count": p.funding_r8_fallback_count,
             "funding_used_r8_fallback": p.funding_r8_fallback_count > 0,
@@ -2007,10 +2394,12 @@ def replay_tape(
             "max_abs_leg_funding_bps_h": str(effective_policy.max_abs_leg_funding_bps_h),
             "max_entry_price_range_pct": str(effective_policy.max_entry_price_range_pct),
             "price_range_window_mins": effective_policy.price_range_window_mins,
+            "dex_default_spread_bps": str(effective_policy.dex_default_spread_bps),
         },
         "summary": {
             "total_trades": n_trades,
             "basis_harvest_trades": basis_harvest_trades,
+            "basis_harvest_timeout_reverts": diagnostics["basis_harvest_timeout_reverts"],
             "open_positions_count": len(open_out),
             "aborted_entries": aborted_entries,
             "win_rate": win_rate,
@@ -2019,7 +2408,19 @@ def replay_tape(
             "maker_orders_submitted": maker_orders_submitted,
             "maker_orders_filled": maker_orders_filled,
             "maker_fill_rate": maker_fill_rate,
+            "maker_open_submitted": maker_open_submitted,
+            "maker_open_filled": maker_open_filled,
+            "maker_open_fill_rate": maker_open_fill_rate,
+            "maker_close_submitted": maker_close_submitted,
+            "maker_close_filled": maker_close_filled,
+            "maker_close_fill_rate": maker_close_fill_rate,
             "taker_orders_submitted": taker_orders_submitted,
+            "maker_fee_usd": str(_q4(closed_maker_fee_usd)),
+            "taker_fee_usd": str(_q4(closed_taker_fee_usd)),
+            "taker_fee_share": taker_fee_share,
+            "all_fills_maker_fee_usd": str(_q4(all_fills_maker_fee_usd)),
+            "all_fills_taker_fee_usd": str(_q4(all_fills_taker_fee_usd)),
+            "all_fills_taker_fee_share": all_fills_taker_fee_share,
             "price_pnl_usd": str(_q4(total_price)),
             "funding_pnl_usd": str(_q4(total_funding)),
             "fee_usd": str(_q4(total_fee)),
@@ -2049,11 +2450,13 @@ def _format_replay_text(report: Mapping[str, Any]) -> str:
             f"Trades: closed={s['total_trades']} open={s['open_positions_count']} "
             f"aborted={s['aborted_entries']} win_rate={s['win_rate']:.2%} "
             f"avg_hold_h={s['avg_hold_hours']:.2f} turnover={s['capital_turnover']:.2f}x "
-            f"maker_fill_rate={s['maker_fill_rate']:.2%} ({s['maker_orders_filled']}/{s['maker_orders_submitted']})"
+            f"maker_fill_rate={s['maker_fill_rate']:.2%} ({s['maker_orders_filled']}/{s['maker_orders_submitted']}) "
+            f"[open={s['maker_open_fill_rate']:.2%} close={s['maker_close_fill_rate']:.2%}]"
         ),
         (
             f"Net PnL (USD): price={s['price_pnl_usd']} funding={s['funding_pnl_usd']} "
-            f"fee=-{s['fee_usd']} net={s['net_pnl_usd']} max_dd={s['max_drawdown_usd']}"
+            f"fee=-{s['fee_usd']} (maker={s['maker_fee_usd']} taker={s['taker_fee_usd']} "
+            f"taker_share={s['taker_fee_share']:.2%}) net={s['net_pnl_usd']} max_dd={s['max_drawdown_usd']}"
         ),
     ]
     if report["halted_reason"]:
@@ -2130,9 +2533,11 @@ def _replay_basis_harvest_scan_worker(
         str,
         Decimal,
         Decimal,
+        Decimal,
+        int,
     ],
 ) -> tuple[Decimal, Decimal, dict[str, Any], dict[str, Any]]:
-    tape_dir, plan, policy, risk_override, runtime_override, execution_mode, min_net, horizon = task
+    tape_dir, plan, policy, risk_override, runtime_override, execution_mode, cross_bps, min_rest_secs, min_net, horizon = task
     rep = replay_tape(
         tape_dir=tape_dir,
         plan=plan,
@@ -2140,6 +2545,8 @@ def _replay_basis_harvest_scan_worker(
         risk_override=risk_override,
         runtime_override=runtime_override,
         execution_mode=execution_mode,
+        maker_fill_cross_bps=cross_bps,
+        maker_min_rest_secs=min_rest_secs,
     )
     return min_net, horizon, rep["summary"], rep["diagnostics"]
 
@@ -2152,6 +2559,8 @@ def scan_basis_harvest_params(
     risk_override: CarryRiskPolicy | None = None,
     runtime_override: CarryRuntimePolicy | None = None,
     execution_mode: str = "hybrid",
+    maker_fill_cross_bps: Decimal = Decimal("0"),
+    maker_min_rest_secs: int = 0,
     min_net_bps_values: Sequence[Decimal] = DEFAULT_BASIS_HARVEST_SCAN_MIN_NET_BPS,
     horizon_h_values: Sequence[Decimal] = DEFAULT_BASIS_HARVEST_SCAN_HORIZON_H,
     workers: int = 1,
@@ -2172,6 +2581,8 @@ def scan_basis_harvest_params(
             CarryRuntimePolicy | None,
             str,
             Decimal,
+            int,
+            Decimal,
             Decimal,
         ]
     ] = [
@@ -2186,6 +2597,8 @@ def scan_basis_harvest_params(
             risk_override,
             runtime_override,
             execution_mode,
+            maker_fill_cross_bps,
+            maker_min_rest_secs,
             Decimal("0"),
             Decimal("0"),
         )
@@ -2204,6 +2617,8 @@ def scan_basis_harvest_params(
                     risk_override,
                     runtime_override,
                     execution_mode,
+                    maker_fill_cross_bps,
+                    maker_min_rest_secs,
                     min_net,
                     horizon,
                 )
@@ -2283,6 +2698,7 @@ def _apply_policy_overrides(
         ("min_live_carry_bps_h", "policy.min_live_carry_bps_h"),
         ("max_abs_leg_funding_bps_h", "policy.max_abs_leg_funding_bps_h"),
         ("max_entry_price_range_pct", "policy.max_entry_price_range_pct"),
+        ("dex_default_spread_bps", "policy.dex_default_spread_bps"),
     ):
         raw_val = getattr(args, attr, None)
         if raw_val is not None:
@@ -2290,6 +2706,10 @@ def _apply_policy_overrides(
                 updates[attr] = exact_decimal(str(raw_val), label, nonnegative=True)
             except LimitValidationError as exc:
                 raise CarryConfigError(str(exc)) from exc
+    if "dex_default_spread_bps" in updates and updates["dex_default_spread_bps"] > Decimal("200"):
+        raise CarryConfigError(
+            f"policy.dex_default_spread_bps must be <= 200, got {updates['dex_default_spread_bps']}"
+        )
     for attr, label, hi in (
         ("basis_harvest_confirm_secs", "policy.basis_harvest_confirm_secs", 300),
         ("basis_harvest_bounce_cooldown_secs", "policy.basis_harvest_bounce_cooldown_secs", 3600),
@@ -2347,6 +2767,35 @@ def _apply_policy_overrides(
     return replace(policy, **updates) if updates else policy
 
 
+def _apply_runtime_overrides(runtime: CarryRuntimePolicy, args: argparse.Namespace) -> CarryRuntimePolicy:
+    updates: dict[str, Any] = {}
+    req_s = getattr(args, "regular_close_maker_requote_secs", None)
+    if req_s is not None:
+        val = _int_val(req_s, "runtime.regular_close_maker_requote_secs", 0, 300)
+        if 0 < val < 3:
+            raise CarryConfigError(
+                f"runtime.regular_close_maker_requote_secs must be 0 or in [3, 300], got {val!r}"
+            )
+        updates["regular_close_maker_requote_secs"] = val
+    max_att = getattr(args, "regular_close_maker_max_attempts", None)
+    if max_att is not None:
+        updates["regular_close_maker_max_attempts"] = _int_val(
+            max_att, "runtime.regular_close_maker_max_attempts", 0, 40
+        )
+    imp_ticks = getattr(args, "maker_price_improve_ticks", None)
+    if imp_ticks is not None:
+        updates["maker_price_improve_ticks"] = _int_val(
+            imp_ticks, "runtime.maker_price_improve_ticks", 0, 5
+        )
+    bh_rev = getattr(args, "basis_harvest_maker_timeout_revert", None)
+    if bh_rev is not None:
+        updates["basis_harvest_maker_timeout_revert"] = bool(bh_rev)
+    preserve_q = getattr(args, "maker_requote_preserve_queue", None)
+    if preserve_q is not None:
+        updates["maker_requote_preserve_queue"] = bool(preserve_q)
+    return replace(runtime, **updates) if updates else runtime
+
+
 def _parse_decimal_grid(raw: str | None, *, default: Sequence[Decimal], name: str, positive: bool) -> list[Decimal]:
     if raw is None:
         return list(default)
@@ -2393,6 +2842,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-abs-leg-funding-bps-h", type=str, default=None, help="Override policy.max_abs_leg_funding_bps_h")
     parser.add_argument("--max-entry-price-range-pct", type=str, default=None, help="Override policy.max_entry_price_range_pct")
     parser.add_argument("--price-range-window-mins", type=int, default=None, help="Override policy.price_range_window_mins")
+    parser.add_argument("--dex-default-spread-bps", type=str, default=None, help="Override policy.dex_default_spread_bps")
+    parser.add_argument("--regular-close-maker-requote-secs", type=int, default=None, help="Override runtime.regular_close_maker_requote_secs")
+    parser.add_argument("--regular-close-maker-max-attempts", type=int, default=None, help="Override runtime.regular_close_maker_max_attempts")
+    parser.add_argument("--maker-price-improve-ticks", type=int, default=None, help="Override runtime.maker_price_improve_ticks")
+    parser.add_argument(
+        "--basis-harvest-maker-timeout-revert",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Revert timed-out balanced basis_harvest maker closes back to OPEN instead of dual-taker fallback",
+    )
+    parser.add_argument(
+        "--maker-requote-preserve-queue",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep resting Maker order when desired price is unchanged and attempts remain",
+    )
+    parser.add_argument("--maker-fill-cross-bps", type=str, default="0", help="Conservative Maker fill cross threshold in bps (default: 0)")
+    parser.add_argument("--maker-min-rest-secs", type=int, default=0, help="Conservative minimum resting time (seconds) before Maker fill (default: 0)")
     parser.add_argument("--execution-mode", choices=("hybrid", "maker_ioc", "dual_taker"), default="hybrid")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional output path for JSON replay summary")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")
@@ -2404,8 +2871,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.workers < 1:
             raise CarryConfigError(f"--workers must be >= 1, got {args.workers}")
+        try:
+            cross_bps = exact_decimal(str(args.maker_fill_cross_bps), "--maker-fill-cross-bps", nonnegative=True)
+        except LimitValidationError as exc:
+            raise CarryConfigError(str(exc)) from exc
+        if args.maker_min_rest_secs < 0:
+            raise CarryConfigError(f"--maker-min-rest-secs must be >= 0, got {args.maker_min_rest_secs}")
         plan = load_carry_plan(args.config)
         policy = _apply_policy_overrides(plan.policy, args, runtime=plan.runtime)
+        runtime_ovr = _apply_runtime_overrides(plan.runtime, args)
         if args.scan_basis_harvest:
             min_net_vals = _parse_decimal_grid(
                 args.scan_min_net_bps,
@@ -2428,7 +2902,10 @@ def main(argv: list[str] | None = None) -> int:
             tape_dir=args.tape_dir,
             plan=plan,
             policy_override=policy,
+            runtime_override=runtime_ovr,
             execution_mode=args.execution_mode,
+            maker_fill_cross_bps=cross_bps,
+            maker_min_rest_secs=args.maker_min_rest_secs,
             min_net_bps_values=min_net_vals,
             horizon_h_values=horizon_vals,
             workers=args.workers,
@@ -2446,7 +2923,10 @@ def main(argv: list[str] | None = None) -> int:
         tape_dir=args.tape_dir,
         plan=plan,
         policy_override=policy,
+        runtime_override=runtime_ovr,
         execution_mode=args.execution_mode,
+        maker_fill_cross_bps=cross_bps,
+        maker_min_rest_secs=args.maker_min_rest_secs,
     )
 
     if args.json_out is not None:

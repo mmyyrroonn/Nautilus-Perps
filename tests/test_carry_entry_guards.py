@@ -178,6 +178,15 @@ def test_entry_guards_config_validation_and_fingerprint_invariance(tmp_path: Pat
             max_abs_leg_funding_bps_h=D("0"),
             max_entry_price_range_pct=D("0"),
             price_range_window_mins=0,
+            dex_default_spread_bps=D("0"),
+        ),
+        runtime=replace(
+            plan_7v.runtime,
+            regular_close_maker_requote_secs=0,
+            regular_close_maker_max_attempts=0,
+            maker_price_improve_ticks=0,
+            basis_harvest_maker_timeout_revert=False,
+            maker_requote_preserve_queue=False,
         ),
     )
     assert pre203_7v.fingerprint() == "b061f379f26486d43ee674d0b3b0dc7246d5829f118c68ec91209d678822a06d"

@@ -97,6 +97,7 @@ class CarryPolicy:
     max_abs_leg_funding_bps_h: Decimal = Decimal("0")
     max_entry_price_range_pct: Decimal = Decimal("0")
     price_range_window_mins: int = 0
+    dex_default_spread_bps: Decimal = Decimal("0")
     maker_fee_bps_by_venue: tuple[tuple[str, Decimal], ...] = (
         ("BYBIT", Decimal("2.0")),
         ("HL", Decimal("1.5")),
@@ -182,6 +183,11 @@ class CarryRuntimePolicy:
     funding_reconcile_poll_secs: int = 300
     funding_reconcile_abs_threshold_usd: Decimal = Decimal("0.05")
     funding_reconcile_rel_threshold_pct: Decimal = Decimal("15.0")
+    regular_close_maker_requote_secs: int = 0
+    regular_close_maker_max_attempts: int = 0
+    maker_price_improve_ticks: int = 0
+    basis_harvest_maker_timeout_revert: bool = False
+    maker_requote_preserve_queue: bool = False
 
 
 def ledger_domain_for_mode(mode: str) -> str:
@@ -259,6 +265,8 @@ class CarryPlan:
             doc["policy"].pop("max_entry_price_range_pct", None)
         if self.policy.price_range_window_mins == 0:
             doc["policy"].pop("price_range_window_mins", None)
+        if self.policy.dex_default_spread_bps == Decimal("0"):
+            doc["policy"].pop("dex_default_spread_bps", None)
         if self.risk.soft_margin_guard_pct == Decimal("0"):
             doc["risk"].pop("soft_margin_guard_pct", None)
         if not self.risk.basis_stop_via_closing:
@@ -273,6 +281,16 @@ class CarryPlan:
             doc["runtime"].pop("max_close_cross_spread_bps", None)
         if self.runtime.close_vacuum_defer_max_secs == 0:
             doc["runtime"].pop("close_vacuum_defer_max_secs", None)
+        if self.runtime.regular_close_maker_requote_secs == 0:
+            doc["runtime"].pop("regular_close_maker_requote_secs", None)
+        if self.runtime.regular_close_maker_max_attempts == 0:
+            doc["runtime"].pop("regular_close_maker_max_attempts", None)
+        if self.runtime.maker_price_improve_ticks == 0:
+            doc["runtime"].pop("maker_price_improve_ticks", None)
+        if not self.runtime.basis_harvest_maker_timeout_revert:
+            doc["runtime"].pop("basis_harvest_maker_timeout_revert", None)
+        if not self.runtime.maker_requote_preserve_queue:
+            doc["runtime"].pop("maker_requote_preserve_queue", None)
         raw = json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()
 
@@ -363,6 +381,7 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
             "min_predicted_carry_bps_h", "prefer_predicted_funding_rate",
             "min_live_carry_bps_h", "max_abs_leg_funding_bps_h",
             "max_entry_price_range_pct", "price_range_window_mins",
+            "dex_default_spread_bps",
             "maker_fee_bps_by_venue", "taker_fee_bps_by_venue",
         },
         "policy",
@@ -497,6 +516,13 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         raise CarryConfigError(
             "policy.max_entry_price_range_pct and policy.price_range_window_mins must both be > 0 or both be 0"
         )
+    dex_default_sp = exact_decimal(
+        pol_raw.get("dex_default_spread_bps", "0"),
+        "policy.dex_default_spread_bps",
+        nonnegative=True,
+    )
+    if dex_default_sp > Decimal("200"):
+        raise CarryConfigError(f"policy.dex_default_spread_bps must be <= 200, got {dex_default_sp}")
 
     policy = CarryPolicy(
         route_scope=route_scope,
@@ -535,6 +561,7 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         max_abs_leg_funding_bps_h=max_abs_leg_fr,
         max_entry_price_range_pct=max_pr_rng_pct,
         price_range_window_mins=pr_win_mins,
+        dex_default_spread_bps=dex_default_sp,
         maker_fee_bps_by_venue=_parse_fee_map(
             pol_raw.get("maker_fee_bps_by_venue"),
             "policy.maker_fee_bps_by_venue",
@@ -601,6 +628,9 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
             "max_close_cross_spread_bps", "close_vacuum_defer_max_secs",
             "equity_poll_secs", "funding_reconcile_poll_secs",
             "funding_reconcile_abs_threshold_usd", "funding_reconcile_rel_threshold_pct",
+            "regular_close_maker_requote_secs", "regular_close_maker_max_attempts",
+            "maker_price_improve_ticks", "basis_harvest_maker_timeout_revert",
+            "maker_requote_preserve_queue",
         },
         "runtime",
     )
@@ -635,6 +665,36 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         raise CarryConfigError(
             "runtime.max_close_cross_spread_bps and runtime.close_vacuum_defer_max_secs must both be > 0 or both be 0"
         )
+    reg_close_req_s = _int_val(
+        rt_raw.get("regular_close_maker_requote_secs", 0),
+        "runtime.regular_close_maker_requote_secs",
+        0,
+        300,
+    )
+    if 0 < reg_close_req_s < 3:
+        raise CarryConfigError(
+            f"runtime.regular_close_maker_requote_secs must be 0 or in [3, 300], got {reg_close_req_s!r}"
+        )
+    reg_close_max_att = _int_val(
+        rt_raw.get("regular_close_maker_max_attempts", 0),
+        "runtime.regular_close_maker_max_attempts",
+        0,
+        40,
+    )
+    maker_improve_ticks = _int_val(
+        rt_raw.get("maker_price_improve_ticks", 0),
+        "runtime.maker_price_improve_ticks",
+        0,
+        5,
+    )
+    bh_timeout_revert = _bool_val(
+        rt_raw.get("basis_harvest_maker_timeout_revert", False),
+        "runtime.basis_harvest_maker_timeout_revert",
+    )
+    preserve_queue = _bool_val(
+        rt_raw.get("maker_requote_preserve_queue", False),
+        "runtime.maker_requote_preserve_queue",
+    )
     runtime = CarryRuntimePolicy(
         slow_poll_secs=_int_val(rt_raw.get("slow_poll_secs", 60), "runtime.slow_poll_secs", 10, 600),
         fast_risk_poll_secs=_int_val(rt_raw.get("fast_risk_poll_secs", 1), "runtime.fast_risk_poll_secs", 1, 10),
@@ -664,6 +724,11 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
             "runtime.funding_reconcile_rel_threshold_pct",
             nonnegative=True,
         ),
+        regular_close_maker_requote_secs=reg_close_req_s,
+        regular_close_maker_max_attempts=reg_close_max_att,
+        maker_price_improve_ticks=maker_improve_ticks,
+        basis_harvest_maker_timeout_revert=bh_timeout_revert,
+        maker_requote_preserve_queue=preserve_queue,
     )
     if policy.price_range_window_mins > 0 and policy.price_range_window_mins * 60 < 2 * runtime.slow_poll_secs:
         raise CarryConfigError(

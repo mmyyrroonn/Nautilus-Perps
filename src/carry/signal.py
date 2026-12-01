@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_DOWN
+from decimal import Decimal, ROUND_CEILING, ROUND_DOWN
 import math
 from typing import Iterable, Mapping, Sequence
 
@@ -30,6 +30,78 @@ class InstrumentSpec:
     def round_price(self, price: Decimal) -> Decimal:
         steps = (price / self.price_increment).to_integral_value(rounding=ROUND_DOWN)
         return steps * self.price_increment
+
+
+def effective_price_tick(venue: str, price_increment: Decimal, ref_price: Decimal) -> Decimal:
+    """Return effective minimum price step at ref_price, respecting Hyperliquid 5-sig-fig & integer rules."""
+    tick = price_increment if price_increment > 0 else Decimal("0.0001")
+    if venue.upper() in ("HL", "HYPERLIQUID") and ref_price > 0:
+        sig_step = min(Decimal("1"), Decimal(1).scaleb(ref_price.adjusted() - 4))
+        if sig_step > tick:
+            return sig_step
+    return tick
+
+
+def _step_price_up(venue: str, price_increment: Decimal, px: Decimal) -> Decimal:
+    step = effective_price_tick(venue, price_increment, px)
+    return ((px / step).to_integral_value(rounding=ROUND_DOWN) + Decimal("1")) * step
+
+
+def _step_price_down(venue: str, price_increment: Decimal, px: Decimal) -> Decimal:
+    base_inc = price_increment if price_increment > 0 else Decimal("0.0001")
+    probe = px - base_inc if px > base_inc else px
+    step = effective_price_tick(venue, price_increment, probe)
+    nxt = ((px / step).to_integral_value(rounding=ROUND_CEILING) - Decimal("1")) * step
+    return max(step, nxt)
+
+
+def step_passive_maker_price(
+    *,
+    venue: str,
+    price_increment: Decimal,
+    side: str,
+    maker_bid: Decimal,
+    maker_ask: Decimal,
+    hedge_mid: Decimal,
+    is_opening: bool,
+    improve_ticks: int,
+) -> Decimal:
+    """Compute strictly passive Maker price with direction-aware tick improvement."""
+    base_inc = price_increment if price_increment > 0 else Decimal("0.0001")
+    if side == "BUY":
+        if maker_ask <= maker_bid:
+            px = _step_price_down(venue, base_inc, maker_ask)
+        else:
+            px = maker_bid
+            for _ in range(max(0, int(improve_ticks))):
+                nxt = _step_price_up(venue, base_inc, px)
+                if nxt < maker_ask:
+                    px = nxt
+                else:
+                    break
+        if is_opening and hedge_mid < px:
+            step_h = effective_price_tick(venue, base_inc, hedge_mid)
+            px = max(step_h, (hedge_mid / step_h).to_integral_value(rounding=ROUND_DOWN) * step_h)
+            if px >= maker_ask:
+                px = _step_price_down(venue, base_inc, maker_ask)
+        return px
+
+    if maker_bid >= maker_ask:
+        px = _step_price_up(venue, base_inc, maker_bid)
+    else:
+        px = maker_ask
+        for _ in range(max(0, int(improve_ticks))):
+            nxt = _step_price_down(venue, base_inc, px)
+            if nxt > maker_bid:
+                px = nxt
+            else:
+                break
+    if is_opening and hedge_mid > px:
+        step_h = effective_price_tick(venue, base_inc, hedge_mid)
+        px = max(step_h, (hedge_mid / step_h).to_integral_value(rounding=ROUND_CEILING) * step_h)
+        if px <= maker_bid:
+            px = _step_price_up(venue, base_inc, maker_bid)
+    return px
 
 
 @dataclass(frozen=True)
@@ -612,6 +684,28 @@ def estimate_min_hold_window_net_funding_bps(
     return window_net_bps, recv_after_horizon
 
 
+def compute_entry_edge_cost_ratio_parts(
+    *,
+    long_venue: str,
+    short_venue: str,
+    long_spread_bps: float,
+    short_spread_bps: float,
+    carry_bps_h: float,
+    exec_basis_bps: float,
+    entry_tax_bps: float,
+    policy: CarryPolicy,
+) -> tuple[float, float, float]:
+    """Compare min_hold expected carry + executable entry basis against real fee+spread+tax friction."""
+    raw_rt_fee = float(policy.fee_pair_raw_rt_bps(long_venue, short_venue))
+    rt_cost = float(policy.fee_pair_rt_bps(long_venue, short_venue))
+    sp_l = max(0.0, float(long_spread_bps))
+    sp_s = max(0.0, float(short_spread_bps))
+    friction_bps = max(rt_cost, raw_rt_fee + sp_l + sp_s) + max(0.0, float(entry_tax_bps))
+    edge_bps = max(0.0, float(carry_bps_h)) * float(max(1, int(policy.min_hold_h))) + float(exec_basis_bps)
+    ratio = (edge_bps / friction_bps) if friction_bps > 0.0 else float("inf")
+    return edge_bps, friction_bps, ratio
+
+
 def compute_entry_edge_cost_ratio(
     leg_l: LegMarketInfo,
     leg_s: LegMarketInfo,
@@ -622,14 +716,16 @@ def compute_entry_edge_cost_ratio(
     policy: CarryPolicy,
 ) -> tuple[float, float, float]:
     """Compare min_hold expected carry + executable entry basis against real fee+spread+tax friction."""
-    raw_rt_fee = float(policy.fee_pair_raw_rt_bps(leg_l.venue, leg_s.venue))
-    rt_cost = float(policy.fee_pair_rt_bps(leg_l.venue, leg_s.venue))
-    sp_l = max(0.0, float(leg_l.spread_bps or 0.0))
-    sp_s = max(0.0, float(leg_s.spread_bps or 0.0))
-    friction_bps = max(rt_cost, raw_rt_fee + sp_l + sp_s) + max(0.0, float(entry_tax_bps))
-    edge_bps = max(0.0, float(carry_bps_h)) * float(max(1, int(policy.min_hold_h))) + float(exec_basis_bps)
-    ratio = (edge_bps / friction_bps) if friction_bps > 0.0 else float("inf")
-    return edge_bps, friction_bps, ratio
+    return compute_entry_edge_cost_ratio_parts(
+        long_venue=leg_l.venue,
+        short_venue=leg_s.venue,
+        long_spread_bps=float(leg_l.spread_bps or 0.0),
+        short_spread_bps=float(leg_s.spread_bps or 0.0),
+        carry_bps_h=carry_bps_h,
+        exec_basis_bps=exec_basis_bps,
+        entry_tax_bps=entry_tax_bps,
+        policy=policy,
+    )
 
 
 def evaluate_entry_candidates(
@@ -1236,3 +1332,74 @@ class SubscriptionManager:
         self._subscribed.update(to_sub)
         self._subscribed.difference_update(to_unsub)
         return to_sub, to_unsub
+
+
+DEFAULT_DEX_SPREAD_CACHE_TTL_SECS = 1800
+
+
+class ObservedSpreadCache:
+    """Caches positive observed L1 spreads (bps) per instrument for slow-snapshot DEX fusion."""
+
+    def __init__(self, *, ttl_secs: float = DEFAULT_DEX_SPREAD_CACHE_TTL_SECS) -> None:
+        self.ttl_secs = max(0.0, float(ttl_secs))
+        self._entries: dict[str, tuple[float, float]] = {}
+
+    def observe(self, instrument_id: str, bid: float, ask: float, now_s: float) -> None:
+        if not (math.isfinite(bid) and math.isfinite(ask) and math.isfinite(now_s)):
+            return
+        if bid <= 0.0 or ask <= bid:
+            return
+        mid = 0.5 * (bid + ask)
+        if not math.isfinite(mid) or mid <= 0.0:
+            return
+        spread_bps = (ask - bid) / mid * 1e4
+        if not math.isfinite(spread_bps) or spread_bps <= 0.0:
+            return
+        prev = self._entries.get(instrument_id)
+        if prev is not None and float(now_s) < prev[1]:
+            return
+        self._entries[instrument_id] = (spread_bps, float(now_s))
+
+    def get_spread_bps(self, instrument_id: str, now_s: float) -> float | None:
+        entry = self._entries.get(instrument_id)
+        if entry is None or not math.isfinite(now_s) or self.ttl_secs <= 0.0:
+            return None
+        spread_bps, ts_s = entry
+        age = float(now_s) - ts_s
+        if age < -5.0 or age > self.ttl_secs:
+            return None
+        return spread_bps
+
+
+def apply_dex_spread_to_leg(
+    leg: LegMarketInfo,
+    *,
+    observed_cache: ObservedSpreadCache | None,
+    default_spread_bps: float,
+    now_s: float,
+) -> tuple[LegMarketInfo, str | None]:
+    """Synthesize conservative bid/ask for degenerate (b == a) DEX slow-snapshot legs."""
+    if default_spread_bps <= 0.0 or leg.venue not in DEX_VENUES:
+        return leg, None
+    if not (math.isfinite(leg.bid) and math.isfinite(leg.ask)) or leg.bid <= 0.0 or leg.ask <= 0.0:
+        return leg, None
+    if leg.bid != leg.ask:
+        return leg, None
+
+    obs_sp = observed_cache.get_spread_bps(leg.instrument_id, now_s) if observed_cache is not None else None
+    if obs_sp is not None and math.isfinite(obs_sp) and obs_sp > 0.0:
+        sp_bps = obs_sp
+        source = "observed"
+    else:
+        sp_bps = float(default_spread_bps)
+        source = "prior"
+
+    mid = leg.mid
+    if not math.isfinite(mid) or mid <= 0.0:
+        return leg, None
+    half = mid * (sp_bps / 20000.0)
+    syn_bid = mid - half
+    syn_ask = mid + half
+    if not (math.isfinite(syn_bid) and math.isfinite(syn_ask)) or syn_bid <= 0.0 or syn_ask <= syn_bid:
+        return leg, None
+    return LegMarketInfo(**{**leg.__dict__, "bid": syn_bid, "ask": syn_ask}), source
