@@ -609,6 +609,8 @@ def parse_bitget_tickers(
     *,
     now_s: int = 0,
     close_only_symbols: set[str] | frozenset[str] = frozenset(),
+    explicit_iv_out: set[str] | None = None,
+    explicit_nxt_out: set[str] | None = None,
 ) -> dict[str, LegMarketInfo]:
     """Normalize Bitget USDT-FUTURES contracts + tickers + current-fund-rate."""
     from .bitget_gateway import bitget_instrument_id, parse_bitget_contracts
@@ -680,10 +682,14 @@ def parse_bitget_tickers(
             b_fr, b_iv, b_nxt = fund_by_raw[raw_sym]
             if b_iv is not None:
                 iv = b_iv
+                if explicit_iv_out is not None:
+                    explicit_iv_out.add(raw_sym)
             if b_fr is not None:
                 fr_val = b_fr
             if b_nxt is not None:
                 nxt_settle = b_nxt
+                if explicit_nxt_out is not None:
+                    explicit_nxt_out.add(raw_sym)
         if fr_val is None:
             fr_val = _opt_finite_float(r.get("fundingRate"))
         rate_bps_h = _norm_zero(fr_val * 1e4 / max(1, iv)) if fr_val is not None else None
@@ -925,6 +931,7 @@ def parse_gate_tickers(
     *,
     now_s: int = 0,
     close_only_symbols: set[str] | frozenset[str] = frozenset(),
+    explicit_nxt_out: set[str] | None = None,
 ) -> dict[str, LegMarketInfo]:
     """Normalize Gate.io USDT perpetual contracts + tickers with unilateral USD OI."""
     from .gate_feed import _parse_optional_float, gate_instrument_id, parse_gate_contracts
@@ -979,6 +986,8 @@ def parse_gate_tickers(
         nxt_settle = meta.get("funding_next_apply")
         if nxt_settle is None or int(nxt_settle) <= 0:
             nxt_settle = next_hourly_settle_ts(now_s, iv) if now_s > 0 else 0
+        elif explicit_nxt_out is not None:
+            explicit_nxt_out.add(raw_sym)
 
         vol_raw = r.get("volume_24h_settle") if r.get("volume_24h_settle") not in (None, "") else r.get("volume_24h_quote")
         vol24 = _opt_nonneg_float(vol_raw) or 0.0
@@ -1110,6 +1119,8 @@ class PublicCarryFeed:
         self._last_detail_attempt_ts: dict[str, int] = {}
         self._byb_explicit_iv_raw: set[str] = set()
         self._byb_explicit_nxt_raw: set[str] = set()
+        self._observed_ns_state: dict[tuple[str, str], tuple[int, int]] = {}
+        self._observed_ns_iv: dict[tuple[str, str], tuple[int, int]] = {}
         self._hl_oi_cap_cache: dict[str, frozenset[str]] = {}
         self.last_venue_errors: dict[str, str] = {}
 
@@ -1390,6 +1401,8 @@ class PublicCarryFeed:
                     nxt = b_nxt
                 if b_raw_fr is not None:
                     cur_rate = _norm_zero(b_raw_fr * 1e4 / max(1, iv))
+                elif b_live_iv is not None and cached_iv != max(1, int(iv)):
+                    cur_rate = None
                 # Do not retain stale cached predicted_rate_bps_h when fresh OKX funding omits nextFundingRate.
                 pred_rate = _norm_zero(b_raw_next_fr * 1e4 / max(1, iv)) if b_raw_next_fr is not None else None
             elif (
@@ -1871,6 +1884,105 @@ class PublicCarryFeed:
             pass
         return self._hl_oi_cap_cache.get(dex_key)
 
+    def _reconcile_observed_settle_intervals(
+        self,
+        by_sym: dict[str, dict[str, LegMarketInfo]],
+        *,
+        ts: int,
+        explicit_nxt_by_venue: Mapping[str, set[str]],
+        live_iv_by_venue: Mapping[str, set[str]],
+        okx_bulk_fr: dict[str, tuple[float | None, float | None, int | None, int | None]],
+    ) -> None:
+        """Reconcile leg interval_h & hourly rates against consecutive explicit next_settle_ts transitions."""
+        if ts <= 0:
+            return
+        for vmap in by_sym.values():
+            for venue in ("BYBIT", "OKX", "BINANCE", "BITGET", "GATE"):
+                leg = vmap.get(venue)
+                if (
+                    leg is None
+                    or leg.raw_symbol not in explicit_nxt_by_venue.get(venue, ())
+                    or leg.next_settle_ts <= 0
+                ):
+                    continue
+                key = (venue, leg.raw_symbol)
+                cur_ns = int(leg.next_settle_ts)
+                has_live_iv = leg.raw_symbol in live_iv_by_venue.get(venue, ())
+                prev_state = self._observed_ns_state.get(key)
+                override_iv: int | None = None
+
+                if prev_state is not None:
+                    prev_ns, prev_iv = prev_state
+                    if prev_ns > 0 and prev_ns <= ts < prev_ns + HOUR and cur_ns > ts and cur_ns > prev_ns:
+                        diff_s = cur_ns - prev_ns
+                        if diff_s % HOUR == 0 and (obs_iv := diff_s // HOUR) in _VALID_INTERVALS_H:
+                            is_lengthening_transition = (
+                                has_live_iv
+                                and leg.interval_h > prev_iv
+                                and obs_iv < leg.interval_h
+                                and (cur_ns % (leg.interval_h * HOUR) == 0)
+                            )
+                            if not is_lengthening_transition:
+                                if obs_iv != leg.interval_h:
+                                    self._observed_ns_iv[key] = (obs_iv, cur_ns)
+                                    override_iv = obs_iv
+                                else:
+                                    self._observed_ns_iv.pop(key, None)
+                            else:
+                                self._observed_ns_iv.pop(key, None)
+                    elif prev_ns > 0 and ts < cur_ns < prev_ns and (cur_ns % HOUR) == 0:
+                        if (cur_ns // HOUR) % max(1, leg.interval_h) != 0:
+                            rem_h = max(1, int(math.ceil((cur_ns - ts) / HOUR)))
+                            cands = [
+                                h
+                                for h in _VALID_INTERVALS_H
+                                if rem_h <= h < leg.interval_h and ((cur_ns // HOUR) % h) == 0
+                            ]
+                            if cands:
+                                inferred_iv = max(cands)
+                                self._observed_ns_iv[key] = (inferred_iv, cur_ns)
+                                override_iv = inferred_iv
+                    elif ts >= prev_ns + HOUR and cur_ns > prev_ns:
+                        saved = self._observed_ns_iv.get(key)
+                        if saved is not None and saved[1] != cur_ns:
+                            self._observed_ns_iv.pop(key, None)
+
+                if override_iv is None:
+                    saved = self._observed_ns_iv.get(key)
+                    if saved is not None:
+                        saved_iv, anchor_ns = saved
+                        if cur_ns == anchor_ns:
+                            if saved_iv != leg.interval_h:
+                                override_iv = saved_iv
+                        elif cur_ns > anchor_ns:
+                            self._observed_ns_iv.pop(key, None)
+
+                if override_iv is not None and override_iv != leg.interval_h:
+                    scale = float(leg.interval_h) / float(override_iv)
+                    new_cr = _norm_zero(leg.current_rate_bps_h * scale) if leg.current_rate_bps_h is not None else None
+                    new_pr = _norm_zero(leg.predicted_rate_bps_h * scale) if leg.predicted_rate_bps_h is not None else None
+                    leg = replace(
+                        leg,
+                        interval_h=override_iv,
+                        current_rate_bps_h=new_cr,
+                        predicted_rate_bps_h=new_pr,
+                    )
+                    vmap[venue] = leg
+                    if venue == "BYBIT":
+                        self._byb_iv_cache[leg.raw_symbol] = override_iv
+                        self._byb_explicit_iv_raw.add(leg.raw_symbol)
+                    elif venue == "BINANCE":
+                        self._binance_funding_info_cache[leg.raw_symbol] = override_iv
+                        self._binance_explicit_iv_raw.add(leg.raw_symbol)
+                    elif venue == "OKX" and leg.raw_symbol in okx_bulk_fr:
+                        b_raw_fr, b_raw_next_fr, _b_iv, b_nxt = _unpack_okx_bulk_row(okx_bulk_fr[leg.raw_symbol])
+                        okx_bulk_fr[leg.raw_symbol] = (b_raw_fr, b_raw_next_fr, override_iv, b_nxt)
+
+                if cur_ns > ts:
+                    self._observed_ns_state[key] = (cur_ns, leg.interval_h)
+                elif key not in self._observed_ns_state and 0 <= (ts - cur_ns) < HOUR:
+                    self._observed_ns_state[key] = (cur_ns, leg.interval_h)
+
     def poll_snapshot(
         self,
         *,
@@ -1958,12 +2070,12 @@ class PublicCarryFeed:
                 succeeded_venues.append("LIGHTER")
             except Exception as exc:
                 venue_errors["LIGHTER"] = f"{type(exc).__name__}: {exc}"
+        byb_explicit_nxt: set[str] = set()
+        byb_ticker_iv: dict[str, int] = {}
         if "BYBIT" in self.venues:
             try:
                 tk = self._request(f"{self._bybit_base}/v5/market/tickers?category=linear", None)
                 byb_explicit_iv: set[str] = set()
-                byb_explicit_nxt: set[str] = set()
-                byb_ticker_iv: dict[str, int] = {}
                 _merge(
                     parse_bybit_tickers(
                         tk,
@@ -2044,6 +2156,8 @@ class PublicCarryFeed:
                 succeeded_venues.append("OKX")
             except Exception as exc:
                 venue_errors["OKX"] = f"{type(exc).__name__}: {exc}"
+        bg_explicit_iv: set[str] = set()
+        bg_explicit_nxt: set[str] = set()
         if "BITGET" in self.venues:
             try:
                 with self._bitget_meta_lock:
@@ -2098,6 +2212,8 @@ class PublicCarryFeed:
                     fr_payload,
                     now_s=ts,
                     close_only_symbols=prio,
+                    explicit_iv_out=bg_explicit_iv,
+                    explicit_nxt_out=bg_explicit_nxt,
                 )
                 if contracts_expired:
                     venue_errors["BITGET"] = contracts_err or "contracts_metadata_expired"
@@ -2110,6 +2226,8 @@ class PublicCarryFeed:
                     succeeded_venues.append("BITGET")
             except Exception as exc:
                 venue_errors["BITGET"] = f"{type(exc).__name__}: {exc}"
+        bn_explicit_nxt: set[str] = set()
+        bn_info_iv: dict[str, int] = {}
         if "BINANCE" in self.venues:
             cooldown_until = self._binance_in_cooldown(ts)
             if cooldown_until is not None:
@@ -2164,8 +2282,6 @@ class PublicCarryFeed:
                     except Exception:
                         fi_payload = None
                     bn_explicit_iv: set[str] = set()
-                    bn_explicit_nxt: set[str] = set()
-                    bn_info_iv: dict[str, int] = {}
                     bn_legs = parse_binance_snapshots(
                         ex_info_payload,
                         t24,
@@ -2199,6 +2315,7 @@ class PublicCarryFeed:
                     venue_errors["BINANCE"] = str(exc)
                 except Exception as exc:
                     venue_errors["BINANCE"] = f"{type(exc).__name__}: {exc}"
+        gate_explicit_nxt: set[str] = set()
         if "GATE" in self.venues:
             try:
                 from .gate_feed import parse_gate_contracts
@@ -2227,6 +2344,7 @@ class PublicCarryFeed:
                     gate_tickers,
                     now_s=ts,
                     close_only_symbols=prio,
+                    explicit_nxt_out=gate_explicit_nxt,
                 )
                 _merge(gate_legs)
                 succeeded_venues.append("GATE")
@@ -2237,6 +2355,26 @@ class PublicCarryFeed:
         if self.venues and not succeeded_venues:
             details = "; ".join(f"{v}={err}" for v, err in sorted(venue_errors.items()))
             raise SlowPollError(f"all configured venues failed slow poll ({details})")
+
+        self._reconcile_observed_settle_intervals(
+            by_sym,
+            ts=ts,
+            explicit_nxt_by_venue={
+                "BYBIT": byb_explicit_nxt,
+                "BINANCE": bn_explicit_nxt,
+                "OKX": {raw for raw, row in okx_bulk_fr.items() if row[3] is not None},
+                "BITGET": bg_explicit_nxt,
+                "GATE": gate_explicit_nxt,
+            },
+            live_iv_by_venue={
+                "BYBIT": set(byb_ticker_iv.keys()),
+                "BINANCE": set(bn_info_iv.keys()),
+                "OKX": {raw for raw, row in okx_bulk_fr.items() if row[2] is not None},
+                "BITGET": bg_explicit_iv,
+                "GATE": {leg.raw_symbol for vmap in by_sym.values() if (leg := vmap.get("GATE")) is not None},
+            },
+            okx_bulk_fr=okx_bulk_fr,
+        )
 
         if not include_details:
             if "BINANCE" in succeeded_venues:
