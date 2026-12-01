@@ -280,6 +280,32 @@ def test_entry_guards_config_validation_and_fingerprint_invariance(tmp_path: Pat
     )
     assert load_carry_plan(cfg_min_valid).policy.price_range_window_mins == 2
 
+    cfg_slow25_win1 = tmp_path / "slow25_win1.toml"
+    cfg_slow25_win1.write_text(
+        paper_txt.replace(
+            'min_24h_vol_usd = "500000"',
+            'min_24h_vol_usd = "500000"\nmax_entry_price_range_pct = "10"\nprice_range_window_mins = 1',
+        ).replace("slow_poll_secs = 60", "slow_poll_secs = 25"),
+        encoding="utf-8",
+    )
+    plan_slow25 = load_carry_plan(cfg_slow25_win1)
+    assert plan_slow25.policy.price_range_window_mins == 1
+    assert plan_slow25.runtime.slow_poll_secs == 25
+    short_tracker = MarkPriceWindowTracker(window_mins=plan_slow25.policy.price_range_window_mins)
+    assert short_tracker.effective_min_warmup_secs(60) == 30
+    assert short_tracker.effective_min_warmup_secs(120) == 60
+    assert short_tracker.effective_min_warmup_secs(7200) == 900
+    t_base = 1_800_000_000
+    w_hl = _make_leg("HL", "SOL", r8=0.0, r24=0.0, cur_rate=0.0, mark_price=100.0)
+    w_okx = _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=t_base + 2 * HOUR, r8=2.0, r24=2.0, cur_rate=2.0, mark_price=100.2)
+    short_tracker.observe_snapshot({"SOL": {"HL": w_hl, "OKX": w_okx}}, now_s=t_base)
+    assert check_entry_price_range_gate(w_hl, w_okx, plan_slow25.policy, price_window_tracker=short_tracker, now_s=t_base) == "price_range_warmup"
+    short_tracker.observe_snapshot({"SOL": {"HL": w_hl, "OKX": w_okx}}, now_s=t_base + 25)
+    assert check_entry_price_range_gate(w_hl, w_okx, plan_slow25.policy, price_window_tracker=short_tracker, now_s=t_base + 25) == "price_range_warmup"
+    for dt_s in (50, 75, 100):
+        short_tracker.observe_snapshot({"SOL": {"HL": w_hl, "OKX": w_okx}}, now_s=t_base + dt_s)
+        assert check_entry_price_range_gate(w_hl, w_okx, plan_slow25.policy, price_window_tracker=short_tracker, now_s=t_base + dt_s) is None
+
 
 def test_live_carry_gate_and_decimal_boundary() -> None:
     plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
@@ -736,3 +762,79 @@ def test_recorder_preserves_single_venue_for_known_multi_venue_parity(tmp_path: 
     assert rep["summary"]["total_trades"] == 0
     assert rep["summary"]["open_positions_count"] == 0
     assert rep["diagnostics"]["skip_price_range_exceeded"] >= 1
+
+
+def test_runtime_and_replay_parity_before_first_multi_venue_overlap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Single-venue outlier prior to a symbol's first multi-venue poll must not diverge between runtime and replay."""
+    base_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
+    t0 = 1_800_000_000
+    clock = [float(t0)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    tape_dir = tmp_path / "pre_overlap_tape"
+    rec = CarryRecorder(tape_dir, bbo_interval_secs=1)
+    plan_rt = replace(base_plan, state_path=tmp_path / "rt_pre_overlap.sqlite3")
+    led = CarryLedger(plan_rt.state_path, plan_rt.fingerprint(), ledger_domain="paper")
+    strat = _create_carry_strategy(plan_rt, led, mode="paper", recorder=rec)
+
+    hl_base = _make_leg("HL", "FIGHT", r8=0.0, r24=0.0, cur_rate=0.0, pred_rate=0.0, bid=99.98, ask=100.02, mark_price=100.0)
+    okx_base = _make_leg(
+        "OKX",
+        "FIGHT",
+        interval_h=8,
+        next_settle_ts=t0 + 4 * HOUR,
+        r8=3.0,
+        r24=3.0,
+        cur_rate=3.0,
+        pred_rate=3.0,
+        bid=100.18,
+        ask=100.22,
+        mark_price=100.20,
+    )
+    spec_l = InstrumentSpec(hl_base.instrument_id, "HL", size_increment=D("0.01"), price_increment=D("0.01"))
+    spec_s = InstrumentSpec(
+        okx_base.instrument_id,
+        "OKX",
+        size_increment=D("0.1"),
+        contract_multiplier=D("0.1"),
+        price_increment=D("0.01"),
+    )
+    strat._specs_from_cache = lambda: {spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}
+
+    for dt in range(0, 961, 60):
+        t = t0 + dt
+        clock[0] = float(t)
+        if dt == 0:
+            snap = {
+                "SINGLE_ONLY": {"HL": _make_leg("HL", "SINGLE_ONLY", r8=2.0, r24=2.0, mark_price=50.0, fetched_ts=t)},
+                "FIGHT": {"HL": replace(hl_base, bid=119.98, ask=120.02, mark_price=120.0, fetched_ts=t)},
+            }
+        else:
+            snap = {
+                "SINGLE_ONLY": {"HL": _make_leg("HL", "SINGLE_ONLY", r8=2.0, r24=2.0, mark_price=50.0, fetched_ts=t)},
+                "FIGHT": {"HL": replace(hl_base, fetched_ts=t), "OKX": replace(okx_base, fetched_ts=t)},
+            }
+            for leg in snap["FIGHT"].values():
+                strat.live_quotes[leg.instrument_id] = (leg.bid, leg.ask)
+                strat.live_quote_ts[leg.instrument_id] = float(t)
+                strat.live_mids[leg.instrument_id] = leg.mid
+                strat.live_mid_ts[leg.instrument_id] = float(t)
+                rec.record_bbo(instrument_id=leg.instrument_id, bid=leg.bid, ask=leg.ask, mid=leg.mid, now_s=float(t))
+        strat._apply_slow_snapshot(snap, poll_ts_s=t)
+
+    rec.record_bbo(instrument_id=hl_base.instrument_id, bid=hl_base.bid, ask=hl_base.ask, mid=hl_base.mid, now_s=float(t0 + 961))
+    rec.record_bbo(instrument_id=okx_base.instrument_id, bid=okx_base.bid, ask=okx_base.ask, mid=okx_base.mid, now_s=float(t0 + 961))
+    rec.close()
+    runtime_stats = strat.price_window_tracker.leg_window_stats("FIGHT", "HL", now_s=t0 + 960, window_secs=7200)
+    runtime_open = len(led.active_positions())
+    strat.close_slow_poller(wait=True)
+    led.close()
+
+    rep = replay_tape(tape_dir=tape_dir, plan=base_plan, execution_mode="hybrid")
+    assert runtime_stats == (100.0, 100.0, 900, 16)
+    assert runtime_open == 1
+    assert rep["summary"]["open_positions_count"] == 1
+    assert rep["diagnostics"]["skip_price_range_exceeded"] == 0

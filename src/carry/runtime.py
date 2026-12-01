@@ -466,6 +466,7 @@ def _create_carry_strategy(
             )
             self.price_window_tracker = MarkPriceWindowTracker(
                 window_mins=plan.policy.price_range_window_mins,
+                require_multi_venue_init=True,
             )
             self._exit_defer_target_ts: dict[str, int] = {}
             self._exit_defer_loaded: set[str] = set()

@@ -332,12 +332,20 @@ def _resolve_leg_mark_or_mid(leg: LegMarketInfo) -> float | None:
 class MarkPriceWindowTracker:
     """Maintains rolling slow-snapshot mark-price history per (symbol, venue) and cross-venue median."""
 
-    def __init__(self, *, window_mins: int, min_warmup_mins: int | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        window_mins: int,
+        min_warmup_mins: int | None = None,
+        require_multi_venue_init: bool = False,
+    ) -> None:
         self.window_mins = max(0, int(window_mins))
         self.window_secs = self.window_mins * 60
         self._explicit_min_warmup_secs: int | None = (
             None if min_warmup_mins is None else max(0, int(min_warmup_mins) * 60)
         )
+        self._require_multi_venue_init: bool = bool(require_multi_venue_init)
+        self._known_multi_venue_syms: set[str] = set()
         self._leg_samples: dict[tuple[str, str], deque[tuple[int, float]]] = {}
         self._sym_samples: dict[str, deque[tuple[int, float]]] = {}
         self._last_global_prune_ts: int = 0
@@ -347,7 +355,7 @@ class MarkPriceWindowTracker:
             return 0
         if self._explicit_min_warmup_secs is not None:
             return min(window_secs, self._explicit_min_warmup_secs)
-        return min(15 * 60, max(60, window_secs // 4))
+        return min(15 * 60, max(1, window_secs // 2), max(60, window_secs // 4))
 
     @staticmethod
     def _append_sample(dq: deque[tuple[int, float]], ts_s: int, px: float, window_secs: int) -> None:
@@ -367,6 +375,11 @@ class MarkPriceWindowTracker:
             return
         ts_s = int(now_s)
         for sym, vmap in snapshot.items():
+            if self._require_multi_venue_init:
+                if len(vmap) >= 2:
+                    self._known_multi_venue_syms.add(sym)
+                elif sym not in self._known_multi_venue_syms:
+                    continue
             mps: list[float] = []
             for venue, leg in vmap.items():
                 px = _resolve_leg_mark_or_mid(leg)
