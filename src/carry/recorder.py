@@ -38,6 +38,7 @@ class CarryRecorder:
         self._last_bbo_ts: dict[str, float] = {}
         self._bbo_since_flush = 0
         self._last_bbo_flush = 0.0
+        self._known_multi_venue_syms: set[str] = set()
         self._closed = False
 
     def _ensure_stream(self, kind: str, utc_day: str) -> IO[str]:
@@ -88,7 +89,9 @@ class CarryRecorder:
             return False
         legs: list[dict[str, Any]] = []
         for sym, vmap in sorted(snapshot.items()):
-            if len(vmap) < 2:
+            if len(vmap) >= 2:
+                self._known_multi_venue_syms.add(sym)
+            elif sym not in self._known_multi_venue_syms:
                 continue
             for venue, leg in sorted(vmap.items()):
                 leg_row: dict[str, Any] = {
