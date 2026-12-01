@@ -1062,21 +1062,22 @@ def _score_binance_oi_candidate(
     vmap: Mapping[str, LegMarketInfo],
     *,
     min_24h_vol_usd: float,
-) -> tuple[bool, bool, float]:
-    """Return (has_multi_venue_liquidity, has_detail_pair, max_cross_venue_carry_diff_bps_h)."""
+    min_carry_bps_h: float = 0.35,
+) -> tuple[bool, bool, float, float]:
+    """Return (has_multi_venue_liquidity, has_tier1_pair, best_tier1_diff_bps_h, best_any_diff_bps_h)."""
     bn_leg = vmap["BINANCE"]
     elig_others = [ol for ov, ol in vmap.items() if ov != "BINANCE" and ol.vol24_usd >= min_24h_vol_usd]
     has_multi_vol = (bn_leg.vol24_usd >= min_24h_vol_usd) and bool(elig_others)
     if not has_multi_vol:
-        return False, False, 0.0
+        return False, False, 0.0, 0.0
 
-    best_diff = 0.0
-    has_detail_pair = False
+    best_any_diff = 0.0
+    best_tier1_diff = 0.0
+    has_tier1_pair = False
     bn_has_det = _is_finite_rate(bn_leg.r8_bps_h) and _is_finite_rate(bn_leg.r24_bps_h)
     bn_live = _live_or_pred_rate_bps_h(bn_leg)
     for ol in elig_others:
-        if bn_has_det and _is_finite_rate(ol.r8_bps_h) and _is_finite_rate(ol.r24_bps_h):
-            has_detail_pair = True
+        pair_diff = 0.0
         for a, b in (
             (bn_leg.current_rate_bps_h, ol.current_rate_bps_h),
             (bn_leg.predicted_rate_bps_h, ol.predicted_rate_bps_h),
@@ -1084,11 +1085,21 @@ def _score_binance_oi_candidate(
             (bn_leg.r24_bps_h, ol.r24_bps_h),
         ):
             if _is_finite_rate(a) and _is_finite_rate(b):
-                best_diff = max(best_diff, abs(float(a) - float(b)))  # type: ignore[arg-type]
+                pair_diff = max(pair_diff, abs(float(a) - float(b)))  # type: ignore[arg-type]
         ol_live = _live_or_pred_rate_bps_h(ol)
         if bn_live is not None and ol_live is not None:
-            best_diff = max(best_diff, abs(bn_live - ol_live))
-    return True, has_detail_pair, best_diff
+            pair_diff = max(pair_diff, abs(bn_live - ol_live))
+        best_any_diff = max(best_any_diff, pair_diff)
+
+        if bn_has_det and _is_finite_rate(ol.r8_bps_h) and _is_finite_rate(ol.r24_bps_h):
+            pair_hist_diff = max(
+                abs(float(bn_leg.r8_bps_h) - float(ol.r8_bps_h)),  # type: ignore[arg-type]
+                abs(float(bn_leg.r24_bps_h) - float(ol.r24_bps_h)),  # type: ignore[arg-type]
+            )
+            if pair_hist_diff >= min_carry_bps_h:
+                has_tier1_pair = True
+                best_tier1_diff = max(best_tier1_diff, pair_diff)
+    return True, has_tier1_pair, best_tier1_diff, best_any_diff
 
 
 class PublicCarryFeed:
@@ -1837,6 +1848,7 @@ class PublicCarryFeed:
         prio: set[str],
         min_24h_vol_usd: float,
         preferred_symbols: set[str] | frozenset[str] = frozenset(),
+        watch: set[str] | frozenset[str] = frozenset(),
         min_priority_carry_bps_h: float | None = None,
     ) -> None:
         for vmap in by_sym.values():
@@ -1885,32 +1897,42 @@ class PublicCarryFeed:
             if leg is None:
                 continue
             is_prio = sym in prio
+            is_watch = sym in watch
             is_pref = sym in preferred_symbols
             if is_multi_venue:
                 if len(vmap) < 2 and not is_prio:
                     continue
-                if not (is_prio or is_pref or leg.vol24_usd >= min_24h_vol_usd):
+                if not (is_prio or is_watch or is_pref or leg.vol24_usd >= min_24h_vol_usd):
                     continue
-                has_multi_vol, has_detail_pair, carry_diff = (
-                    _score_binance_oi_candidate(vmap, min_24h_vol_usd=min_24h_vol_usd)
+                has_multi_vol, has_tier1_pair, tier1_diff, any_diff = (
+                    _score_binance_oi_candidate(
+                        vmap,
+                        min_24h_vol_usd=min_24h_vol_usd,
+                        min_carry_bps_h=eff_min_carry,
+                    )
                     if len(vmap) >= 2
-                    else (False, False, 0.0)
+                    else (False, False, 0.0, 0.0)
                 )
                 if is_prio:
                     tier = 0
-                elif has_multi_vol and carry_diff >= eff_min_carry and has_detail_pair:
+                    carry_diff = any_diff
+                elif has_multi_vol and has_tier1_pair:
                     tier = 1
-                elif has_multi_vol and carry_diff >= eff_min_carry:
+                    carry_diff = tier1_diff
+                elif (has_multi_vol and any_diff >= eff_min_carry) or (is_watch and len(vmap) >= 2):
                     tier = 2
+                    carry_diff = any_diff
                 elif has_multi_vol or (is_pref and leg.vol24_usd >= min_24h_vol_usd):
                     tier = 3
+                    carry_diff = any_diff
                 else:
                     tier = 4
+                    carry_diff = any_diff
             else:
-                if not (is_prio or leg.vol24_usd >= min_24h_vol_usd):
+                if not (is_prio or is_watch or leg.vol24_usd >= min_24h_vol_usd):
                     continue
                 carry_diff = 0.0
-                tier = 0 if is_prio else 4
+                tier = 0 if is_prio else (2 if is_watch else 4)
 
             cached = self._binance_oi_cache.get(leg.raw_symbol)
             eff_ttl = self._binance_oi_priority_ttl_secs if tier <= 2 else self._binance_oi_ttl_secs
@@ -2095,6 +2117,7 @@ class PublicCarryFeed:
         *,
         now_s: int | None = None,
         priority_symbols: set[str] | None = None,
+        watch_symbols: set[str] | frozenset[str] | None = None,
         min_24h_vol_usd: float = 500_000.0,
         include_details: bool = True,
         min_priority_carry_bps_h: float | None = None,
@@ -2107,6 +2130,7 @@ class PublicCarryFeed:
             return self._poll_snapshot_inner(
                 ts=ts,
                 priority_symbols=priority_symbols,
+                watch_symbols=watch_symbols,
                 min_24h_vol_usd=min_24h_vol_usd,
                 include_details=include_details,
                 min_priority_carry_bps_h=min_priority_carry_bps_h,
@@ -2119,12 +2143,14 @@ class PublicCarryFeed:
         *,
         ts: int,
         priority_symbols: set[str] | None,
+        watch_symbols: set[str] | frozenset[str] | None = None,
         min_24h_vol_usd: float,
         include_details: bool,
         min_priority_carry_bps_h: float | None = None,
     ) -> dict[str, dict[str, LegMarketInfo]]:
         self._refresh_venue_metadata(ts)
         prio = {s.upper() for s in (priority_symbols or set())}
+        watch = {s.upper() for s in (watch_symbols or ())}
 
         by_sym: dict[str, dict[str, LegMarketInfo]] = {}
         succeeded_venues: list[str] = []
@@ -2493,6 +2519,7 @@ class PublicCarryFeed:
                     ts=ts,
                     prio=prio,
                     min_24h_vol_usd=min_24h_vol_usd,
+                    watch=watch,
                     min_priority_carry_bps_h=min_priority_carry_bps_h,
                 )
             return by_sym
@@ -2571,6 +2598,7 @@ class PublicCarryFeed:
                 prio=prio,
                 min_24h_vol_usd=min_24h_vol_usd,
                 preferred_symbols=set(selected),
+                watch=watch,
                 min_priority_carry_bps_h=min_priority_carry_bps_h,
             )
 

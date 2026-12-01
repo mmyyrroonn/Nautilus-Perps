@@ -2175,3 +2175,129 @@ def test_carry_strategy_wires_oi_priority_carry_threshold(tmp_path: Path) -> Non
         assert strat_zero.feed._min_binance_oi_priority_carry_bps_h == pytest.approx(0.75)
     finally:
         led_zero.close()
+
+
+def test_binance_oi_same_pair_tier1_attribution_and_watch_symbols_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_s = 1_800_000_000
+    oi_calls: list[str] = []
+
+    def fake_oi_http(url: str, body: dict | None = None):
+        if "/fapi/v1/openInterest" in url:
+            qsym = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["symbol"][0]
+            oi_calls.append(qsym)
+            return {"symbol": qsym, "openInterest": "200000"}
+        raise AssertionError(f"unexpected url {url}")
+
+    feed = PublicCarryFeed(
+        venues=("HL", "BITGET", "BINANCE"),
+        http_get=fake_oi_http,
+        detail_max_workers=1,
+        max_binance_oi_refreshes_per_cycle=1,
+    )
+    def _oi_leg(
+        venue: str,
+        symbol: str,
+        *,
+        raw_symbol: str | None = None,
+        instrument_id: str | None = None,
+        r8: float | None = 0.1,
+        r24: float | None = 0.1,
+        cr: float | None = 0.1,
+        vol24: float = 5_000_000.0,
+        oi_usd: float | None = 2_000_000.0,
+    ) -> LegMarketInfo:
+        raw = raw_symbol or (f"{symbol}USDT" if venue in ("BINANCE", "BITGET") else symbol)
+        iid = instrument_id or (
+            f"{raw}-PERP.BINANCE"
+            if venue == "BINANCE"
+            else (f"{raw}-PERP.BITGET" if venue == "BITGET" else f"{raw}-USD-PERP.HYPERLIQUID")
+        )
+        return LegMarketInfo(
+            venue=venue,
+            symbol=symbol,
+            raw_symbol=raw,
+            instrument_id=iid,
+            asset_class="CRYPTO",
+            interval_h=8 if venue != "HL" else 1,
+            next_settle_ts=now_s + 3600,
+            r8_bps_h=r8,
+            r24_bps_h=r24,
+            current_rate_bps_h=cr,
+            mark_price=10.0,
+            prev_1h_price=10.0,
+            bid=9.99,
+            ask=10.01,
+            vol24_usd=vol24,
+            vol1h_usd=50_000.0,
+            fetched_ts=now_s,
+            oi_usd=oi_usd,
+        )
+
+    # MIXED: BINANCE-HL has full history (r8/r24) with 0.0 spread; BINANCE-BITGET lacks history but has 3.0 live spread.
+    # VALID: BINANCE-HL has full history (r8/r24) with 2.0 spread.
+    # Under quota=1, VALID (true Tier 1) must beat MIXED (Tier 2).
+    by_sym: dict[str, dict[str, LegMarketInfo]] = {
+        "MIXED": {
+            "BINANCE": _oi_leg("BINANCE", "MIXED", r8=0.1, r24=0.1, cr=0.1, vol24=5_000_000.0, oi_usd=None),
+            "HL": _oi_leg("HL", "MIXED", r8=0.1, r24=0.1, cr=0.1, vol24=5_000_000.0, oi_usd=2_000_000.0),
+            "BITGET": _oi_leg("BITGET", "MIXED", r8=None, r24=None, cr=3.1, vol24=5_000_000.0, oi_usd=2_000_000.0),
+        },
+        "VALID": {
+            "BINANCE": _oi_leg("BINANCE", "VALID", r8=-1.0, r24=-1.0, cr=-1.0, vol24=1_000_000.0, oi_usd=None),
+            "HL": _oi_leg("HL", "VALID", r8=1.0, r24=1.0, cr=1.0, vol24=1_000_000.0, oi_usd=2_000_000.0),
+        },
+    }
+    feed._refresh_binance_oi(by_sym, ts=now_s, prio=set(), min_24h_vol_usd=500_000.0)
+    assert oi_calls == ["VALIDUSDT"]
+    assert by_sym["VALID"]["BINANCE"].oi_usd is not None
+    assert by_sym["MIXED"]["BINANCE"].oi_usd is None
+
+    # Subscribed watch symbol with temporarily compressed spread still refreshes at 600s priority TTL
+    # without entering emergency priority_symbols.
+    oi_calls.clear()
+    feed._binance_oi_cache["COAIUSDT"] = (now_s - 600, 200_000.0)
+    watch_sym_map: dict[str, dict[str, LegMarketInfo]] = {
+        "COAI": {
+            "BINANCE": _oi_leg("BINANCE", "COAI", r8=0.1, r24=0.1, cr=0.1, vol24=5_000_000.0, oi_usd=None),
+            "HL": _oi_leg("HL", "COAI", r8=0.15, r24=0.15, cr=0.15, vol24=5_000_000.0, oi_usd=2_000_000.0),
+        },
+    }
+    feed._refresh_binance_oi(watch_sym_map, ts=now_s, prio=set(), watch=set(), min_24h_vol_usd=500_000.0)
+    assert oi_calls == []
+    feed._refresh_binance_oi(watch_sym_map, ts=now_s, prio=set(), watch={"COAI"}, min_24h_vol_usd=500_000.0)
+    assert oi_calls == ["COAIUSDT"]
+
+    # Runtime _on_slow_timer forwards subscribed Binance watchlist symbols via watch_symbols (separate from priority_symbols)
+    plan_7v = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
+    led = CarryLedger(tmp_path / "watch_wire.sqlite3", plan_7v.fingerprint(), ledger_domain="paper")
+    try:
+        strat = _create_carry_strategy(replace(plan_7v, state_path=tmp_path / "watch_wire.sqlite3"), led, mode="paper")
+        monkeypatch.setattr(strat, "_consume_pending_slow_snapshot", lambda: False)
+        monkeypatch.setattr(strat, "_consume_pending_accounting_result", lambda: False)
+        strat.snapshot = {
+            "COAI": {
+                "BINANCE": _oi_leg("BINANCE", "COAI", raw_symbol="COAIUSDT", instrument_id="COAIUSDT-PERP.BINANCE"),
+                "HL": _oi_leg("HL", "COAI", raw_symbol="COAI", instrument_id="COAI-USD-PERP.HYPERLIQUID"),
+            },
+            "PEPE": {
+                "BINANCE": _oi_leg("BINANCE", "PEPE", raw_symbol="1000PEPEUSDT", instrument_id="1000PEPEUSDT-PERP.BINANCE"),
+                "HL": _oi_leg("HL", "PEPE", raw_symbol="kPEPE", instrument_id="kPEPE-USD-PERP.HYPERLIQUID"),
+            },
+        }
+        strat.subs._subscribed.update({"1000PEPEUSDT-PERP.BINANCE", "kPEPE-USD-PERP.HYPERLIQUID"})
+        captured_calls: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            strat.feed,
+            "poll_snapshot",
+            lambda **kw: (captured_calls.append(kw), {})[1],
+        )
+        strat._on_slow_timer(None)
+        _wait_until(lambda: len(captured_calls) == 1)
+        assert captured_calls[0]["priority_symbols"] == set()
+        assert captured_calls[0]["watch_symbols"] == {"PEPE"}
+    finally:
+        strat.close_slow_poller(wait=True)
+        strat.close_external_gateways()
+        led.close()

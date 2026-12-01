@@ -1338,7 +1338,13 @@ def _create_carry_strategy(
                     else:
                         self.harvest_debouncer.reset_confirm(pid)
 
-        def _trigger_slow_poll(self, *, now_s: int, priority_symbols: frozenset[str]) -> bool:
+        def _trigger_slow_poll(
+            self,
+            *,
+            now_s: int,
+            priority_symbols: frozenset[str],
+            watch_symbols: frozenset[str] = frozenset(),
+        ) -> bool:
             with self._slow_poll_lock:
                 if self._slow_poll_stopped or self._slow_poll_inflight:
                     return False
@@ -1352,11 +1358,14 @@ def _create_carry_strategy(
             def _worker() -> None:
                 result: _SlowPollResult | None = None
                 try:
-                    raw = feed.poll_snapshot(
-                        now_s=now_s,
-                        priority_symbols=set(priority_symbols),
-                        min_24h_vol_usd=min_vol,
-                    )
+                    poll_kwargs: dict[str, Any] = {
+                        "now_s": now_s,
+                        "priority_symbols": set(priority_symbols),
+                        "min_24h_vol_usd": min_vol,
+                    }
+                    if isinstance(feed, PublicCarryFeed):
+                        poll_kwargs["watch_symbols"] = set(watch_symbols)
+                    raw = feed.poll_snapshot(**poll_kwargs)
                     frozen = MappingProxyType({sym: MappingProxyType(dict(vmap)) for sym, vmap in raw.items()})
                     partial = tuple(sorted(getattr(feed, "last_venue_errors", {}).items()))
                     result = _SlowPollResult(poll_ts_s=now_s, snapshot=frozen, partial_errors=partial)
@@ -2243,7 +2252,24 @@ def _create_carry_strategy(
                     + list(self.ledger.recently_closed_positions(since_ts=now_s - recent_window_s).values())
                 )
             )
-            started = self._trigger_slow_poll(now_s=now_s, priority_symbols=open_syms)
+            active_iids = self.subs.active_instruments
+            watch_syms = (
+                frozenset(
+                    sym
+                    for sym, vmap in self.snapshot.items()
+                    if (bn_leg := vmap.get("BINANCE")) is not None and bn_leg.instrument_id in active_iids
+                )
+                if active_iids and self.snapshot
+                else frozenset()
+            )
+            if watch_syms:
+                started = self._trigger_slow_poll(
+                    now_s=now_s,
+                    priority_symbols=open_syms,
+                    watch_symbols=watch_syms,
+                )
+            else:
+                started = self._trigger_slow_poll(now_s=now_s, priority_symbols=open_syms)
             if not started and self._slow_poll_inflight:
                 try:
                     self.log.warning("[carry] slow poll still in flight; skipping overlapping poll")
