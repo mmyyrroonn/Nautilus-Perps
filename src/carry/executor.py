@@ -11,6 +11,7 @@ from .config import CarryPolicy, CarryRiskPolicy, CarryRuntimePolicy, DEX_VENUES
 from .funding_feed import LegMarketInfo
 from .ledger import CarryLedger, close_reason_priority, is_risk_close_reason, is_sliced_risk_close_reason
 from .signal import (
+    BasisHarvestDebounceTracker,
     EntryCandidate,
     InstrumentSpec,
     align_leg_quantities,
@@ -402,12 +403,14 @@ class CarryExecutionController:
         risk: CarryRiskPolicy,
         runtime: CarryRuntimePolicy,
         policy: CarryPolicy | None = None,
+        harvest_debouncer: BasisHarvestDebounceTracker | None = None,
     ) -> None:
         self.ledger = ledger
         self.gateway = gateway
         self.risk = risk
         self.runtime = runtime
         self.policy = policy or CarryPolicy()
+        self.harvest_debouncer = harvest_debouncer
         self._active_makers: dict[str, ActiveMakerLeg] = {}
         self._active_dual_takers: dict[str, ActiveDualTakerBatch] = {}
         self._active_hedges: dict[str, ActiveHedgeOrder] = {}
@@ -2495,6 +2498,11 @@ class CarryExecutionController:
         self.ledger.revert_closing_to_open(position_id, ts_s=now_s, reason=abort_reason)
         self._slice_attempts.pop(position_id, None)
         self._close_vacuum_defer_started.pop(position_id, None)
+        if self.harvest_debouncer is not None:
+            if abort_reason == "basis_harvest_bounce":
+                self.harvest_debouncer.record_bounce(position_id, now_s)
+            else:
+                self.harvest_debouncer.reset_confirm(position_id)
         return "reverted"
 
     def _increment_slice_attempt_if_phase_matches(self, position_id: str, *, is_opening: bool) -> None:

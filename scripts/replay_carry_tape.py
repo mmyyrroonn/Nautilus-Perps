@@ -26,6 +26,7 @@ from carry.config import (  # noqa: E402
     CarryRiskPolicy,
     CarryRuntimePolicy,
     DEX_VENUES,
+    _int_val,
     load_carry_plan,
 )
 from carry.funding_feed import _VALID_INTERVALS_H, LegMarketInfo, _opt_finite_float, _opt_nonneg_float  # noqa: E402
@@ -33,6 +34,7 @@ from carry.ledger import close_reason_priority, is_risk_close_reason  # noqa: E4
 from carry.limits import LimitValidationError, exact_decimal  # noqa: E402
 from carry.risk import BasisStopTracker, CarryInversionTracker, FastRiskEvaluator  # noqa: E402
 from carry.signal import (  # noqa: E402
+    BasisHarvestDebounceTracker,
     EntryCandidate,
     check_entry_oi_gates,
     compute_basis_harvest_net_gain_bps,
@@ -375,6 +377,11 @@ def replay_tape(
         max_gap_secs=max(180, runtime.slow_poll_secs * 2 + 30),
         prefer_predicted_rate=effective_policy.prefer_predicted_funding_rate,
     )
+    harvest_debouncer = BasisHarvestDebounceTracker(
+        confirm_secs=effective_policy.basis_harvest_confirm_secs,
+        bounce_cooldown_secs=effective_policy.basis_harvest_bounce_cooldown_secs,
+        max_gap_secs=max(int(runtime.quote_stale_secs), 15),
+    )
     fast_risk = FastRiskEvaluator(risk)
     vacuum_enabled = runtime.max_close_cross_spread_bps > 0 and runtime.close_vacuum_defer_max_secs > 0
 
@@ -394,12 +401,15 @@ def replay_tape(
         "basis_harvest_triggers": 0,
         "basis_harvest_bounces": 0,
         "basis_harvest_defers": 0,
+        "basis_harvest_confirm_skips": 0,
+        "basis_harvest_cooldown_skips": 0,
         "skip_dex_oi_cap": 0,
         "skip_dex_oi_cap_unavailable": 0,
         "skip_oi_missing": 0,
         "skip_low_oi": 0,
         "skip_predicted_rate_missing": 0,
         "skip_low_predicted_carry": 0,
+        "skip_low_edge_cost_ratio": 0,
         "funding_interval_mismatch_adjustments": 0,
         "funding_r8_fallback_settlements": 0,
     }
@@ -535,6 +545,7 @@ def replay_tape(
         active_positions.pop(pos.position_id, None)
         basis_tracker.clear(pos.position_id)
         inversion_tracker.clear(pos.position_id)
+        harvest_debouncer.clear(pos.position_id)
 
         if reason.startswith(("basis_stop", "carry_inversion", "unhedged")) and risk.stop_loss_cooldown_hours > 0:
             until = ts_s + risk.stop_loss_cooldown_hours * _HOUR_SECS
@@ -544,6 +555,9 @@ def replay_tape(
             if mg_h > 0:
                 until = ts_s + mg_h * _HOUR_SECS
                 cooldown_until_by_sym[pos.symbol] = max(cooldown_until_by_sym.get(pos.symbol, 0), until)
+        elif reason == "basis_harvest" and effective_policy.basis_harvest_reentry_cooldown_mins > 0:
+            until = ts_s + effective_policy.basis_harvest_reentry_cooldown_mins * 60
+            cooldown_until_by_sym[pos.symbol] = max(cooldown_until_by_sym.get(pos.symbol, 0), until)
 
         cost_l = (pos.open_l_notional / pos.open_l_qty) if pos.open_l_qty > 0 else Decimal(str(pos.entry_l))
         cost_s = (pos.open_s_notional / pos.open_s_qty) if pos.open_s_qty > 0 else Decimal(str(pos.entry_s))
@@ -1328,7 +1342,7 @@ def replay_tape(
         ls = raw_s if (raw_s is not None and (raw_s.fetched_ts <= 0 or (ts_s - raw_s.fetched_ts) <= max_slow_age_s)) else None
         return ll, ls
 
-    def _revert_basis_harvest_to_open(pos: _SimPosition, *, count_bounce: bool) -> None:
+    def _revert_basis_harvest_to_open(pos: _SimPosition, *, count_bounce: bool, ts_s: int) -> None:
         pos.pending_maker = None
         pos.status = "OPEN"
         pos.close_reason = None
@@ -1337,6 +1351,25 @@ def replay_tape(
         pos.exit_defer_target_ts = None
         if count_bounce:
             diagnostics["basis_harvest_bounces"] += 1
+            harvest_debouncer.record_bounce(pos.position_id, ts_s)
+        else:
+            harvest_debouncer.reset_confirm(pos.position_id)
+
+    def _try_trigger_basis_harvest(pos: _SimPosition, ts_s: int, now_f: float) -> bool:
+        confirmed, deb_rsn = harvest_debouncer.observe(
+            position_id=pos.position_id,
+            eligible=True,
+            now_s=ts_s,
+        )
+        if confirmed:
+            diagnostics["basis_harvest_triggers"] += 1
+            _start_closing(pos, ts_s, "basis_harvest", now_f)
+            return True
+        if deb_rsn == "basis_harvest_confirming":
+            diagnostics["basis_harvest_confirm_skips"] += 1
+        elif deb_rsn == "basis_harvest_bounce_cooldown":
+            diagnostics["basis_harvest_cooldown_skips"] += 1
+        return False
 
     def _maybe_abort_basis_harvest_bounce(
         pos: _SimPosition,
@@ -1354,7 +1387,7 @@ def replay_tape(
         bbo_l = _fresh_bbo(pos.iid_long, now_f)
         bbo_s = _fresh_bbo(pos.iid_short, now_f)
         if bbo_l is None or bbo_s is None:
-            _revert_basis_harvest_to_open(pos, count_bounce=False)
+            _revert_basis_harvest_to_open(pos, count_bounce=False, ts_s=ts_s)
             return True
         if effective_policy.basis_harvest_min_net_bps <= Decimal("0"):
             return False
@@ -1367,7 +1400,7 @@ def replay_tape(
             rt_fee_bps=rt_fee,
         )
         if net_gain is None:
-            _revert_basis_harvest_to_open(pos, count_bounce=False)
+            _revert_basis_harvest_to_open(pos, count_bounce=False, ts_s=ts_s)
             return True
         bounced = net_gain < float(effective_policy.basis_harvest_min_net_bps)
         if not bounced and effective_policy.basis_harvest_horizon_h > Decimal("0"):
@@ -1387,7 +1420,7 @@ def replay_tape(
                     bounced = True
         if not bounced:
             return False
-        _revert_basis_harvest_to_open(pos, count_bounce=True)
+        _revert_basis_harvest_to_open(pos, count_bounce=True, ts_s=ts_s)
         return True
 
     def _eval_basis_harvest_positions(
@@ -1404,10 +1437,12 @@ def replay_tape(
                 _maybe_abort_basis_harvest_bounce(pos, ts_s, now_f, snap_now)
             elif allow_open_trigger and pos.status == "OPEN":
                 if pos.long_base_qty <= 0 or pos.short_base_qty <= 0:
+                    harvest_debouncer.reset_confirm(pos.position_id)
                     continue
                 bbo_l = _fresh_bbo(pos.iid_long, now_f)
                 bbo_s = _fresh_bbo(pos.iid_short, now_f)
                 if bbo_l is None or bbo_s is None:
+                    harvest_debouncer.reset_confirm(pos.position_id)
                     continue
                 ll, ls = _fresh_slow_legs(pos, snap_now, ts_s)
                 entry_exec_basis = _pos_entry_exec_basis_bps(pos)
@@ -1433,9 +1468,10 @@ def replay_tape(
                     if defer_ts is not None:
                         pos.exit_defer_target_ts = defer_ts
                         diagnostics["basis_harvest_defers"] += 1
-                elif do_h:
-                    diagnostics["basis_harvest_triggers"] += 1
-                    _start_closing(pos, ts_s, "basis_harvest", now_f)
+                if do_h:
+                    _try_trigger_basis_harvest(pos, ts_s, now_f)
+                else:
+                    harvest_debouncer.reset_confirm(pos.position_id)
 
     def _run_risk_checks(
         ts_s: int,
@@ -1676,25 +1712,28 @@ def replay_tape(
                     else:
                         h_rsn = "invalid_close_bbo"
                 if do_exit:
+                    harvest_debouncer.clear(pos.position_id)
                     _start_closing(pos, ts_s, rsn, ts)
                 elif do_harvest:
-                    diagnostics["basis_harvest_triggers"] += 1
-                    _start_closing(pos, ts_s, "basis_harvest", ts)
-                elif (
-                    (rsn == "defer_collect_cex_settlement" and effective_policy.cex_exit_defer_dual_leg_net)
-                    or h_rsn == "defer_collect_cex_settlement"
-                ):
-                    if pos.exit_defer_target_ts is None:
-                        defer_ts = select_cex_exit_defer_ts(ll, ls, effective_policy, ts_s)
-                        if defer_ts is not None:
-                            pos.exit_defer_target_ts = defer_ts
-                            if h_rsn == "defer_collect_cex_settlement":
-                                diagnostics["basis_harvest_defers"] += 1
-                elif (
-                    rsn in ("carry_healthy", "min_hold_active")
-                    and h_rsn not in ("defer_collect_cex_settlement", "invalid_close_bbo", "missing_carry_rate")
-                ):
-                    pos.exit_defer_target_ts = None
+                    _try_trigger_basis_harvest(pos, ts_s, ts)
+                else:
+                    if pos.status == "OPEN":
+                        harvest_debouncer.reset_confirm(pos.position_id)
+                    if (
+                        (rsn == "defer_collect_cex_settlement" and effective_policy.cex_exit_defer_dual_leg_net)
+                        or h_rsn == "defer_collect_cex_settlement"
+                    ):
+                        if pos.exit_defer_target_ts is None:
+                            defer_ts = select_cex_exit_defer_ts(ll, ls, effective_policy, ts_s)
+                            if defer_ts is not None:
+                                pos.exit_defer_target_ts = defer_ts
+                                if h_rsn == "defer_collect_cex_settlement":
+                                    diagnostics["basis_harvest_defers"] += 1
+                    elif (
+                        rsn in ("carry_healthy", "min_hold_active")
+                        and h_rsn not in ("defer_collect_cex_settlement", "invalid_close_bbo", "missing_carry_rate")
+                    ):
+                        pos.exit_defer_target_ts = None
             else:
                 inversion_tracker.observe(position_id=pid, live_carry_bps_h=None, now_s=ts_s)
         _eval_basis_harvest_positions(ts_s, ts, snap, allow_open_trigger=False)
@@ -1729,6 +1768,7 @@ def replay_tape(
         diagnostics["skip_low_oi"] += skip_reasons.get("low_oi", 0)
         diagnostics["skip_predicted_rate_missing"] += skip_reasons.get("predicted_rate_missing", 0)
         diagnostics["skip_low_predicted_carry"] += skip_reasons.get("low_predicted_carry", 0)
+        diagnostics["skip_low_edge_cost_ratio"] += skip_reasons.get("low_edge_cost_ratio", 0)
         defer_pad_s = int(effective_policy.cex_exit_defer_before_settle_mins) * 60
         if defer_pad_s > 0 and vetoed_window_pairs:
             horizon_s = ts_s + int(effective_policy.min_hold_h) * _HOUR_SECS
@@ -1939,6 +1979,10 @@ def replay_tape(
             "min_oi_usd": str(effective_policy.min_oi_usd),
             "basis_harvest_min_net_bps": str(effective_policy.basis_harvest_min_net_bps),
             "basis_harvest_horizon_h": str(effective_policy.basis_harvest_horizon_h),
+            "basis_harvest_confirm_secs": effective_policy.basis_harvest_confirm_secs,
+            "basis_harvest_bounce_cooldown_secs": effective_policy.basis_harvest_bounce_cooldown_secs,
+            "basis_harvest_reentry_cooldown_mins": effective_policy.basis_harvest_reentry_cooldown_mins,
+            "entry_min_edge_cost_ratio": str(effective_policy.entry_min_edge_cost_ratio),
             "min_predicted_carry_bps_h": str(effective_policy.min_predicted_carry_bps_h),
             "prefer_predicted_funding_rate": bool(effective_policy.prefer_predicted_funding_rate),
         },
@@ -2207,6 +2251,7 @@ def _apply_policy_overrides(policy: CarryPolicy, args: argparse.Namespace) -> Ca
         ("min_oi_usd", "policy.min_oi_usd"),
         ("basis_harvest_min_net_bps", "policy.basis_harvest_min_net_bps"),
         ("basis_harvest_horizon_h", "policy.basis_harvest_horizon_h"),
+        ("entry_min_edge_cost_ratio", "policy.entry_min_edge_cost_ratio"),
         ("min_predicted_carry_bps_h", "policy.min_predicted_carry_bps_h"),
     ):
         raw_val = getattr(args, attr, None)
@@ -2215,6 +2260,14 @@ def _apply_policy_overrides(policy: CarryPolicy, args: argparse.Namespace) -> Ca
                 updates[attr] = exact_decimal(str(raw_val), label, nonnegative=True)
             except LimitValidationError as exc:
                 raise CarryConfigError(str(exc)) from exc
+    for attr, label, hi in (
+        ("basis_harvest_confirm_secs", "policy.basis_harvest_confirm_secs", 300),
+        ("basis_harvest_bounce_cooldown_secs", "policy.basis_harvest_bounce_cooldown_secs", 3600),
+        ("basis_harvest_reentry_cooldown_mins", "policy.basis_harvest_reentry_cooldown_mins", 1440),
+    ):
+        raw_i = getattr(args, attr, None)
+        if raw_i is not None:
+            updates[attr] = _int_val(raw_i, label, 0, hi)
     prefer_pred_raw = getattr(args, "prefer_predicted_funding_rate", None)
     if prefer_pred_raw is not None:
         updates["prefer_predicted_funding_rate"] = bool(prefer_pred_raw)
@@ -2225,6 +2278,13 @@ def _apply_policy_overrides(policy: CarryPolicy, args: argparse.Namespace) -> Ca
     if eff_min_net == Decimal("0") and eff_horizon > Decimal("0"):
         raise CarryConfigError(
             "policy.basis_harvest_horizon_h > 0 requires policy.basis_harvest_min_net_bps > 0"
+        )
+    eff_confirm = updates.get("basis_harvest_confirm_secs", policy.basis_harvest_confirm_secs)
+    eff_bounce_cd = updates.get("basis_harvest_bounce_cooldown_secs", policy.basis_harvest_bounce_cooldown_secs)
+    eff_reentry_cd = updates.get("basis_harvest_reentry_cooldown_mins", policy.basis_harvest_reentry_cooldown_mins)
+    if eff_min_net == Decimal("0") and (eff_confirm > 0 or eff_bounce_cd > 0 or eff_reentry_cd > 0):
+        raise CarryConfigError(
+            "policy.basis_harvest_* debounce/cooldown options require policy.basis_harvest_min_net_bps > 0"
         )
     return replace(policy, **updates) if updates else policy
 
@@ -2255,6 +2315,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-oi-usd", type=str, default=None, help="Override policy.min_oi_usd")
     parser.add_argument("--basis-harvest-min-net-bps", type=str, default=None, help="Override policy.basis_harvest_min_net_bps")
     parser.add_argument("--basis-harvest-horizon-h", type=str, default=None, help="Override policy.basis_harvest_horizon_h")
+    parser.add_argument("--basis-harvest-confirm-secs", type=int, default=None, help="Override policy.basis_harvest_confirm_secs")
+    parser.add_argument("--basis-harvest-bounce-cooldown-secs", type=int, default=None, help="Override policy.basis_harvest_bounce_cooldown_secs")
+    parser.add_argument("--basis-harvest-reentry-cooldown-mins", type=int, default=None, help="Override policy.basis_harvest_reentry_cooldown_mins")
+    parser.add_argument("--entry-min-edge-cost-ratio", type=str, default=None, help="Override policy.entry_min_edge_cost_ratio")
     parser.add_argument("--scan-basis-harvest", action="store_true", help="Scan basis_harvest parameters against disabled baseline")
     parser.add_argument("--scan-min-net-bps", type=str, default=None, help="Comma-separated basis_harvest_min_net_bps grid")
     parser.add_argument("--scan-horizon-h", type=str, default=None, help="Comma-separated basis_harvest_horizon_h grid")
