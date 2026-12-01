@@ -443,7 +443,16 @@ def _create_carry_strategy(
                 if account_reader is not None
                 else CarryStartupAccountReader(environment=plan.environment, environ=environ)
             )
-            self.feed = PublicCarryFeed(venues=plan.venues, environment=plan.environment)
+            oi_prio_carry = (
+                min(float(plan.runtime.watch_fill_min_carry_bps_h), float(plan.policy.entry_carry_bps_h))
+                if plan.runtime.watch_fill_min_carry_bps_h > Decimal("0")
+                else float(plan.policy.entry_carry_bps_h)
+            )
+            self.feed = PublicCarryFeed(
+                venues=plan.venues,
+                environment=plan.environment,
+                min_binance_oi_priority_carry_bps_h=oi_prio_carry,
+            )
             self.subs = SubscriptionManager(
                 top_k=plan.runtime.watch_top_k,
                 unsubscribe_hysteresis_secs=plan.runtime.unsubscribe_hysteresis_secs,
@@ -1329,7 +1338,13 @@ def _create_carry_strategy(
                     else:
                         self.harvest_debouncer.reset_confirm(pid)
 
-        def _trigger_slow_poll(self, *, now_s: int, priority_symbols: frozenset[str]) -> bool:
+        def _trigger_slow_poll(
+            self,
+            *,
+            now_s: int,
+            priority_symbols: frozenset[str],
+            watch_instrument_ids: frozenset[str] = frozenset(),
+        ) -> bool:
             with self._slow_poll_lock:
                 if self._slow_poll_stopped or self._slow_poll_inflight:
                     return False
@@ -1343,11 +1358,14 @@ def _create_carry_strategy(
             def _worker() -> None:
                 result: _SlowPollResult | None = None
                 try:
-                    raw = feed.poll_snapshot(
-                        now_s=now_s,
-                        priority_symbols=set(priority_symbols),
-                        min_24h_vol_usd=min_vol,
-                    )
+                    poll_kwargs: dict[str, Any] = {
+                        "now_s": now_s,
+                        "priority_symbols": set(priority_symbols),
+                        "min_24h_vol_usd": min_vol,
+                    }
+                    if isinstance(feed, PublicCarryFeed) and watch_instrument_ids:
+                        poll_kwargs["watch_instrument_ids"] = set(watch_instrument_ids)
+                    raw = feed.poll_snapshot(**poll_kwargs)
                     frozen = MappingProxyType({sym: MappingProxyType(dict(vmap)) for sym, vmap in raw.items()})
                     partial = tuple(sorted(getattr(feed, "last_venue_errors", {}).items()))
                     result = _SlowPollResult(poll_ts_s=now_s, snapshot=frozen, partial_errors=partial)
@@ -2234,7 +2252,17 @@ def _create_carry_strategy(
                     + list(self.ledger.recently_closed_positions(since_ts=now_s - recent_window_s).values())
                 )
             )
-            started = self._trigger_slow_poll(now_s=now_s, priority_symbols=open_syms)
+            watch_bn_iids = frozenset(
+                iid for iid in self.subs.active_instruments if iid.endswith(".BINANCE")
+            )
+            if watch_bn_iids:
+                started = self._trigger_slow_poll(
+                    now_s=now_s,
+                    priority_symbols=open_syms,
+                    watch_instrument_ids=watch_bn_iids,
+                )
+            else:
+                started = self._trigger_slow_poll(now_s=now_s, priority_symbols=open_syms)
             if not started and self._slow_poll_inflight:
                 try:
                     self.log.warning("[carry] slow poll still in flight; skipping overlapping poll")
