@@ -89,6 +89,8 @@ def test_basis_harvest_config_validation_and_fingerprint_invariance(tmp_path: Pa
     bitget_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-bitget.toml")
     gate_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-gate.toml")
     seven_v_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
+    assert seven_v_plan.policy.basis_harvest_min_net_bps == D("25")
+    assert seven_v_plan.policy.basis_harvest_horizon_h == D("4")
 
     assert (
         replace(paper_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper.sqlite3")).fingerprint()
@@ -104,7 +106,6 @@ def test_basis_harvest_config_validation_and_fingerprint_invariance(tmp_path: Pa
         ("carry-live.toml", live_plan),
         ("carry-paper-bitget.toml", bitget_plan),
         ("carry-paper-gate.toml", gate_plan),
-        ("carry-paper-7v.toml", seven_v_plan),
     ):
         base_text = (REPO_ROOT / "config" / name).read_text(encoding="utf-8")
         for z_min, z_hor in (('"0"', '"0"'), ('"0.00"', '"0.0"'), ("0", "0")):
@@ -2042,12 +2043,17 @@ def test_issue204_config_validation_and_fingerprint_invariance(tmp_path: Path) -
     assert default_pol.basis_harvest_reentry_cooldown_mins == 0
     assert default_pol.entry_min_edge_cost_ratio == D("0")
 
+    seven_v_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
+    assert seven_v_plan.policy.basis_harvest_confirm_secs == 10
+    assert seven_v_plan.policy.basis_harvest_bounce_cooldown_secs == 60
+    assert seven_v_plan.policy.basis_harvest_reentry_cooldown_mins == 30
+    assert seven_v_plan.policy.entry_min_edge_cost_ratio == D("0.9")
+
     for name in (
         "carry-paper.toml",
         "carry-live.toml",
         "carry-paper-bitget.toml",
         "carry-paper-gate.toml",
-        "carry-paper-7v.toml",
     ):
         base_plan = load_carry_plan(REPO_ROOT / "config" / name)
         base_text = (REPO_ROOT / "config" / name).read_text(encoding="utf-8")

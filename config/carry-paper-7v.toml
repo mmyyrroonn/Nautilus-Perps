@@ -25,6 +25,12 @@ max_1h_split_divergence = "0.15"
 cex_entry_blackout_before_settle_mins = 30
 cex_exit_defer_before_settle_mins = 20
 cex_exit_defer_dual_leg_net = true
+basis_harvest_min_net_bps = "25"
+basis_harvest_horizon_h = "4"
+basis_harvest_confirm_secs = 10
+basis_harvest_bounce_cooldown_secs = 60
+basis_harvest_reentry_cooldown_mins = 30
+entry_min_edge_cost_ratio = "0.9"
 
 [policy.maker_fee_bps_by_venue]
 HL = "1.5"
