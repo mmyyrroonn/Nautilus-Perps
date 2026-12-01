@@ -1849,6 +1849,7 @@ class PublicCarryFeed:
         min_24h_vol_usd: float,
         preferred_symbols: set[str] | frozenset[str] = frozenset(),
         watch: set[str] | frozenset[str] = frozenset(),
+        watch_iids: set[str] | frozenset[str] = frozenset(),
         min_priority_carry_bps_h: float | None = None,
     ) -> None:
         for vmap in by_sym.values():
@@ -1897,7 +1898,7 @@ class PublicCarryFeed:
             if leg is None:
                 continue
             is_prio = sym in prio
-            is_watch = sym in watch
+            is_watch = sym in watch or leg.instrument_id in watch_iids
             is_pref = sym in preferred_symbols
             if is_multi_venue:
                 if len(vmap) < 2 and not is_prio:
@@ -2118,6 +2119,7 @@ class PublicCarryFeed:
         now_s: int | None = None,
         priority_symbols: set[str] | None = None,
         watch_symbols: set[str] | frozenset[str] | None = None,
+        watch_instrument_ids: set[str] | frozenset[str] | None = None,
         min_24h_vol_usd: float = 500_000.0,
         include_details: bool = True,
         min_priority_carry_bps_h: float | None = None,
@@ -2131,6 +2133,7 @@ class PublicCarryFeed:
                 ts=ts,
                 priority_symbols=priority_symbols,
                 watch_symbols=watch_symbols,
+                watch_instrument_ids=watch_instrument_ids,
                 min_24h_vol_usd=min_24h_vol_usd,
                 include_details=include_details,
                 min_priority_carry_bps_h=min_priority_carry_bps_h,
@@ -2144,6 +2147,7 @@ class PublicCarryFeed:
         ts: int,
         priority_symbols: set[str] | None,
         watch_symbols: set[str] | frozenset[str] | None = None,
+        watch_instrument_ids: set[str] | frozenset[str] | None = None,
         min_24h_vol_usd: float,
         include_details: bool,
         min_priority_carry_bps_h: float | None = None,
@@ -2151,6 +2155,7 @@ class PublicCarryFeed:
         self._refresh_venue_metadata(ts)
         prio = {s.upper() for s in (priority_symbols or set())}
         watch = {s.upper() for s in (watch_symbols or ())}
+        watch_iids = {str(iid).strip().upper() for iid in (watch_instrument_ids or ())}
 
         by_sym: dict[str, dict[str, LegMarketInfo]] = {}
         succeeded_venues: list[str] = []
@@ -2520,6 +2525,7 @@ class PublicCarryFeed:
                     prio=prio,
                     min_24h_vol_usd=min_24h_vol_usd,
                     watch=watch,
+                    watch_iids=watch_iids,
                     min_priority_carry_bps_h=min_priority_carry_bps_h,
                 )
             return by_sym
@@ -2599,6 +2605,7 @@ class PublicCarryFeed:
                 min_24h_vol_usd=min_24h_vol_usd,
                 preferred_symbols=set(selected),
                 watch=watch,
+                watch_iids=watch_iids,
                 min_priority_carry_bps_h=min_priority_carry_bps_h,
             )
 

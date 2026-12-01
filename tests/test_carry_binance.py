@@ -2269,7 +2269,8 @@ def test_binance_oi_same_pair_tier1_attribution_and_watch_symbols_wiring(
     feed._refresh_binance_oi(watch_sym_map, ts=now_s, prio=set(), watch={"COAI"}, min_24h_vol_usd=500_000.0)
     assert oi_calls == ["COAIUSDT"]
 
-    # Runtime _on_slow_timer forwards subscribed Binance watchlist symbols via watch_symbols (separate from priority_symbols)
+    # Runtime _on_slow_timer forwards subscribed Binance instrument IDs via watch_instrument_ids
+    # even if prior snapshot omitted BINANCE due to cooldown (and separate from priority_symbols).
     plan_7v = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
     led = CarryLedger(tmp_path / "watch_wire.sqlite3", plan_7v.fingerprint(), ledger_domain="paper")
     try:
@@ -2277,12 +2278,7 @@ def test_binance_oi_same_pair_tier1_attribution_and_watch_symbols_wiring(
         monkeypatch.setattr(strat, "_consume_pending_slow_snapshot", lambda: False)
         monkeypatch.setattr(strat, "_consume_pending_accounting_result", lambda: False)
         strat.snapshot = {
-            "COAI": {
-                "BINANCE": _oi_leg("BINANCE", "COAI", raw_symbol="COAIUSDT", instrument_id="COAIUSDT-PERP.BINANCE"),
-                "HL": _oi_leg("HL", "COAI", raw_symbol="COAI", instrument_id="COAI-USD-PERP.HYPERLIQUID"),
-            },
             "PEPE": {
-                "BINANCE": _oi_leg("BINANCE", "PEPE", raw_symbol="1000PEPEUSDT", instrument_id="1000PEPEUSDT-PERP.BINANCE"),
                 "HL": _oi_leg("HL", "PEPE", raw_symbol="kPEPE", instrument_id="kPEPE-USD-PERP.HYPERLIQUID"),
             },
         }
@@ -2296,8 +2292,36 @@ def test_binance_oi_same_pair_tier1_attribution_and_watch_symbols_wiring(
         strat._on_slow_timer(None)
         _wait_until(lambda: len(captured_calls) == 1)
         assert captured_calls[0]["priority_symbols"] == set()
-        assert captured_calls[0]["watch_symbols"] == {"PEPE"}
+        assert captured_calls[0]["watch_instrument_ids"] == {"1000PEPEUSDT-PERP.BINANCE"}
     finally:
         strat.close_slow_poller(wait=True)
         strat.close_external_gateways()
         led.close()
+
+    # Also verify watch_instrument_ids matches incoming BINANCE leg directly inside _refresh_binance_oi
+    oi_calls.clear()
+    feed._binance_oi_cache["1000PEPEUSDT"] = (now_s - 600, 200_000.0)
+    pepe_map: dict[str, dict[str, LegMarketInfo]] = {
+        "PEPE": {
+            "BINANCE": _oi_leg(
+                "BINANCE",
+                "PEPE",
+                raw_symbol="1000PEPEUSDT",
+                instrument_id="1000PEPEUSDT-PERP.BINANCE",
+                r8=0.1,
+                r24=0.1,
+                cr=0.1,
+                vol24=5_000_000.0,
+                oi_usd=None,
+            ),
+            "HL": _oi_leg("HL", "PEPE", raw_symbol="kPEPE", r8=0.15, r24=0.15, cr=0.15, vol24=5_000_000.0, oi_usd=2_000_000.0),
+        }
+    }
+    feed._refresh_binance_oi(
+        pepe_map,
+        ts=now_s,
+        prio=set(),
+        watch_iids={"1000PEPEUSDT-PERP.BINANCE"},
+        min_24h_vol_usd=500_000.0,
+    )
+    assert oi_calls == ["1000PEPEUSDT"]

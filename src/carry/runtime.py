@@ -1343,7 +1343,7 @@ def _create_carry_strategy(
             *,
             now_s: int,
             priority_symbols: frozenset[str],
-            watch_symbols: frozenset[str] = frozenset(),
+            watch_instrument_ids: frozenset[str] = frozenset(),
         ) -> bool:
             with self._slow_poll_lock:
                 if self._slow_poll_stopped or self._slow_poll_inflight:
@@ -1363,8 +1363,8 @@ def _create_carry_strategy(
                         "priority_symbols": set(priority_symbols),
                         "min_24h_vol_usd": min_vol,
                     }
-                    if isinstance(feed, PublicCarryFeed):
-                        poll_kwargs["watch_symbols"] = set(watch_symbols)
+                    if isinstance(feed, PublicCarryFeed) and watch_instrument_ids:
+                        poll_kwargs["watch_instrument_ids"] = set(watch_instrument_ids)
                     raw = feed.poll_snapshot(**poll_kwargs)
                     frozen = MappingProxyType({sym: MappingProxyType(dict(vmap)) for sym, vmap in raw.items()})
                     partial = tuple(sorted(getattr(feed, "last_venue_errors", {}).items()))
@@ -2252,21 +2252,14 @@ def _create_carry_strategy(
                     + list(self.ledger.recently_closed_positions(since_ts=now_s - recent_window_s).values())
                 )
             )
-            active_iids = self.subs.active_instruments
-            watch_syms = (
-                frozenset(
-                    sym
-                    for sym, vmap in self.snapshot.items()
-                    if (bn_leg := vmap.get("BINANCE")) is not None and bn_leg.instrument_id in active_iids
-                )
-                if active_iids and self.snapshot
-                else frozenset()
+            watch_bn_iids = frozenset(
+                iid for iid in self.subs.active_instruments if iid.endswith(".BINANCE")
             )
-            if watch_syms:
+            if watch_bn_iids:
                 started = self._trigger_slow_poll(
                     now_s=now_s,
                     priority_symbols=open_syms,
-                    watch_symbols=watch_syms,
+                    watch_instrument_ids=watch_bn_iids,
                 )
             else:
                 started = self._trigger_slow_poll(now_s=now_s, priority_symbols=open_syms)
