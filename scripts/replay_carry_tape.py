@@ -28,7 +28,7 @@ from carry.config import (  # noqa: E402
     DEX_VENUES,
     load_carry_plan,
 )
-from carry.funding_feed import LegMarketInfo, _opt_finite_float, _opt_nonneg_float  # noqa: E402
+from carry.funding_feed import _VALID_INTERVALS_H, LegMarketInfo, _opt_finite_float, _opt_nonneg_float  # noqa: E402
 from carry.ledger import close_reason_priority, is_risk_close_reason  # noqa: E402
 from carry.limits import LimitValidationError, exact_decimal  # noqa: E402
 from carry.risk import BasisStopTracker, CarryInversionTracker, FastRiskEvaluator  # noqa: E402
@@ -54,6 +54,30 @@ def _q4(val: Decimal) -> Decimal:
 
 def _utc_day(ts_s: int) -> str:
     return datetime.fromtimestamp(ts_s, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _valid_step_hours(delta_s: int) -> int | None:
+    if delta_s <= 0 or delta_s % _HOUR_SECS != 0:
+        return None
+    step_h = delta_s // _HOUR_SECS
+    return step_h if step_h in _VALID_INTERVALS_H else None
+
+
+def _resolve_effective_settle_interval_h(
+    *,
+    reported_iv_h: int,
+    back_step_h: int | None,
+    fwd_step_h: int | None,
+    prior_obs_step_h: int | None,
+) -> tuple[int, bool]:
+    iv = max(1, int(reported_iv_h))
+    if back_step_h is not None and back_step_h <= iv:
+        return back_step_h, back_step_h < iv
+    obs_step = fwd_step_h if fwd_step_h is not None else prior_obs_step_h
+    if obs_step is None:
+        return iv, False
+    eff = min(iv, obs_step)
+    return eff, eff < iv
 
 
 def iter_jsonl_gz(path: Path, stats: dict[str, int]) -> Iterator[dict[str, Any]]:
@@ -212,6 +236,18 @@ class _PendingMakerSlice:
     attempts: int
 
 
+@dataclass(frozen=True)
+class _PendingSettlement:
+    venue: str
+    settle_ts: int
+    is_long: bool
+    rate_bps_h: float
+    reported_iv_h: int
+    mark_px: float
+    used_r8_fallback: bool
+    prev_settled_ns: int | None
+
+
 @dataclass
 class _SimPosition:
     position_id: str
@@ -239,6 +275,9 @@ class _SimPosition:
     fee_usd: Decimal = Decimal("0")
     funding_pnl_usd: Decimal = Decimal("0")
     settled_keys: set[tuple[str, int]] = field(default_factory=set)
+    pending_settlements: dict[tuple[str, int], _PendingSettlement] = field(default_factory=dict)
+    funding_interval_adjustments: int = 0
+    funding_r8_fallback_count: int = 0
     pending_maker: _PendingMakerSlice | None = None
     slice_attempts: int = 0
     close_reason: str | None = None
@@ -361,11 +400,15 @@ def replay_tape(
         "skip_low_oi": 0,
         "skip_predicted_rate_missing": 0,
         "skip_low_predicted_carry": 0,
+        "funding_interval_mismatch_adjustments": 0,
+        "funding_r8_fallback_settlements": 0,
     }
 
     live_quotes: dict[str, tuple[float, float, float]] = {}
     live_mids: dict[str, tuple[float, float]] = {}
     last_leg_info: dict[tuple[str, str], LegMarketInfo] = {}
+    leg_last_settled_ns: dict[tuple[str, str], int] = {}
+    leg_observed_step_h: dict[tuple[str, str], tuple[int, int]] = {}
     latest_snapshot: dict[str, dict[str, LegMarketInfo]] | None = None
     active_positions: dict[str, _SimPosition] = {}
     closed_positions: list[tuple[_SimPosition, int]] = []
@@ -536,6 +579,9 @@ def replay_tape(
                 "entry_pay_leg_cr_bps_h": pos.entry_pay_leg_cr_bps_h,
                 "entry_c_live_bps_h": pos.entry_c_live_bps_h,
                 "entry_would_block_d": pos.entry_would_block_d,
+                "funding_interval_adjustments": pos.funding_interval_adjustments,
+                "funding_r8_fallback_count": pos.funding_r8_fallback_count,
+                "funding_used_r8_fallback": pos.funding_r8_fallback_count > 0,
             }
         )
         closed_positions.append((pos, len(closed_trades) - 1))
@@ -943,6 +989,7 @@ def replay_tape(
         ts_s: int,
         *,
         trade_idx: int | None = None,
+        flush_pending: bool = False,
     ) -> None:
         if pos.status == "CLOSED":
             if pos.closed_ts is None:
@@ -953,6 +1000,43 @@ def replay_tape(
         if max_settle_ts <= pos.opened_ts:
             return
 
+        def _book_one_settlement(
+            *,
+            venue: str,
+            settle_ts: int,
+            is_long: bool,
+            rate_bps_h: float,
+            reported_iv_h: int,
+            mark_px: float,
+            used_r8_fallback: bool,
+            back_step_h: int | None,
+            fwd_step_h: int | None,
+            prior_obs_step_h: int | None,
+        ) -> tuple[int, bool]:
+            eff_iv_h, adjusted = _resolve_effective_settle_interval_h(
+                reported_iv_h=reported_iv_h,
+                back_step_h=back_step_h,
+                fwd_step_h=fwd_step_h,
+                prior_obs_step_h=prior_obs_step_h,
+            )
+            key = (venue, settle_ts)
+            if key in pos.settled_keys or not (pos.opened_ts < settle_ts <= max_settle_ts):
+                return eff_iv_h, adjusted
+            qty = _sim_leg_qty_at_ts(pos, is_long=is_long, at_ts=settle_ts)
+            if qty <= 0:
+                return eff_iv_h, adjusted
+            pos.settled_keys.add(key)
+            if adjusted:
+                pos.funding_interval_adjustments += 1
+                diagnostics["funding_interval_mismatch_adjustments"] += 1
+            if used_r8_fallback:
+                pos.funding_r8_fallback_count += 1
+                diagnostics["funding_r8_fallback_settlements"] += 1
+            rate_bps = float(rate_bps_h) * float(eff_iv_h)
+            raw = (Decimal(str(rate_bps)) / Decimal("10000")) * qty * Decimal(str(mark_px))
+            pos.funding_pnl_usd += _q4(-raw if is_long else raw)
+            return eff_iv_h, adjusted
+
         legs = (
             ("LONG", pos.long_venue, True, pos.iid_long, pos.entry_l),
             ("SHORT", pos.short_venue, False, pos.iid_short, pos.entry_s),
@@ -960,6 +1044,7 @@ def replay_tape(
         for _side_name, venue, is_long, iid, entry_px in legs:
             cur_leg = snapshot.get(pos.symbol, {}).get(venue)
             prev_leg = last_leg_info.get((venue, pos.symbol))
+            leg_key = (venue, pos.symbol)
             live_mid = live_mids.get(iid, (0.0, 0.0))[0]
             mark_px = (
                 cur_leg.mark_price
@@ -973,36 +1058,181 @@ def replay_tape(
             if mark_px <= 0:
                 continue
 
-            candidates_ts: list[tuple[int, float]] = []
+            cur_ns = int(cur_leg.next_settle_ts) if cur_leg is not None else 0
+            prior_obs = leg_observed_step_h.get(leg_key)
+
+            for p_key in sorted(k for k in pos.pending_settlements if k[0] == venue):
+                pend = pos.pending_settlements[p_key]
+                still_waiting = (
+                    (not flush_pending)
+                    and cur_leg is not None
+                    and cur_ns == pend.settle_ts
+                    and 0 <= (ts_s - pend.settle_ts) < _HOUR_SECS
+                )
+                if still_waiting:
+                    continue
+                pos.pending_settlements.pop(p_key, None)
+                p_back_h = (
+                    _valid_step_hours(pend.settle_ts - pend.prev_settled_ns)
+                    if pend.prev_settled_ns is not None
+                    else None
+                )
+                p_fwd_h = (
+                    _valid_step_hours(cur_ns - pend.settle_ts)
+                    if (
+                        cur_leg is not None
+                        and cur_ns > pend.settle_ts
+                        and cur_ns > ts_s
+                        and pend.settle_ts <= ts_s < pend.settle_ts + _HOUR_SECS
+                    )
+                    else None
+                )
+                p_prior_h = (
+                    prior_obs[0]
+                    if (prior_obs is not None and prior_obs[1] == max(1, int(pend.reported_iv_h)))
+                    else None
+                )
+                _book_one_settlement(
+                    venue=venue,
+                    settle_ts=pend.settle_ts,
+                    is_long=pend.is_long,
+                    rate_bps_h=pend.rate_bps_h,
+                    reported_iv_h=pend.reported_iv_h,
+                    mark_px=pend.mark_px,
+                    used_r8_fallback=pend.used_r8_fallback,
+                    back_step_h=p_back_h,
+                    fwd_step_h=p_fwd_h,
+                    prior_obs_step_h=p_prior_h,
+                )
+
             if prev_leg is not None and prev_leg.next_settle_ts > 0:
                 p_rate = prev_leg.current_rate_bps_h if prev_leg.current_rate_bps_h is not None else prev_leg.r8_bps_h
                 if p_rate is not None:
-                    step_s = max(1, prev_leg.interval_h) * _HOUR_SECS
-                    t_settle = prev_leg.next_settle_ts
-                    cur_ns = cur_leg.next_settle_ts if cur_leg is not None else 0
+                    p_used_r8 = prev_leg.current_rate_bps_h is None
+                    p_rep_iv = max(1, int(prev_leg.interval_h))
+                    p_prior_h = prior_obs[0] if (prior_obs is not None and prior_obs[1] == p_rep_iv) else None
+                    prev_settled_ns_now = (
+                        leg_last_settled_ns.get(leg_key)
+                        if (ts_s - prev_leg.fetched_ts) < _HOUR_SECS
+                        else None
+                    )
+                    first_t = int(prev_leg.next_settle_ts)
+                    t_settle = first_t
+                    step_s = p_rep_iv * _HOUR_SECS
                     while t_settle <= max_settle_ts and (cur_ns <= 0 or t_settle < cur_ns or t_settle == cur_ns):
-                        if pos.opened_ts < t_settle <= max_settle_ts:
-                            candidates_ts.append((t_settle, float(p_rate) * float(prev_leg.interval_h)))
+                        if (
+                            (not flush_pending)
+                            and cur_leg is not None
+                            and cur_ns == t_settle
+                            and 0 <= (ts_s - t_settle) < _HOUR_SECS
+                        ):
+                            key = (venue, t_settle)
+                            if (
+                                pos.opened_ts < t_settle <= max_settle_ts
+                                and key not in pos.settled_keys
+                                and key not in pos.pending_settlements
+                                and _sim_leg_qty_at_ts(pos, is_long=is_long, at_ts=t_settle) > 0
+                            ):
+                                p_mark = prev_leg.mark_price if prev_leg.mark_price > 0 else mark_px
+                                pos.pending_settlements[key] = _PendingSettlement(
+                                    venue=venue,
+                                    settle_ts=t_settle,
+                                    is_long=is_long,
+                                    rate_bps_h=float(p_rate),
+                                    reported_iv_h=p_rep_iv,
+                                    mark_px=float(p_mark),
+                                    used_r8_fallback=p_used_r8,
+                                    prev_settled_ns=(
+                                        prev_settled_ns_now if t_settle == first_t else (t_settle - step_s)
+                                    ),
+                                )
+                            break
+                        if t_settle == first_t:
+                            b_step = (
+                                _valid_step_hours(t_settle - prev_settled_ns_now)
+                                if prev_settled_ns_now is not None
+                                else None
+                            )
+                            f_step = (
+                                _valid_step_hours(cur_ns - t_settle)
+                                if (
+                                    cur_leg is not None
+                                    and cur_ns > t_settle
+                                    and cur_ns > ts_s
+                                    and t_settle <= ts_s < t_settle + _HOUR_SECS
+                                )
+                                else None
+                            )
+                        else:
+                            b_step = None
+                            f_step = None
+                        eff_iv_h, _adj = _book_one_settlement(
+                            venue=venue,
+                            settle_ts=t_settle,
+                            is_long=is_long,
+                            rate_bps_h=float(p_rate),
+                            reported_iv_h=p_rep_iv,
+                            mark_px=float(mark_px),
+                            used_r8_fallback=p_used_r8,
+                            back_step_h=b_step,
+                            fwd_step_h=f_step,
+                            prior_obs_step_h=p_prior_h,
+                        )
+                        step_s = max(1, eff_iv_h) * _HOUR_SECS
                         t_settle += step_s
+
             if (
                 cur_leg is not None
                 and cur_leg.next_settle_ts > 0
                 and pos.opened_ts < cur_leg.next_settle_ts <= max_settle_ts
             ):
-                c_rate = cur_leg.current_rate_bps_h if cur_leg.current_rate_bps_h is not None else cur_leg.r8_bps_h
-                if c_rate is not None:
-                    candidates_ts.append((cur_leg.next_settle_ts, float(c_rate) * float(cur_leg.interval_h)))
-
-            for settle_ts, rate_bps in candidates_ts:
-                key = (venue, settle_ts)
-                if key in pos.settled_keys:
-                    continue
-                qty = _sim_leg_qty_at_ts(pos, is_long=is_long, at_ts=settle_ts)
-                if qty <= 0:
-                    continue
-                pos.settled_keys.add(key)
-                raw = (Decimal(str(rate_bps)) / Decimal("10000")) * qty * Decimal(str(mark_px))
-                pos.funding_pnl_usd += _q4(-raw if is_long else raw)
+                c_ts = int(cur_leg.next_settle_ts)
+                c_key = (venue, c_ts)
+                if c_key not in pos.settled_keys and c_key not in pos.pending_settlements:
+                    c_rate = cur_leg.current_rate_bps_h if cur_leg.current_rate_bps_h is not None else cur_leg.r8_bps_h
+                    if c_rate is not None:
+                        c_used_r8 = cur_leg.current_rate_bps_h is None
+                        c_rep_iv = max(1, int(cur_leg.interval_h))
+                        c_prev_settled = (
+                            leg_last_settled_ns.get(leg_key)
+                            if (prev_leg is None or (ts_s - prev_leg.fetched_ts) < _HOUR_SECS)
+                            else None
+                        )
+                        if (not flush_pending) and 0 <= (ts_s - c_ts) < _HOUR_SECS:
+                            if _sim_leg_qty_at_ts(pos, is_long=is_long, at_ts=c_ts) > 0:
+                                pos.pending_settlements[c_key] = _PendingSettlement(
+                                    venue=venue,
+                                    settle_ts=c_ts,
+                                    is_long=is_long,
+                                    rate_bps_h=float(c_rate),
+                                    reported_iv_h=c_rep_iv,
+                                    mark_px=float(mark_px),
+                                    used_r8_fallback=c_used_r8,
+                                    prev_settled_ns=c_prev_settled,
+                                )
+                        else:
+                            c_back_h = (
+                                _valid_step_hours(c_ts - c_prev_settled)
+                                if c_prev_settled is not None
+                                else None
+                            )
+                            c_prior_h = (
+                                prior_obs[0]
+                                if (prior_obs is not None and prior_obs[1] == c_rep_iv)
+                                else None
+                            )
+                            _book_one_settlement(
+                                venue=venue,
+                                settle_ts=c_ts,
+                                is_long=is_long,
+                                rate_bps_h=float(c_rate),
+                                reported_iv_h=c_rep_iv,
+                                mark_px=float(mark_px),
+                                used_r8_fallback=c_used_r8,
+                                back_step_h=c_back_h,
+                                fwd_step_h=None,
+                                prior_obs_step_h=c_prior_h,
+                            )
 
         if trade_idx is not None and pos.closed_ts is not None:
             trade = closed_trades[trade_idx]
@@ -1017,6 +1247,9 @@ def replay_tape(
                 trade["net_pnl_usd"] = str(new_net_q)
                 day = _utc_day(pos.closed_ts)
                 daily_pnl_by_day[day] = daily_pnl_by_day.get(day, Decimal("0")) + net_delta
+            trade["funding_interval_adjustments"] = pos.funding_interval_adjustments
+            trade["funding_r8_fallback_count"] = pos.funding_r8_fallback_count
+            trade["funding_used_r8_fallback"] = pos.funding_r8_fallback_count > 0
 
     def _accrue_funding_for_slow(snapshot: Mapping[str, Mapping[str, LegMarketInfo]], ts_s: int) -> None:
         for pos in list(active_positions.values()):
@@ -1026,7 +1259,26 @@ def replay_tape(
 
         for sym, vmap in snapshot.items():
             for venue, leg in vmap.items():
-                last_leg_info[(venue, sym)] = leg
+                leg_key = (venue, sym)
+                prev_leg = last_leg_info.get(leg_key)
+                if prev_leg is not None:
+                    prev_ns = int(prev_leg.next_settle_ts or 0)
+                    cur_ns = int(leg.next_settle_ts or 0)
+                    cur_iv = max(1, int(leg.interval_h))
+                    if (ts_s - prev_leg.fetched_ts) >= _HOUR_SECS:
+                        leg_last_settled_ns.pop(leg_key, None)
+                    if prev_ns > 0 and prev_ns <= ts_s < prev_ns + _HOUR_SECS and cur_ns > ts_s and cur_ns > prev_ns:
+                        leg_last_settled_ns[leg_key] = prev_ns
+                        step_h = _valid_step_hours(cur_ns - prev_ns)
+                        if step_h is not None:
+                            leg_observed_step_h[leg_key] = (step_h, cur_iv)
+                    elif prev_ns > ts_s and cur_ns > prev_ns:
+                        leg_last_settled_ns.pop(leg_key, None)
+                    if prev_leg.interval_h != leg.interval_h:
+                        cached_obs = leg_observed_step_h.get(leg_key)
+                        if cached_obs is not None and cached_obs[1] != cur_iv:
+                            leg_observed_step_h.pop(leg_key, None)
+                last_leg_info[leg_key] = leg
 
     def _next_maker_due_ts() -> int | None:
         earliest: int | None = None
@@ -1562,7 +1814,12 @@ def replay_tape(
 
     for c_pos, c_idx in closed_positions:
         if c_pos.closed_ts is not None and c_pos.closed_ts > last_slow_ts:
-            _accrue_funding_for_pos(c_pos, {}, c_pos.closed_ts, trade_idx=c_idx)
+            _accrue_funding_for_pos(c_pos, {}, c_pos.closed_ts, trade_idx=c_idx, flush_pending=True)
+        elif c_pos.pending_settlements:
+            _accrue_funding_for_pos(c_pos, {}, last_slow_ts, trade_idx=c_idx, flush_pending=True)
+    for pos in active_positions.values():
+        if pos.pending_settlements:
+            _accrue_funding_for_pos(pos, {}, last_slow_ts, flush_pending=True)
 
     total_price = Decimal("0")
     total_funding = Decimal("0")
@@ -1660,6 +1917,9 @@ def replay_tape(
             "short_base_qty": str(p.short_base_qty),
             "funding_pnl_usd": str(_q4(p.funding_pnl_usd)),
             "fee_usd": str(_q4(p.fee_usd)),
+            "funding_interval_adjustments": p.funding_interval_adjustments,
+            "funding_r8_fallback_count": p.funding_r8_fallback_count,
+            "funding_used_r8_fallback": p.funding_r8_fallback_count > 0,
         }
         for p in sorted(active_positions.values(), key=lambda x: (x.opened_ts, x.position_id))
     ]
