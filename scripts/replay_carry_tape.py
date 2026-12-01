@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -392,13 +393,26 @@ def replay_tape(
             return None
         return q[0], q[1]
 
-    def _fresh_mid_map(now_f: float) -> dict[str, float]:
-        max_age = max(float(runtime.quote_stale_secs), float(runtime.slow_poll_secs) + 15.0)
-        return {
-            iid: m
-            for iid, (m, m_ts) in live_mids.items()
-            if (now_f - m_ts) <= max_age and m > 0.0
-        }
+    mid_max_age = max(float(runtime.quote_stale_secs), float(runtime.slow_poll_secs) + 15.0)
+
+    def _fresh_mid(iid: str, now_f: float) -> float | None:
+        entry = live_mids.get(iid)
+        if entry is None:
+            return None
+        m, m_ts = entry
+        if (now_f - m_ts) <= mid_max_age and m > 0.0:
+            return m
+        return None
+
+    def _active_fresh_mid_map(now_f: float) -> dict[str, float]:
+        mids: dict[str, float] = {}
+        for pos in active_positions.values():
+            for iid in (pos.iid_long, pos.iid_short):
+                if iid not in mids:
+                    m = _fresh_mid(iid, now_f)
+                    if m is not None:
+                        mids[iid] = m
+        return mids
 
     def _book_fill(
         pos: _SimPosition,
@@ -449,8 +463,9 @@ def replay_tape(
         if cur_l <= 0 or cur_s <= 0:
             return True
         diff = abs(cur_l - cur_s)
-        mids = _fresh_mid_map(now_f)
-        ref_px = Decimal(str(mids.get(pos.iid_long) or mids.get(pos.iid_short) or pos.entry_l or pos.entry_s or 0))
+        ref_px = Decimal(
+            str(_fresh_mid(pos.iid_long, now_f) or _fresh_mid(pos.iid_short, now_f) or pos.entry_l or pos.entry_s or 0)
+        )
         unhedged_usd = diff * ref_px
         return unhedged_usd > risk.max_unhedged_usd or (diff / hi * Decimal("100")) > risk.max_qty_mismatch_pct
 
@@ -531,9 +546,10 @@ def replay_tape(
         pos.status = "CLOSING"
         bbo_l = _fresh_bbo(pos.iid_long, now_f)
         bbo_s = _fresh_bbo(pos.iid_short, now_f)
-        mids = _fresh_mid_map(now_f)
+        ml = _fresh_mid(pos.iid_long, now_f) if (pos.long_base_qty > 0 and not bbo_l) else None
+        ms = _fresh_mid(pos.iid_short, now_f) if (pos.short_base_qty > 0 and not bbo_s) else None
         if pos.long_base_qty > 0:
-            px_l = Decimal(str(bbo_l[0] if bbo_l else mids.get(pos.iid_long, pos.entry_l)))
+            px_l = Decimal(str(bbo_l[0] if bbo_l else (ml if ml is not None else pos.entry_l)))
             _book_fill(
                 pos,
                 is_long=True,
@@ -546,7 +562,7 @@ def replay_tape(
             )
             taker_orders_submitted += 1
         if pos.short_base_qty > 0:
-            px_s = Decimal(str(bbo_s[1] if bbo_s else mids.get(pos.iid_short, pos.entry_s)))
+            px_s = Decimal(str(bbo_s[1] if bbo_s else (ms if ms is not None else pos.entry_s)))
             _book_fill(
                 pos,
                 is_long=False,
@@ -800,9 +816,8 @@ def replay_tape(
                     or vacuum_expired
                     or imbalanced_now
                 ):
-                    mids_now = _fresh_mid_map(now_f)
-                    ml = mids_now.get(pos.iid_long)
-                    ms = mids_now.get(pos.iid_short)
+                    ml = _fresh_mid(pos.iid_long, now_f)
+                    ms = _fresh_mid(pos.iid_short, now_f)
                     if pos.long_base_qty > 0 and bbo_l is None and ml and ml > 0:
                         bbo_l = (ml, ml)
                     if pos.short_base_qty > 0 and bbo_s is None and ms and ms > 0:
@@ -879,9 +894,9 @@ def replay_tape(
                             hedge_side_buy = hedge_is_long if pm.is_opening else (not hedge_is_long)
                             hedge_px = Decimal(str(hedge_bbo[1] if hedge_side_buy else hedge_bbo[0]))
                         else:
-                            mids_now = _fresh_mid_map(now_f)
+                            m_h = _fresh_mid(pm.hedge_iid, now_f)
                             fb = pos.entry_s if pm.maker_side_is_long else pos.entry_l
-                            hedge_px = Decimal(str(mids_now.get(pm.hedge_iid, fb)))
+                            hedge_px = Decimal(str(m_h if m_h is not None else fb))
                         _book_fill(
                             pos,
                             is_long=not pm.maker_side_is_long,
@@ -1177,8 +1192,12 @@ def replay_tape(
         allow_harvest_open_trigger: bool = True,
     ) -> None:
         nonlocal halted_reason, last_basis_check_s, last_fast_check_s, last_maker_poll_s
-        mids = _fresh_mid_map(now_f)
-        if last_basis_check_s < 0 or (ts_s - last_basis_check_s) >= runtime.basis_sample_secs:
+        basis_due = last_basis_check_s < 0 or (ts_s - last_basis_check_s) >= runtime.basis_sample_secs
+        fast_due = last_fast_check_s < 0 or (ts_s - last_fast_check_s) >= runtime.fast_risk_poll_secs
+        if not basis_due and not fast_due:
+            return
+        mids = _active_fresh_mid_map(now_f)
+        if basis_due:
             last_basis_check_s = ts_s
             for pid, pos in list(active_positions.items()):
                 ml = mids.get(pos.iid_long)
@@ -1205,7 +1224,7 @@ def replay_tape(
                     else:
                         _emergency_close(pos, ts_s, reason, now_f)
 
-        if last_fast_check_s < 0 or (ts_s - last_fast_check_s) >= runtime.fast_risk_poll_secs:
+        if fast_due:
             last_fast_check_s = ts_s
             if last_maker_poll_s < 0 or (ts_s - last_maker_poll_s) >= runtime.fast_risk_poll_secs:
                 _poll_pending_makers_1s(ts_s, now_f)
@@ -1243,7 +1262,7 @@ def replay_tape(
             )
 
     def _advance_fast_risk_harvest_before(ts: float, *, include_stale: bool = False) -> None:
-        if last_fast_check_s < 0:
+        if last_fast_check_s < 0 or not active_positions:
             return
         step = max(1, int(runtime.fast_risk_poll_secs))
         t_due = last_fast_check_s + step
@@ -1748,6 +1767,7 @@ def _scan_summary_row(
     horizon_h: Decimal,
     summary: Mapping[str, Any],
     base_summary: Mapping[str, Any] | None = None,
+    diagnostics: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     row: dict[str, Any] = {
         "basis_harvest_min_net_bps": str(min_net_bps),
@@ -1763,11 +1783,39 @@ def _scan_summary_row(
         "net_pnl_usd": summary["net_pnl_usd"],
         "max_drawdown_usd": summary["max_drawdown_usd"],
     }
+    if diagnostics is not None:
+        row["basis_harvest_triggers"] = int(diagnostics.get("basis_harvest_triggers", 0))
+        row["basis_harvest_bounces"] = int(diagnostics.get("basis_harvest_bounces", 0))
+        row["basis_harvest_defers"] = int(diagnostics.get("basis_harvest_defers", 0))
     if base_summary is not None:
         row["delta_net_pnl_usd"] = str(_q4(Decimal(summary["net_pnl_usd"]) - Decimal(base_summary["net_pnl_usd"])))
         row["delta_avg_hold_hours"] = round(summary["avg_hold_hours"] - base_summary["avg_hold_hours"], 4)
         row["delta_capital_turnover"] = round(summary["capital_turnover"] - base_summary["capital_turnover"], 4)
     return row
+
+
+def _replay_basis_harvest_scan_worker(
+    task: tuple[
+        Path,
+        CarryPlan,
+        CarryPolicy,
+        CarryRiskPolicy | None,
+        CarryRuntimePolicy | None,
+        str,
+        Decimal,
+        Decimal,
+    ],
+) -> tuple[Decimal, Decimal, dict[str, Any], dict[str, Any]]:
+    tape_dir, plan, policy, risk_override, runtime_override, execution_mode, min_net, horizon = task
+    rep = replay_tape(
+        tape_dir=tape_dir,
+        plan=plan,
+        policy_override=policy,
+        risk_override=risk_override,
+        runtime_override=runtime_override,
+        execution_mode=execution_mode,
+    )
+    return min_net, horizon, rep["summary"], rep["diagnostics"]
 
 
 def scan_basis_harvest_params(
@@ -1780,43 +1828,73 @@ def scan_basis_harvest_params(
     execution_mode: str = "hybrid",
     min_net_bps_values: Sequence[Decimal] = DEFAULT_BASIS_HARVEST_SCAN_MIN_NET_BPS,
     horizon_h_values: Sequence[Decimal] = DEFAULT_BASIS_HARVEST_SCAN_HORIZON_H,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Compare tape replay KPIs with basis_harvest disabled vs candidate (min_net_bps, horizon_h) pairs."""
+    if type(workers) is not int or workers < 1:
+        raise CarryConfigError(f"workers must be a positive integer, got {workers!r}")
     base_policy = policy_override or plan.policy
     min_net_grid = [exact_decimal(v, "scan_min_net_bps", positive=True) for v in min_net_bps_values]
     horizon_grid = [exact_decimal(v, "scan_horizon_h", nonnegative=True) for v in horizon_h_values]
 
-    base_rep = replay_tape(
-        tape_dir=tape_dir,
-        plan=plan,
-        policy_override=replace(
-            base_policy,
-            basis_harvest_min_net_bps=Decimal("0"),
-            basis_harvest_horizon_h=Decimal("0"),
-        ),
-        risk_override=risk_override,
-        runtime_override=runtime_override,
-        execution_mode=execution_mode,
-    )
-    base_s = base_rep["summary"]
-    baseline_row = _scan_summary_row(Decimal("0"), Decimal("0"), base_s)
-
-    candidate_rows: list[dict[str, Any]] = []
+    tasks: list[
+        tuple[
+            Path,
+            CarryPlan,
+            CarryPolicy,
+            CarryRiskPolicy | None,
+            CarryRuntimePolicy | None,
+            str,
+            Decimal,
+            Decimal,
+        ]
+    ] = [
+        (
+            tape_dir,
+            plan,
+            replace(
+                base_policy,
+                basis_harvest_min_net_bps=Decimal("0"),
+                basis_harvest_horizon_h=Decimal("0"),
+            ),
+            risk_override,
+            runtime_override,
+            execution_mode,
+            Decimal("0"),
+            Decimal("0"),
+        )
+    ]
     for min_net in min_net_grid:
         for horizon in horizon_grid:
-            rep = replay_tape(
-                tape_dir=tape_dir,
-                plan=plan,
-                policy_override=replace(
-                    base_policy,
-                    basis_harvest_min_net_bps=min_net,
-                    basis_harvest_horizon_h=horizon,
-                ),
-                risk_override=risk_override,
-                runtime_override=runtime_override,
-                execution_mode=execution_mode,
+            tasks.append(
+                (
+                    tape_dir,
+                    plan,
+                    replace(
+                        base_policy,
+                        basis_harvest_min_net_bps=min_net,
+                        basis_harvest_horizon_h=horizon,
+                    ),
+                    risk_override,
+                    runtime_override,
+                    execution_mode,
+                    min_net,
+                    horizon,
+                )
             )
-            candidate_rows.append(_scan_summary_row(min_net, horizon, rep["summary"], base_s))
+
+    if workers == 1 or len(tasks) <= 1:
+        results = [_replay_basis_harvest_scan_worker(t) for t in tasks]
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=min(workers, len(tasks))) as executor:
+            results = list(executor.map(_replay_basis_harvest_scan_worker, tasks))
+
+    _, _, base_s, base_diag = results[0]
+    baseline_row = _scan_summary_row(Decimal("0"), Decimal("0"), base_s, diagnostics=base_diag)
+    candidate_rows = [
+        _scan_summary_row(min_net, horizon, summary, base_s, diagnostics=diag)
+        for min_net, horizon, summary, diag in results[1:]
+    ]
 
     return {
         "tape_dir": str(tape_dir.resolve()),
@@ -1837,14 +1915,15 @@ def _format_basis_harvest_scan_text(scan_report: Mapping[str, Any]) -> str:
         ),
         "",
         (
-            f"{'MIN_NET_BPS':>11} {'HORIZON_H':>9} {'TRADES':>6} {'BH':>4} {'WIN_RATE':>8} "
+            f"{'MIN_NET_BPS':>11} {'HORIZON_H':>9} {'TRADES':>6} {'BH':>4} {'TRIG/BNC':>9} {'WIN_RATE':>8} "
             f"{'HOLD_H':>8} {'TURNOVER':>8} {'NET_PNL':>10} {'DELTA_NET':>10} {'MAX_DD':>9}"
         ),
     ]
     for r in scan_report["candidates"]:
+        trig_bnc = f"{r.get('basis_harvest_triggers', 0)}/{r.get('basis_harvest_bounces', 0)}"
         lines.append(
             f"{r['basis_harvest_min_net_bps']:>11} {r['basis_harvest_horizon_h']:>9} "
-            f"{r['total_trades']:>6} {r['basis_harvest_trades']:>4} {r['win_rate']:>8.2%} "
+            f"{r['total_trades']:>6} {r['basis_harvest_trades']:>4} {trig_bnc:>9} {r['win_rate']:>8.2%} "
             f"{r['avg_hold_hours']:>8.2f} {r['capital_turnover']:>8.2f} "
             f"{r['net_pnl_usd']:>10} {r['delta_net_pnl_usd']:>10} {r['max_drawdown_usd']:>9}"
         )
@@ -1919,6 +1998,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scan-basis-harvest", action="store_true", help="Scan basis_harvest parameters against disabled baseline")
     parser.add_argument("--scan-min-net-bps", type=str, default=None, help="Comma-separated basis_harvest_min_net_bps grid")
     parser.add_argument("--scan-horizon-h", type=str, default=None, help="Comma-separated basis_harvest_horizon_h grid")
+    parser.add_argument("--workers", type=int, default=1, help="Parallel worker processes for --scan-basis-harvest (default: 1)")
     parser.add_argument("--min-predicted-carry-bps-h", type=str, default=None, help="Override policy.min_predicted_carry_bps_h")
     parser.add_argument(
         "--prefer-predicted-funding-rate",
@@ -1935,6 +2015,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[replay_carry_tape] tape directory not found: {args.tape_dir}", file=sys.stderr)
         return 2
     try:
+        if args.workers < 1:
+            raise CarryConfigError(f"--workers must be >= 1, got {args.workers}")
         plan = load_carry_plan(args.config)
         policy = _apply_policy_overrides(plan.policy, args)
         if args.scan_basis_harvest:
@@ -1962,6 +2044,7 @@ def main(argv: list[str] | None = None) -> int:
             execution_mode=args.execution_mode,
             min_net_bps_values=min_net_vals,
             horizon_h_values=horizon_vals,
+            workers=args.workers,
         )
         if args.json_out is not None:
             args.json_out.parent.mkdir(parents=True, exist_ok=True)
