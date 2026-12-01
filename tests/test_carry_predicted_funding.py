@@ -895,7 +895,10 @@ def test_predicted_funding_config_validation_and_fingerprint_invariance(tmp_path
     for cfg_name, (db_name, exp_fp, exp_leg_fp) in expected_hashes.items():
         plan = load_carry_plan(REPO_ROOT / "config" / cfg_name)
         assert plan.policy.min_predicted_carry_bps_h == D("0")
-        assert plan.policy.prefer_predicted_funding_rate is False
+        if cfg_name == "carry-paper-7v.toml":
+            assert plan.policy.prefer_predicted_funding_rate is True
+        else:
+            assert plan.policy.prefer_predicted_funding_rate is False
         norm = replace(plan, state_path=base_dir / db_name)
         assert norm.fingerprint() == exp_fp
         assert norm.legacy_fingerprint() == exp_leg_fp
@@ -923,7 +926,7 @@ def test_predicted_funding_config_validation_and_fingerprint_invariance(tmp_path
         cfg_7v_dis.write_text(
             text_7v.replace(
                 'min_24h_vol_usd = "500000"',
-                f'min_24h_vol_usd = "500000"\nmin_predicted_carry_bps_h = {zero_val}\nprefer_predicted_funding_rate = false',
+                f'min_24h_vol_usd = "500000"\nmin_predicted_carry_bps_h = {zero_val}',
             ),
             encoding="utf-8",
         )

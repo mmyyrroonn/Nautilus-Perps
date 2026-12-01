@@ -9,7 +9,7 @@ excluded_symbols = ["ACE", "INIT", "MEME", "SNDK"]
 
 [policy]
 route_scope = "ALL"
-asset_classes = ["CRYPTO", "RWA"]
+asset_classes = ["CRYPTO"]
 entry_carry_bps_h = "0.75"
 exit_carry_8h_bps_h = "0.25"
 min_hold_h = 6
@@ -31,6 +31,11 @@ basis_harvest_confirm_secs = 10
 basis_harvest_bounce_cooldown_secs = 60
 basis_harvest_reentry_cooldown_mins = 30
 entry_min_edge_cost_ratio = "0.9"
+min_live_carry_bps_h = "0.75"
+prefer_predicted_funding_rate = true
+max_abs_leg_funding_bps_h = "15"
+max_entry_price_range_pct = "10"
+price_range_window_mins = 120
 
 [policy.maker_fee_bps_by_venue]
 HL = "1.5"

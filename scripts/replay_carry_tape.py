@@ -20,6 +20,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from carry.config import (  # noqa: E402
+    ASSET_CLASSES,
     CarryConfigError,
     CarryPlan,
     CarryPolicy,
@@ -36,6 +37,7 @@ from carry.risk import BasisStopTracker, CarryInversionTracker, FastRiskEvaluato
 from carry.signal import (  # noqa: E402
     BasisHarvestDebounceTracker,
     EntryCandidate,
+    MarkPriceWindowTracker,
     check_entry_oi_gates,
     compute_basis_harvest_net_gain_bps,
     estimate_exec_basis_bps,
@@ -382,6 +384,9 @@ def replay_tape(
         bounce_cooldown_secs=effective_policy.basis_harvest_bounce_cooldown_secs,
         max_gap_secs=max(int(runtime.quote_stale_secs), 15),
     )
+    price_window_tracker = MarkPriceWindowTracker(
+        window_mins=effective_policy.price_range_window_mins,
+    )
     fast_risk = FastRiskEvaluator(risk)
     vacuum_enabled = runtime.max_close_cross_spread_bps > 0 and runtime.close_vacuum_defer_max_secs > 0
 
@@ -412,6 +417,11 @@ def replay_tape(
         "skip_low_edge_cost_ratio": 0,
         "funding_interval_mismatch_adjustments": 0,
         "funding_r8_fallback_settlements": 0,
+        "skip_live_rate_missing": 0,
+        "skip_low_live_carry": 0,
+        "skip_extreme_leg_funding": 0,
+        "skip_price_range_exceeded": 0,
+        "skip_price_range_warmup": 0,
     }
 
     live_quotes: dict[str, tuple[float, float, float]] = {}
@@ -1643,6 +1653,7 @@ def replay_tape(
 
         latest_snapshot = snap
         last_slow_ts = ts_s
+        price_window_tracker.observe_snapshot(snap, now_s=ts_s)
         _accrue_funding_for_slow(snap, ts_s)
         _check_pending_makers(ts_s, ts)
         for pos in list(active_positions.values()):
@@ -1761,6 +1772,7 @@ def replay_tape(
             respect_capacity=True,
             vetoed_window_pairs_out=vetoed_window_pairs,
             skip_reasons_out=skip_reasons,
+            price_window_tracker=price_window_tracker,
         )
         diagnostics["skip_dex_oi_cap"] += skip_reasons.get("dex_oi_cap", 0)
         diagnostics["skip_dex_oi_cap_unavailable"] += skip_reasons.get("dex_oi_cap_unavailable", 0)
@@ -1769,6 +1781,11 @@ def replay_tape(
         diagnostics["skip_predicted_rate_missing"] += skip_reasons.get("predicted_rate_missing", 0)
         diagnostics["skip_low_predicted_carry"] += skip_reasons.get("low_predicted_carry", 0)
         diagnostics["skip_low_edge_cost_ratio"] += skip_reasons.get("low_edge_cost_ratio", 0)
+        diagnostics["skip_live_rate_missing"] += skip_reasons.get("live_rate_missing", 0)
+        diagnostics["skip_low_live_carry"] += skip_reasons.get("low_live_carry", 0)
+        diagnostics["skip_extreme_leg_funding"] += skip_reasons.get("extreme_leg_funding", 0)
+        diagnostics["skip_price_range_exceeded"] += skip_reasons.get("price_range_exceeded", 0)
+        diagnostics["skip_price_range_warmup"] += skip_reasons.get("price_range_warmup", 0)
         defer_pad_s = int(effective_policy.cex_exit_defer_before_settle_mins) * 60
         if defer_pad_s > 0 and vetoed_window_pairs:
             horizon_s = ts_s + int(effective_policy.min_hold_h) * _HOUR_SECS
@@ -1969,6 +1986,7 @@ def replay_tape(
         "execution_mode": execution_mode,
         "halted_reason": halted_reason,
         "policy": {
+            "asset_classes": list(effective_policy.asset_classes),
             "entry_carry_bps_h": str(effective_policy.entry_carry_bps_h),
             "exit_carry_8h_bps_h": str(effective_policy.exit_carry_8h_bps_h),
             "min_hold_h": effective_policy.min_hold_h,
@@ -1985,6 +2003,10 @@ def replay_tape(
             "entry_min_edge_cost_ratio": str(effective_policy.entry_min_edge_cost_ratio),
             "min_predicted_carry_bps_h": str(effective_policy.min_predicted_carry_bps_h),
             "prefer_predicted_funding_rate": bool(effective_policy.prefer_predicted_funding_rate),
+            "min_live_carry_bps_h": str(effective_policy.min_live_carry_bps_h),
+            "max_abs_leg_funding_bps_h": str(effective_policy.max_abs_leg_funding_bps_h),
+            "max_entry_price_range_pct": str(effective_policy.max_entry_price_range_pct),
+            "price_range_window_mins": effective_policy.price_range_window_mins,
         },
         "summary": {
             "total_trades": n_trades,
@@ -2253,6 +2275,9 @@ def _apply_policy_overrides(policy: CarryPolicy, args: argparse.Namespace) -> Ca
         ("basis_harvest_horizon_h", "policy.basis_harvest_horizon_h"),
         ("entry_min_edge_cost_ratio", "policy.entry_min_edge_cost_ratio"),
         ("min_predicted_carry_bps_h", "policy.min_predicted_carry_bps_h"),
+        ("min_live_carry_bps_h", "policy.min_live_carry_bps_h"),
+        ("max_abs_leg_funding_bps_h", "policy.max_abs_leg_funding_bps_h"),
+        ("max_entry_price_range_pct", "policy.max_entry_price_range_pct"),
     ):
         raw_val = getattr(args, attr, None)
         if raw_val is not None:
@@ -2268,11 +2293,24 @@ def _apply_policy_overrides(policy: CarryPolicy, args: argparse.Namespace) -> Ca
         raw_i = getattr(args, attr, None)
         if raw_i is not None:
             updates[attr] = _int_val(raw_i, label, 0, hi)
+    raw_ac = getattr(args, "asset_classes", None)
+    if raw_ac is not None:
+        parts = [p.strip().upper() for p in str(raw_ac).split(",") if p.strip()]
+        if not parts or any(p not in ASSET_CLASSES for p in parts):
+            raise CarryConfigError(f"asset_classes must be non-empty subset of {sorted(ASSET_CLASSES)}")
+        updates["asset_classes"] = tuple(sorted(set(parts)))
     prefer_pred_raw = getattr(args, "prefer_predicted_funding_rate", None)
     if prefer_pred_raw is not None:
         updates["prefer_predicted_funding_rate"] = bool(prefer_pred_raw)
     if getattr(args, "min_hold_h", None) is not None:
         updates["min_hold_h"] = int(args.min_hold_h)
+    raw_pr_win = getattr(args, "price_range_window_mins", None)
+    if raw_pr_win is not None:
+        if not (0 <= int(raw_pr_win) <= 1440):
+            raise CarryConfigError(
+                f"policy.price_range_window_mins must be int in [0, 1440], got {raw_pr_win!r}"
+            )
+        updates["price_range_window_mins"] = int(raw_pr_win)
     eff_min_net = updates.get("basis_harvest_min_net_bps", policy.basis_harvest_min_net_bps)
     eff_horizon = updates.get("basis_harvest_horizon_h", policy.basis_harvest_horizon_h)
     if eff_min_net == Decimal("0") and eff_horizon > Decimal("0"):
@@ -2285,6 +2323,16 @@ def _apply_policy_overrides(policy: CarryPolicy, args: argparse.Namespace) -> Ca
     if eff_min_net == Decimal("0") and (eff_confirm > 0 or eff_bounce_cd > 0 or eff_reentry_cd > 0):
         raise CarryConfigError(
             "policy.basis_harvest_* debounce/cooldown options require policy.basis_harvest_min_net_bps > 0"
+        )
+    eff_exit = updates.get("exit_carry_8h_bps_h", policy.exit_carry_8h_bps_h)
+    eff_min_live = updates.get("min_live_carry_bps_h", policy.min_live_carry_bps_h)
+    if eff_min_live > Decimal("0") and eff_min_live < eff_exit:
+        raise CarryConfigError("policy.min_live_carry_bps_h must be >= policy.exit_carry_8h_bps_h when enabled")
+    eff_max_pr = updates.get("max_entry_price_range_pct", policy.max_entry_price_range_pct)
+    eff_pr_win = updates.get("price_range_window_mins", policy.price_range_window_mins)
+    if (eff_max_pr > Decimal("0")) != (eff_pr_win > 0):
+        raise CarryConfigError(
+            "policy.max_entry_price_range_pct and policy.price_range_window_mins must both be > 0 or both be 0"
         )
     return replace(policy, **updates) if updates else policy
 
@@ -2330,6 +2378,11 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Prefer predicted_rate_bps_h over current_rate_bps_h for entry/exit/inversion checks",
     )
+    parser.add_argument("--asset-classes", type=str, default=None, help="Comma-separated policy.asset_classes (e.g. CRYPTO or CRYPTO,RWA)")
+    parser.add_argument("--min-live-carry-bps-h", type=str, default=None, help="Override policy.min_live_carry_bps_h")
+    parser.add_argument("--max-abs-leg-funding-bps-h", type=str, default=None, help="Override policy.max_abs_leg_funding_bps_h")
+    parser.add_argument("--max-entry-price-range-pct", type=str, default=None, help="Override policy.max_entry_price_range_pct")
+    parser.add_argument("--price-range-window-mins", type=int, default=None, help="Override policy.price_range_window_mins")
     parser.add_argument("--execution-mode", choices=("hybrid", "maker_ioc", "dual_taker"), default="hybrid")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional output path for JSON replay summary")
     parser.add_argument("--json", action="store_true", help="Print JSON summary to stdout")

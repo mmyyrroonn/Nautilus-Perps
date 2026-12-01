@@ -93,6 +93,10 @@ class CarryPolicy:
     entry_min_edge_cost_ratio: Decimal = Decimal("0")
     min_predicted_carry_bps_h: Decimal = Decimal("0")
     prefer_predicted_funding_rate: bool = False
+    min_live_carry_bps_h: Decimal = Decimal("0")
+    max_abs_leg_funding_bps_h: Decimal = Decimal("0")
+    max_entry_price_range_pct: Decimal = Decimal("0")
+    price_range_window_mins: int = 0
     maker_fee_bps_by_venue: tuple[tuple[str, Decimal], ...] = (
         ("BYBIT", Decimal("2.0")),
         ("HL", Decimal("1.5")),
@@ -247,6 +251,14 @@ class CarryPlan:
             doc["policy"].pop("min_predicted_carry_bps_h", None)
         if not self.policy.prefer_predicted_funding_rate:
             doc["policy"].pop("prefer_predicted_funding_rate", None)
+        if self.policy.min_live_carry_bps_h == Decimal("0"):
+            doc["policy"].pop("min_live_carry_bps_h", None)
+        if self.policy.max_abs_leg_funding_bps_h == Decimal("0"):
+            doc["policy"].pop("max_abs_leg_funding_bps_h", None)
+        if self.policy.max_entry_price_range_pct == Decimal("0"):
+            doc["policy"].pop("max_entry_price_range_pct", None)
+        if self.policy.price_range_window_mins == 0:
+            doc["policy"].pop("price_range_window_mins", None)
         if self.risk.soft_margin_guard_pct == Decimal("0"):
             doc["risk"].pop("soft_margin_guard_pct", None)
         if not self.risk.basis_stop_via_closing:
@@ -349,6 +361,8 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
             "basis_harvest_confirm_secs", "basis_harvest_bounce_cooldown_secs",
             "basis_harvest_reentry_cooldown_mins", "entry_min_edge_cost_ratio",
             "min_predicted_carry_bps_h", "prefer_predicted_funding_rate",
+            "min_live_carry_bps_h", "max_abs_leg_funding_bps_h",
+            "max_entry_price_range_pct", "price_range_window_mins",
             "maker_fee_bps_by_venue", "taker_fee_bps_by_venue",
         },
         "policy",
@@ -455,6 +469,35 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
         nonnegative=True,
     )
 
+    min_live_c = exact_decimal(
+        pol_raw.get("min_live_carry_bps_h", "0"),
+        "policy.min_live_carry_bps_h",
+        nonnegative=True,
+    )
+    if min_live_c > Decimal("0") and min_live_c < exit_c:
+        raise CarryConfigError("policy.min_live_carry_bps_h must be >= policy.exit_carry_8h_bps_h when enabled")
+
+    max_abs_leg_fr = exact_decimal(
+        pol_raw.get("max_abs_leg_funding_bps_h", "0"),
+        "policy.max_abs_leg_funding_bps_h",
+        nonnegative=True,
+    )
+    max_pr_rng_pct = exact_decimal(
+        pol_raw.get("max_entry_price_range_pct", "0"),
+        "policy.max_entry_price_range_pct",
+        nonnegative=True,
+    )
+    pr_win_mins = _int_val(
+        pol_raw.get("price_range_window_mins", 0),
+        "policy.price_range_window_mins",
+        0,
+        1440,
+    )
+    if (max_pr_rng_pct > Decimal("0")) != (pr_win_mins > 0):
+        raise CarryConfigError(
+            "policy.max_entry_price_range_pct and policy.price_range_window_mins must both be > 0 or both be 0"
+        )
+
     policy = CarryPolicy(
         route_scope=route_scope,
         asset_classes=tuple(sorted(set(ac_raw))),
@@ -488,6 +531,10 @@ def load_carry_plan(config_path: Path) -> CarryPlan:
             pol_raw.get("prefer_predicted_funding_rate", False),
             "policy.prefer_predicted_funding_rate",
         ),
+        min_live_carry_bps_h=min_live_c,
+        max_abs_leg_funding_bps_h=max_abs_leg_fr,
+        max_entry_price_range_pct=max_pr_rng_pct,
+        price_range_window_mins=pr_win_mins,
         maker_fee_bps_by_venue=_parse_fee_map(
             pol_raw.get("maker_fee_bps_by_venue"),
             "policy.maker_fee_bps_by_venue",

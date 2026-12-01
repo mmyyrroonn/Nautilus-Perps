@@ -39,6 +39,7 @@ from .risk import BasisStopTracker, CarryInversionTracker, FastRiskEvaluator
 from .signal import (
     BasisHarvestDebounceTracker,
     InstrumentSpec,
+    MarkPriceWindowTracker,
     SubscriptionManager,
     compute_basis_harvest_net_gain_bps,
     evaluate_entry_candidates,
@@ -462,6 +463,9 @@ def _create_carry_strategy(
                 confirm_secs=plan.policy.basis_harvest_confirm_secs,
                 bounce_cooldown_secs=plan.policy.basis_harvest_bounce_cooldown_secs,
                 max_gap_secs=max(int(plan.runtime.quote_stale_secs), 15),
+            )
+            self.price_window_tracker = MarkPriceWindowTracker(
+                window_mins=plan.policy.price_range_window_mins,
             )
             self._exit_defer_target_ts: dict[str, int] = {}
             self._exit_defer_loaded: set[str] = set()
@@ -1559,6 +1563,7 @@ def _create_carry_strategy(
                 }
                 for sym, vmap in self.snapshot.items()
             }
+            self.price_window_tracker.observe_snapshot(entry_snapshot, now_s=now_s)
 
             venue_used: dict[str, Decimal] = {}
             for pos in active.values():
@@ -1584,6 +1589,7 @@ def _create_carry_strategy(
                 now_s=now_s,
                 respect_capacity=False,
                 skip_reasons_out=skip_reasons,
+                price_window_tracker=self.price_window_tracker,
             )
             watch_cands = evaluate_watch_candidates(
                 self.snapshot,
@@ -1673,12 +1679,24 @@ def _create_carry_strategy(
                 for k in ("predicted_rate_missing", "low_predicted_carry")
                 if skip_reasons.get(k)
             }
+            guard_skips = {
+                k: skip_reasons[k]
+                for k in (
+                    "live_rate_missing",
+                    "low_live_carry",
+                    "extreme_leg_funding",
+                    "price_range_exceeded",
+                    "price_range_warmup",
+                )
+                if skip_reasons.get(k)
+            }
             oi_suffix = f" oi_skip=({','.join(f'{k}:{v}' for k, v in oi_skips.items())})" if oi_skips else ""
             pred_suffix = f" pred_skip=({','.join(f'{k}:{v}' for k, v in pred_skips.items())})" if pred_skips else ""
             edge_cnt = skip_reasons.get("low_edge_cost_ratio", 0)
             edge_suffix = f" edge_skip={edge_cnt}" if edge_cnt else ""
+            guard_suffix = f" guard_skip=({','.join(f'{k}:{v}' for k, v in guard_skips.items())})" if guard_skips else ""
             self.log.info(
-                f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)}){oi_suffix}{pred_suffix}{edge_suffix}"
+                f"[carry] active={len(active)} strict={len(strict_cands)} watch={len(watch_cands)} sub={len(self.subs.active_instruments)} (+{len(to_sub)}/-{len(to_unsub)}){oi_suffix}{pred_suffix}{edge_suffix}{guard_suffix}"
             )
             if not self._can_trade():
                 return

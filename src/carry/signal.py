@@ -1,6 +1,7 @@
 """Signal evaluation, OKX ctVal lot alignment, 8h settlement gates, and dynamic subscriptions."""
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_DOWN
 import math
@@ -257,6 +258,237 @@ def check_entry_predicted_carry_gate(
     return None
 
 
+def _resolve_live_only_leg_rate_bps_h(leg: LegMarketInfo, *, prefer_predicted: bool = False) -> float | None:
+    """Resolve real-time or predicted rate without falling back to lagging r8."""
+    if prefer_predicted and leg.predicted_rate_bps_h is not None and math.isfinite(leg.predicted_rate_bps_h):
+        return float(leg.predicted_rate_bps_h)
+    if leg.current_rate_bps_h is not None and math.isfinite(leg.current_rate_bps_h):
+        return float(leg.current_rate_bps_h)
+    return None
+
+
+def check_entry_live_carry_gate(
+    leg_l: LegMarketInfo | None,
+    leg_s: LegMarketInfo | None,
+    policy: CarryPolicy,
+) -> str | None:
+    """Return skip reason if live carry violates min_live_carry_bps_h (or legacy exit_carry_8h_bps_h)."""
+    if policy.min_live_carry_bps_h <= Decimal("0"):
+        if (
+            leg_l is None
+            or leg_s is None
+            or leg_l.current_rate_bps_h is None
+            or leg_s.current_rate_bps_h is None
+            or not math.isfinite(leg_l.current_rate_bps_h)
+            or not math.isfinite(leg_s.current_rate_bps_h)
+        ):
+            return None
+        c_live = Decimal(str(leg_s.current_rate_bps_h)) - Decimal(str(leg_l.current_rate_bps_h))
+        if c_live < policy.exit_carry_8h_bps_h:
+            return "low_live_carry"
+        return None
+
+    if leg_l is None or leg_s is None:
+        return "live_rate_missing"
+    rate_l = _resolve_live_only_leg_rate_bps_h(leg_l, prefer_predicted=policy.prefer_predicted_funding_rate)
+    rate_s = _resolve_live_only_leg_rate_bps_h(leg_s, prefer_predicted=policy.prefer_predicted_funding_rate)
+    if rate_l is None or rate_s is None:
+        return "live_rate_missing"
+    effective_min = max(policy.min_live_carry_bps_h, policy.exit_carry_8h_bps_h)
+    c_live = Decimal(str(rate_s)) - Decimal(str(rate_l))
+    if c_live < effective_min:
+        return "low_live_carry"
+    return None
+
+
+def check_entry_extreme_leg_funding_gate(
+    leg_l: LegMarketInfo | None,
+    leg_s: LegMarketInfo | None,
+    policy: CarryPolicy,
+) -> str | None:
+    """Reject pairs where either leg carries extreme absolute funding stress (squeeze/blowup risk)."""
+    cap = policy.max_abs_leg_funding_bps_h
+    if cap <= Decimal("0"):
+        return None
+    if leg_l is None or leg_s is None:
+        return "extreme_leg_funding"
+    for leg in (leg_l, leg_s):
+        for raw in (leg.current_rate_bps_h, leg.predicted_rate_bps_h, leg.r8_bps_h):
+            if raw is None:
+                continue
+            if not math.isfinite(raw) or abs(Decimal(str(raw))) > cap:
+                return "extreme_leg_funding"
+    return None
+
+
+def _resolve_leg_mark_or_mid(leg: LegMarketInfo) -> float | None:
+    if math.isfinite(leg.mark_price) and leg.mark_price > 0.0:
+        return float(leg.mark_price)
+    mid = leg.mid
+    if math.isfinite(mid) and mid > 0.0:
+        return float(mid)
+    return None
+
+
+class MarkPriceWindowTracker:
+    """Maintains rolling slow-snapshot mark-price history per (symbol, venue) and cross-venue median."""
+
+    def __init__(self, *, window_mins: int, min_warmup_mins: int | None = None) -> None:
+        self.window_mins = max(0, int(window_mins))
+        self.window_secs = self.window_mins * 60
+        self._explicit_min_warmup_secs: int | None = (
+            None if min_warmup_mins is None else max(0, int(min_warmup_mins) * 60)
+        )
+        self._leg_samples: dict[tuple[str, str], deque[tuple[int, float]]] = {}
+        self._sym_samples: dict[str, deque[tuple[int, float]]] = {}
+        self._last_global_prune_ts: int = 0
+
+    def effective_min_warmup_secs(self, window_secs: int) -> int:
+        if window_secs <= 0:
+            return 0
+        if self._explicit_min_warmup_secs is not None:
+            return min(window_secs, self._explicit_min_warmup_secs)
+        return min(15 * 60, max(60, window_secs // 4))
+
+    @staticmethod
+    def _append_sample(dq: deque[tuple[int, float]], ts_s: int, px: float, window_secs: int) -> None:
+        if dq and ts_s < dq[-1][0]:
+            return
+        if dq and dq[-1][0] == ts_s:
+            dq[-1] = (ts_s, px)
+        else:
+            dq.append((ts_s, px))
+        cutoff = ts_s - window_secs
+        while dq and dq[0][0] < cutoff:
+            dq.popleft()
+
+    def observe_snapshot(self, snapshot: Mapping[str, Mapping[str, LegMarketInfo]], *, now_s: int) -> None:
+        """Record current slow-snapshot mark prices and periodically prune stale keys."""
+        if self.window_secs <= 0:
+            return
+        ts_s = int(now_s)
+        for sym, vmap in snapshot.items():
+            mps: list[float] = []
+            for venue, leg in vmap.items():
+                px = _resolve_leg_mark_or_mid(leg)
+                if px is None:
+                    continue
+                dq = self._leg_samples.setdefault((sym, venue), deque())
+                self._append_sample(dq, ts_s, px, self.window_secs)
+                mps.append(px)
+            if mps:
+                mps.sort()
+                n = len(mps)
+                med_px = mps[n // 2] if (n % 2 == 1) else 0.5 * (mps[n // 2 - 1] + mps[n // 2])
+                dqs = self._sym_samples.setdefault(sym, deque())
+                self._append_sample(dqs, ts_s, med_px, self.window_secs)
+
+        if self._last_global_prune_ts == 0 or (ts_s - self._last_global_prune_ts) >= 300:
+            self._last_global_prune_ts = ts_s
+            cutoff = ts_s - self.window_secs
+            for store in (self._leg_samples, self._sym_samples):
+                for key in list(store):
+                    dq = store[key]
+                    while dq and dq[0][0] < cutoff:
+                        dq.popleft()
+                    if not dq:
+                        store.pop(key, None)
+
+    @staticmethod
+    def _window_stats(
+        dq: deque[tuple[int, float]] | None,
+        *,
+        now_s: int,
+        window_secs: int,
+    ) -> tuple[float, float, int, int]:
+        if not dq or window_secs <= 0:
+            return 0.0, 0.0, 0, 0
+        ts_int = int(now_s)
+        cutoff = ts_int - int(window_secs)
+        lo = math.inf
+        hi = 0.0
+        first_t: int | None = None
+        last_t: int | None = None
+        cnt = 0
+        for t, p in dq:
+            if cutoff <= t <= ts_int and math.isfinite(p) and p > 0.0:
+                if first_t is None:
+                    first_t = t
+                last_t = t
+                if p < lo:
+                    lo = p
+                if p > hi:
+                    hi = p
+                cnt += 1
+        if cnt == 0 or first_t is None or last_t is None:
+            return 0.0, 0.0, 0, 0
+        span = (last_t - first_t) if cnt >= 2 else 0
+        return lo, hi, span, cnt
+
+    def leg_window_stats(self, symbol: str, venue: str, *, now_s: int, window_secs: int) -> tuple[float, float, int, int]:
+        return self._window_stats(self._leg_samples.get((symbol, venue)), now_s=now_s, window_secs=window_secs)
+
+    def symbol_window_stats(self, symbol: str, *, now_s: int, window_secs: int) -> tuple[float, float, int, int]:
+        return self._window_stats(self._sym_samples.get(symbol), now_s=now_s, window_secs=window_secs)
+
+
+def check_entry_price_range_gate(
+    leg_l: LegMarketInfo | None,
+    leg_s: LegMarketInfo | None,
+    policy: CarryPolicy,
+    *,
+    price_window_tracker: MarkPriceWindowTracker | None,
+    now_s: int,
+) -> str | None:
+    """Block entries with excessive pre-entry mark-price range or incomplete cold-start warmup."""
+    max_pct = policy.max_entry_price_range_pct
+    if max_pct <= Decimal("0"):
+        return None
+    window_secs = int(policy.price_range_window_mins) * 60
+    if (
+        window_secs <= 0
+        or price_window_tracker is None
+        or price_window_tracker.window_secs < window_secs
+        or leg_l is None
+        or leg_s is None
+    ):
+        return "price_range_warmup"
+
+    def _exceeds_range(lo: float, hi: float) -> bool:
+        lo_d = Decimal(str(lo))
+        hi_d = Decimal(str(hi))
+        return lo_d > Decimal("0") and (hi_d - lo_d) * Decimal("100") > max_pct * lo_d
+
+    spans: list[int] = []
+    for leg in (leg_l, leg_s):
+        px = _resolve_leg_mark_or_mid(leg)
+        if px is None:
+            return "price_range_warmup"
+        lo, hi, span, cnt = price_window_tracker.leg_window_stats(
+            leg.symbol, leg.venue, now_s=now_s, window_secs=window_secs
+        )
+        if cnt >= 1:
+            lo_eff = min(lo, px)
+            hi_eff = max(hi, px)
+            if _exceeds_range(lo_eff, hi_eff):
+                return "price_range_exceeded"
+        spans.append(span)
+
+    span_l, span_s = spans
+    min_warm = price_window_tracker.effective_min_warmup_secs(window_secs)
+    if span_l >= min_warm and span_s >= min_warm:
+        return None
+
+    sym_lo, sym_hi, sym_span, sym_cnt = price_window_tracker.symbol_window_stats(
+        leg_l.symbol, now_s=now_s, window_secs=window_secs
+    )
+    if sym_cnt >= 2 and _exceeds_range(sym_lo, sym_hi):
+        return "price_range_exceeded"
+    if max(span_l, span_s, sym_span) < min_warm:
+        return "price_range_warmup"
+    return None
+
+
 def _cex_entry_blackout_hit(leg_l: LegMarketInfo, leg_s: LegMarketInfo, policy: CarryPolicy, now_s: int) -> bool:
     """Avoid entering right before a multi-hour CEX settlement if that CEX leg is paying funding."""
     win_s = policy.cex_entry_blackout_before_settle_mins * 60
@@ -396,6 +628,7 @@ def evaluate_entry_candidates(
     respect_capacity: bool = True,
     vetoed_window_pairs_out: list[tuple[LegMarketInfo, LegMarketInfo]] | None = None,
     skip_reasons_out: dict[str, int] | None = None,
+    price_window_tracker: MarkPriceWindowTracker | None = None,
 ) -> list[EntryCandidate]:
     """Evaluate all ordered multi-venue pairs deterministically and rank by net carry score."""
     if respect_capacity:
@@ -443,14 +676,31 @@ def evaluate_entry_candidates(
                     c24 = leg_s.r24_bps_h - leg_l.r24_bps_h
                     if c8 < entry_thresh or c24 < entry_thresh:
                         continue
-                    if leg_l.current_rate_bps_h is not None and leg_s.current_rate_bps_h is not None:
-                        c_live = leg_s.current_rate_bps_h - leg_l.current_rate_bps_h
-                        if c_live < float(policy.exit_carry_8h_bps_h):
-                            continue
+                    live_err = check_entry_live_carry_gate(leg_l, leg_s, policy)
+                    if live_err is not None:
+                        if skip_reasons_out is not None:
+                            skip_reasons_out[live_err] = skip_reasons_out.get(live_err, 0) + 1
+                        continue
                     pred_err = check_entry_predicted_carry_gate(leg_l, leg_s, policy)
                     if pred_err is not None:
                         if skip_reasons_out is not None:
                             skip_reasons_out[pred_err] = skip_reasons_out.get(pred_err, 0) + 1
+                        continue
+                    extreme_fr_err = check_entry_extreme_leg_funding_gate(leg_l, leg_s, policy)
+                    if extreme_fr_err is not None:
+                        if skip_reasons_out is not None:
+                            skip_reasons_out[extreme_fr_err] = skip_reasons_out.get(extreme_fr_err, 0) + 1
+                        continue
+                    pr_err = check_entry_price_range_gate(
+                        leg_l,
+                        leg_s,
+                        policy,
+                        price_window_tracker=price_window_tracker,
+                        now_s=now_s,
+                    )
+                    if pr_err is not None:
+                        if skip_reasons_out is not None:
+                            skip_reasons_out[pr_err] = skip_reasons_out.get(pr_err, 0) + 1
                         continue
                     mid = 0.5 * (leg_l.mid + leg_s.mid)
                     basis = (leg_s.mid - leg_l.mid) / mid * 1e4
