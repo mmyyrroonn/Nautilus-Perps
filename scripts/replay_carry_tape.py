@@ -483,6 +483,7 @@ def replay_tape(
     }
 
     live_quotes: dict[str, tuple[float, float, float]] = {}
+    slow_fallback_quote_iids: set[str] = set()
     live_mids: dict[str, tuple[float, float]] = {}
     observed_spreads = ObservedSpreadCache()
     observed_ticks: dict[str, Decimal] = {}
@@ -1974,6 +1975,7 @@ def replay_tape(
                 continue
             mid = float(row.get("m") or float((Decimal(str(bid)) + Decimal(str(ask))) * Decimal("0.5")))
             live_quotes[iid] = (bid, ask, ts)
+            slow_fallback_quote_iids.discard(iid)
             observed_spreads.observe(iid, bid, ask, ts)
             qt_tick = _quote_tick_decimal(bid, ask)
             prev_tick = observed_ticks.get(iid)
@@ -1991,7 +1993,7 @@ def replay_tape(
         degenerate_dex_slow_iids = set()
         for vmap in snap.values():
             for v, leg in list(vmap.items()):
-                q = _fresh_bbo(leg.instrument_id, ts)
+                q = None if leg.instrument_id in slow_fallback_quote_iids else _fresh_bbo(leg.instrument_id, ts)
                 if q is not None:
                     vmap[v] = LegMarketInfo(**{**leg.__dict__, "bid": q[0], "ask": q[1]})
                 else:
@@ -2195,18 +2197,14 @@ def replay_tape(
             would_block_d = bool(
                 pay_leg_cr is not None and pay_leg_cr >= 8.0 and cand.net_score_bps_h < 0.25 * pay_leg_cr
             )
-            fresh_l = _fresh_bbo(cand.long_leg.instrument_id, ts)
-            fresh_s = _fresh_bbo(cand.short_leg.instrument_id, ts)
+            fresh_l = None if cand.long_leg.instrument_id in slow_fallback_quote_iids else _fresh_bbo(cand.long_leg.instrument_id, ts)
+            fresh_s = None if cand.short_leg.instrument_id in slow_fallback_quote_iids else _fresh_bbo(cand.short_leg.instrument_id, ts)
             if (fresh_l is None and cand.long_leg.instrument_id in degenerate_dex_slow_iids) or (
                 fresh_s is None and cand.short_leg.instrument_id in degenerate_dex_slow_iids
             ):
                 continue
             bbo_l = fresh_l or (cand.long_leg.bid, cand.long_leg.ask)
             bbo_s = fresh_s or (cand.short_leg.bid, cand.short_leg.ask)
-            if fresh_l is None:
-                live_quotes[cand.long_leg.instrument_id] = (bbo_l[0], bbo_l[1], ts)
-            if fresh_s is None:
-                live_quotes[cand.short_leg.instrument_id] = (bbo_s[0], bbo_s[1], ts)
             mid_entry = Decimal(str(0.5 * (cand.long_leg.mid + cand.short_leg.mid)))
             if mid_entry <= 0:
                 continue
@@ -2238,6 +2236,12 @@ def replay_tape(
                 active_positions.pop(pid, None)
                 aborted_entries += 1
                 continue
+            if fresh_l is None:
+                live_quotes[cand.long_leg.instrument_id] = (bbo_l[0], bbo_l[1], ts)
+                slow_fallback_quote_iids.add(cand.long_leg.instrument_id)
+            if fresh_s is None:
+                live_quotes[cand.short_leg.instrument_id] = (bbo_s[0], bbo_s[1], ts)
+                slow_fallback_quote_iids.add(cand.short_leg.instrument_id)
             break
 
     for c_pos, c_idx in closed_positions:

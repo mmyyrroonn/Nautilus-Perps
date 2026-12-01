@@ -1194,3 +1194,42 @@ def test_round2_fix2_hl_direction_aware_decade_and_integer_stepping(tmp_path: Pa
         )
         assert px_c == exp
         assert px_r == exp
+
+
+def test_round3_fix1_rejected_slow_quote_cannot_satisfy_fast_bbo_check(tmp_path: Path) -> None:
+    tape = tmp_path / "tape_r3_fix1"
+    tape.mkdir()
+    t0 = 1_800_050_400
+    hl_iid, okx_iid = "SOL-USD-PERP.HYPERLIQUID", "SOL-USDT-SWAP.OKX"
+    # t0: non-degenerate HL passes signal filter (mid_basis=58.8 <= 60), but maker_ioc exec_basis (62.8 > 60) aborts slice.
+    # t0+10 (< quote_stale_secs=15s): locked HL slow (100.00/100.00) with NO HL fast BBO must NOT reuse t0 cache.
+    _write_gz(
+        tape / "slow_snapshots_20270115.jsonl.gz",
+        [
+            {"ts": t0, "legs": [
+                _tape_leg("SOL", "HL", hl_iid, 1, t0 + HOUR, 0.0, 0.0, 99.95, 100.05),
+                _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 2.0, 100.58, 100.60),
+            ]},
+            {"ts": t0 + 10, "legs": [
+                _tape_leg("SOL", "HL", hl_iid, 1, t0 + HOUR, 0.0, 0.0, 100.00, 100.00),
+                _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 2.0, 100.25, 100.27),
+            ]},
+        ],
+    )
+    _write_gz(
+        tape / "fast_bbo_20270115.jsonl.gz",
+        [{"ts": t0 + 9.5, "iid": okx_iid, "b": 100.25, "a": 100.27, "m": 100.26}],
+    )
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    for prior in (D("0"), D("6.0")):
+        rep = replay_tape(
+            tape_dir=tape,
+            plan=plan,
+            policy_override=replace(plan.policy, dex_default_spread_bps=prior),
+            runtime_override=replace(plan.runtime, slow_poll_secs=10),
+            execution_mode="maker_ioc",
+        )
+        assert rep["summary"]["aborted_entries"] == 1
+        assert rep["summary"]["maker_orders_submitted"] == 0
+        assert rep["summary"]["taker_orders_submitted"] == 0
+        assert rep["summary"]["open_positions_count"] == 0
