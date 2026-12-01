@@ -1236,3 +1236,74 @@ class SubscriptionManager:
         self._subscribed.update(to_sub)
         self._subscribed.difference_update(to_unsub)
         return to_sub, to_unsub
+
+
+DEFAULT_DEX_SPREAD_CACHE_TTL_SECS = 1800
+
+
+class ObservedSpreadCache:
+    """Caches positive observed L1 spreads (bps) per instrument for slow-snapshot DEX fusion."""
+
+    def __init__(self, *, ttl_secs: float = DEFAULT_DEX_SPREAD_CACHE_TTL_SECS) -> None:
+        self.ttl_secs = max(0.0, float(ttl_secs))
+        self._entries: dict[str, tuple[float, float]] = {}
+
+    def observe(self, instrument_id: str, bid: float, ask: float, now_s: float) -> None:
+        if not (math.isfinite(bid) and math.isfinite(ask) and math.isfinite(now_s)):
+            return
+        if bid <= 0.0 or ask <= bid:
+            return
+        mid = 0.5 * (bid + ask)
+        if not math.isfinite(mid) or mid <= 0.0:
+            return
+        spread_bps = (ask - bid) / mid * 1e4
+        if not math.isfinite(spread_bps) or spread_bps <= 0.0:
+            return
+        prev = self._entries.get(instrument_id)
+        if prev is not None and float(now_s) < prev[1]:
+            return
+        self._entries[instrument_id] = (spread_bps, float(now_s))
+
+    def get_spread_bps(self, instrument_id: str, now_s: float) -> float | None:
+        entry = self._entries.get(instrument_id)
+        if entry is None or not math.isfinite(now_s) or self.ttl_secs <= 0.0:
+            return None
+        spread_bps, ts_s = entry
+        age = float(now_s) - ts_s
+        if age < -5.0 or age > self.ttl_secs:
+            return None
+        return spread_bps
+
+
+def apply_dex_spread_to_leg(
+    leg: LegMarketInfo,
+    *,
+    observed_cache: ObservedSpreadCache | None,
+    default_spread_bps: float,
+    now_s: float,
+) -> tuple[LegMarketInfo, str | None]:
+    """Synthesize conservative bid/ask for degenerate (b == a) DEX slow-snapshot legs."""
+    if default_spread_bps <= 0.0 or leg.venue not in DEX_VENUES:
+        return leg, None
+    if not (math.isfinite(leg.bid) and math.isfinite(leg.ask)) or leg.bid <= 0.0 or leg.ask <= 0.0:
+        return leg, None
+    if leg.bid != leg.ask:
+        return leg, None
+
+    obs_sp = observed_cache.get_spread_bps(leg.instrument_id, now_s) if observed_cache is not None else None
+    if obs_sp is not None and math.isfinite(obs_sp) and obs_sp > 0.0:
+        sp_bps = obs_sp
+        source = "observed"
+    else:
+        sp_bps = float(default_spread_bps)
+        source = "prior"
+
+    mid = leg.mid
+    if not math.isfinite(mid) or mid <= 0.0:
+        return leg, None
+    half = mid * (sp_bps / 20000.0)
+    syn_bid = mid - half
+    syn_ask = mid + half
+    if not (math.isfinite(syn_bid) and math.isfinite(syn_ask)) or syn_bid <= 0.0 or syn_ask <= syn_bid:
+        return leg, None
+    return LegMarketInfo(**{**leg.__dict__, "bid": syn_bid, "ask": syn_ask}), source

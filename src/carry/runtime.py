@@ -40,7 +40,9 @@ from .signal import (
     BasisHarvestDebounceTracker,
     InstrumentSpec,
     MarkPriceWindowTracker,
+    ObservedSpreadCache,
     SubscriptionManager,
+    apply_dex_spread_to_leg,
     compute_basis_harvest_net_gain_bps,
     evaluate_entry_candidates,
     evaluate_watch_candidates,
@@ -522,6 +524,7 @@ def _create_carry_strategy(
             self.live_mid_ts: dict[str, float] = {}
             self.live_quotes: dict[str, tuple[float, float]] = {}
             self.live_quote_ts: dict[str, float] = {}
+            self.observed_spreads = ObservedSpreadCache()
             self._quote_invalidated_ts: dict[str, float] = {}
             self.snapshot: dict[str, dict[str, LegMarketInfo]] = {}
             self.reconciled = mode == "paper"
@@ -832,6 +835,7 @@ def _create_carry_strategy(
             mid = float((Decimal(str(bid)) + Decimal(str(ask))) * Decimal("0.5"))
             self.live_quotes[iid] = (bid, ask)
             self.live_quote_ts[iid] = quote_ts
+            self.observed_spreads.observe(iid, bid, ask, quote_ts)
             self.live_mids[iid] = mid
             self.live_mid_ts[iid] = quote_ts
             if self.paper_gateway is not None:
@@ -892,6 +896,7 @@ def _create_carry_strategy(
         def _overlay_fresh_quotes(self, now_s: float) -> None:
             stale_s = float(self.plan.runtime.quote_stale_secs)
             self._prune_stale_quotes(now_s)
+            dex_prior = float(self.plan.policy.dex_default_spread_bps)
             for vmap in self.snapshot.values():
                 for v, leg in list(vmap.items()):
                     iid = leg.instrument_id
@@ -919,6 +924,15 @@ def _create_carry_strategy(
                             self.live_mid_ts[iid] = rest_ts
                             if self.paper_gateway is not None:
                                 self.paper_gateway.seed_quote(iid, Decimal(str(leg.bid)), Decimal(str(leg.ask)))
+                        if dex_prior > 0.0:
+                            fused_leg, _ = apply_dex_spread_to_leg(
+                                leg,
+                                observed_cache=self.observed_spreads,
+                                default_spread_bps=dex_prior,
+                                now_s=now_s,
+                            )
+                            if fused_leg is not leg:
+                                vmap[v] = fused_leg
 
         def _handle_order_event(self, event: Any) -> None:
             if not self._can_book_in_flight_orders():

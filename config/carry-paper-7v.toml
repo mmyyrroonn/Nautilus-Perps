@@ -36,6 +36,7 @@ prefer_predicted_funding_rate = true
 max_abs_leg_funding_bps_h = "15"
 max_entry_price_range_pct = "10"
 price_range_window_mins = 120
+dex_default_spread_bps = "6.0"
 
 [policy.maker_fee_bps_by_venue]
 HL = "1.5"
@@ -87,6 +88,11 @@ watch_fill_min_carry_bps_h = "0.35"
 unsubscribe_hysteresis_secs = 600
 maker_requote_secs = 15
 maker_max_attempts = 4
+regular_close_maker_requote_secs = 30
+regular_close_maker_max_attempts = 8
+maker_price_improve_ticks = 1
+basis_harvest_maker_timeout_revert = true
+maker_requote_preserve_queue = true
 hedge_ioc_slippage_bps = "15"
 max_close_cross_spread_bps = "150"
 close_vacuum_defer_max_secs = 180
