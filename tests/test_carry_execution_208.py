@@ -14,12 +14,15 @@ from src.carry.executor import CarryExecutionController, PaperVenueGateway
 from src.carry.funding_feed import HOUR, LegMarketInfo
 from src.carry.ledger import CarryLedger
 from src.carry.limits import LimitValidationError
+from src.carry.recorder import CarryRecorder
 from src.carry.runtime import _create_carry_strategy
 from src.carry.signal import (
     BasisHarvestDebounceTracker,
     InstrumentSpec,
     ObservedSpreadCache,
     apply_dex_spread_to_leg,
+    effective_price_tick,
+    evaluate_entry_candidates,
 )
 from tests.test_carry_mvp import DelayedAsyncVenueGateway, _make_leg
 from tests.test_carry_replay import _leg as _tape_leg, _write_gz
@@ -115,7 +118,7 @@ def test_issue208_config_validation_and_fingerprint_preservation(tmp_path: Path)
     assert plan_7v.policy.dex_default_spread_bps == D("6.0")
     assert plan_7v.runtime.regular_close_maker_requote_secs == 30
     assert plan_7v.runtime.regular_close_maker_max_attempts == 8
-    assert plan_7v.runtime.maker_price_improve_ticks == 1
+    assert plan_7v.runtime.maker_price_improve_ticks == 0
     assert plan_7v.runtime.basis_harvest_maker_timeout_revert is True
     assert plan_7v.runtime.maker_requote_preserve_queue is True
 
@@ -545,11 +548,17 @@ def test_replay_208_features_sensitivity_and_cli(tmp_path: Path) -> None:
         tape_dir / "slow_snapshots_20270115.jsonl.gz",
         [
             {"ts": t0, "legs": [
-                # Degenerate DEX b == a = 100.0
+                # Degenerate DEX b == a = 100.0 without fast BBO -> fused with prior, skipped by Fix #2.
                 _tape_leg("SOL", "HL", hl_iid, 1, t0 + HOUR, 0.0, 0.0, 100.0, 100.0),
                 _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 2.0, 100.14, 100.16),
             ]},
-            {"ts": t0 + 120, "legs": [
+            {"ts": t0 + 60, "legs": [
+                # Slow at t0+60 after quote_stale_secs -> fused with observed spread, still skipped by Fix #2.
+                _tape_leg("SOL", "HL", hl_iid, 1, t0 + HOUR, 0.0, 0.0, 100.0, 100.0),
+                _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 2.0, 100.14, 100.16),
+            ]},
+            {"ts": t0 + 65, "legs": [
+                # Real fresh fast BBOs exist at t0+65 -> opens cleanly.
                 _tape_leg("SOL", "HL", hl_iid, 1, t0 + HOUR, 0.0, 0.0, 100.0, 100.0),
                 _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 2.0, 100.14, 100.16),
             ]},
@@ -559,21 +568,21 @@ def test_replay_208_features_sensitivity_and_cli(tmp_path: Path) -> None:
             ]},
         ],
     )
-    # Fast BBO ticks: HL touches 99.98 briefly at t0+2 (resting 2s), crosses deeply at t0+10, then converges at t0+241.
+    # Fast BBO ticks: populate observed_spreads at t0+0.6, then fresh BBOs before t0+65 open & t0+240 harvest.
     _write_gz(
         tape_dir / "fast_bbo_20270115.jsonl.gz",
         [
             {"ts": t0 + 0.5, "iid": okx_iid, "b": 100.14, "a": 100.16, "m": 100.15},
             {"ts": t0 + 0.6, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
-            {"ts": t0 + 2.0, "iid": hl_iid, "b": 99.97, "a": 99.98, "m": 99.975},  # touch at 99.98
-            {"ts": t0 + 10.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},  # >2bps cross
-            {"ts": t0 + 18.0, "iid": okx_iid, "b": 100.14, "a": 100.16, "m": 100.15},
-            {"ts": t0 + 19.0, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
-            {"ts": t0 + 26.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
-            {"ts": t0 + 120.5, "iid": okx_iid, "b": 100.14, "a": 100.16, "m": 100.15},
-            # At t0 + 241, fresh converged quotes trigger basis_harvest (maker sell at 100.24)
-            {"ts": t0 + 240.5, "iid": okx_iid, "b": 100.00, "a": 100.02, "m": 100.01},
-            {"ts": t0 + 240.6, "iid": hl_iid, "b": 100.20, "a": 100.24, "m": 100.22},
+            {"ts": t0 + 61.0, "iid": okx_iid, "b": 100.14, "a": 100.16, "m": 100.15},
+            {"ts": t0 + 61.1, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+            {"ts": t0 + 67.0, "iid": hl_iid, "b": 99.97, "a": 99.98, "m": 99.975},  # touch at 99.98 after 2s rest
+            {"ts": t0 + 75.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},  # >2bps cross
+            {"ts": t0 + 82.0, "iid": okx_iid, "b": 100.14, "a": 100.16, "m": 100.15},
+            {"ts": t0 + 83.0, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+            {"ts": t0 + 91.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+            {"ts": t0 + 239.0, "iid": okx_iid, "b": 100.00, "a": 100.02, "m": 100.01},
+            {"ts": t0 + 239.1, "iid": hl_iid, "b": 100.20, "a": 100.24, "m": 100.22},
             {"ts": t0 + 241.5, "iid": okx_iid, "b": 100.00, "a": 100.02, "m": 100.01},
             {"ts": t0 + 241.6, "iid": hl_iid, "b": 100.20, "a": 100.24, "m": 100.22},
             {"ts": t0 + 252.0, "iid": okx_iid, "b": 100.00, "a": 100.02, "m": 100.01},
@@ -691,3 +700,411 @@ def test_replay_208_features_sensitivity_and_cli(tmp_path: Path) -> None:
     cli_rep = json.loads(out_json.read_text(encoding="utf-8"))
     assert cli_rep["policy"]["dex_default_spread_bps"] == "6.0"
     assert cli_rep["diagnostics"]["dex_spread_prior_fused"] >= 1
+
+
+def test_round1_fix1_no_phantom_fill_on_improved_unchanged_bbo(tmp_path: Path) -> None:
+    # PaperVenueGateway must NOT fill an inside-spread improved order on identical unchanged BBO.
+    gw = PaperVenueGateway(fill_maker_immediately=False, use_realistic_bbo=True)
+    spec = InstrumentSpec("SOL-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.1"), price_increment=D("0.01"))
+    gw.register_spec(spec, D("100.05"))
+    gw.update_quote(spec.instrument_id, D("100.00"), D("100.10"))
+
+    # Improved BUY at 100.01 (> submit bid 100.00)
+    gw.submit_limit(
+        client_order_id="mk-buy-1", venue="HL", instrument_id=spec.instrument_id,
+        side="BUY", qty_contracts=D("1"), price=D("100.01"), post_only=True, ioc=False, reduce_only=False,
+    )
+    assert gw.update_quote(spec.instrument_id, D("100.00"), D("100.10")) == []
+    assert gw.update_quote(spec.instrument_id, D("100.01"), D("100.10")) == []
+    # Now that bid touched 100.01, dropping back < 100.01 fills.
+    assert gw.update_quote(spec.instrument_id, D("100.00"), D("100.10")) == ["mk-buy-1"]
+
+    # Sweeping below submit bid fills immediately even without touching 100.01 first.
+    gw.update_quote(spec.instrument_id, D("100.00"), D("100.10"))
+    gw.submit_limit(
+        client_order_id="mk-buy-2", venue="HL", instrument_id=spec.instrument_id,
+        side="BUY", qty_contracts=D("1"), price=D("100.01"), post_only=True, ioc=False, reduce_only=False,
+    )
+    assert gw.update_quote(spec.instrument_id, D("99.99"), D("100.09")) == ["mk-buy-2"]
+
+    # Same invariant for improved SELL at 100.09 (< submit ask 100.10).
+    gw.update_quote(spec.instrument_id, D("100.00"), D("100.10"))
+    gw.submit_limit(
+        client_order_id="mk-sell-1", venue="HL", instrument_id=spec.instrument_id,
+        side="SELL", qty_contracts=D("1"), price=D("100.09"), post_only=True, ioc=False, reduce_only=False,
+    )
+    assert gw.update_quote(spec.instrument_id, D("100.00"), D("100.10")) == []
+    assert gw.update_quote(spec.instrument_id, D("100.00"), D("100.09")) == []
+    assert gw.update_quote(spec.instrument_id, D("100.00"), D("100.10")) == ["mk-sell-1"]
+
+    # Replay must also NOT fill improved BUY (100.01) on repeated identical (100.00, 100.10) quotes.
+    tape = tmp_path / "tape_fix1"
+    tape.mkdir()
+    t0 = 1_800_050_400
+    hl_iid, okx_iid = "SOL-USD-PERP.HYPERLIQUID", "SOL-USDT-SWAP.OKX"
+    _write_gz(
+        tape / "slow_snapshots_20270115.jsonl.gz",
+        [{"ts": t0, "legs": [
+            _tape_leg("SOL", "HL", hl_iid, 1, t0 + HOUR, 0.0, 0.0, 100.00, 100.10),
+            _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 2.0, 100.20, 100.22),
+        ]}],
+    )
+    _write_gz(
+        tape / "fast_bbo_20270115.jsonl.gz",
+        [
+            {"ts": t0 - 1.0, "iid": okx_iid, "b": 100.20, "a": 100.22, "m": 100.21},
+            {"ts": t0 - 0.9, "iid": hl_iid, "b": 100.00, "a": 100.10, "m": 100.05},
+            {"ts": t0 + 1.0, "iid": hl_iid, "b": 100.00, "a": 100.10, "m": 100.05},
+            {"ts": t0 + 2.0, "iid": hl_iid, "b": 100.00, "a": 100.10, "m": 100.05},
+        ],
+    )
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    rep = replay_tape(
+        tape_dir=tape,
+        plan=plan,
+        policy_override=replace(plan.policy, taker_fast_entry_basis_bps=D("50")),
+        risk_override=replace(plan.risk, slice_usd=D("100")),
+        runtime_override=replace(plan.runtime, maker_price_improve_ticks=1),
+    )
+    assert rep["summary"]["maker_open_submitted"] == 1
+    assert rep["summary"]["maker_open_filled"] == 0
+
+
+def test_round1_fix2_replay_skips_synthetic_dex_open_without_fresh_bbo(tmp_path: Path) -> None:
+    tape = tmp_path / "tape_fix2"
+    tape.mkdir()
+    t0 = 1_800_050_400
+    hl_iid, okx_iid = "SOL-USD-PERP.HYPERLIQUID", "SOL-USDT-SWAP.OKX"
+    _write_gz(
+        tape / "slow_snapshots_20270115.jsonl.gz",
+        [{"ts": t0, "legs": [
+            _tape_leg("SOL", "HL", hl_iid, 1, t0 + HOUR, 0.0, 0.0, 100.0, 100.0),
+            _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 2.0, 100.14, 100.16),
+        ]}],
+    )
+    # Only OKX fast BBO exists; HL only has slow b == a fused via prior.
+    _write_gz(
+        tape / "fast_bbo_20270115.jsonl.gz",
+        [{"ts": t0 - 1.0, "iid": okx_iid, "b": 100.14, "a": 100.16, "m": 100.15}],
+    )
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    rep = replay_tape(
+        tape_dir=tape,
+        plan=plan,
+        policy_override=replace(plan.policy, dex_default_spread_bps=D("6.0")),
+    )
+    assert rep["diagnostics"]["dex_spread_prior_fused"] >= 1
+    assert rep["summary"]["maker_open_submitted"] == 0
+    assert rep["summary"]["open_positions_count"] == 0
+
+
+def test_round1_fix3_queue_preservation_enforces_refreshed_oi_gates(tmp_path: Path) -> None:
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    rt = replace(plan.runtime, maker_requote_secs=15, maker_max_attempts=3, maker_requote_preserve_queue=True)
+    led = CarryLedger(tmp_path / "fix3.sqlite3", plan.fingerprint(), ledger_domain="paper")
+    gw = PaperVenueGateway(fill_maker_immediately=False, use_realistic_bbo=True)
+    spec_l = InstrumentSpec("SOL-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.1"), price_increment=D("0.01"))
+    spec_s = InstrumentSpec("SOL-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), price_increment=D("0.01"))
+    for sp in (spec_l, spec_s):
+        gw.register_spec(sp, D("100"))
+    quotes = {spec_l.instrument_id: (99.99, 100.01), spec_s.instrument_id: (100.14, 100.16)}
+    mids = {spec_l.instrument_id: 100.00, spec_s.instrument_id: 100.15}
+    gw.update_quote(spec_l.instrument_id, D("99.99"), D("100.01"))
+    gw.update_quote(spec_s.instrument_id, D("100.14"), D("100.16"))
+
+    t0 = 1_800_000_000
+    ctrl = CarryExecutionController(ledger=led, gateway=gw, risk=plan.risk, runtime=rt, policy=plan.policy)
+    led.create_position(
+        position_id="OI-PRES", symbol="SOL", long_venue="HL", short_venue="OKX",
+        iid_long=spec_l.instrument_id, iid_short=spec_s.instrument_id,
+        opened_ts=t0, entry_l=100.00, entry_s=100.15, entry_basis_bps=15.0, target_base_qty=D("0.5"),
+    )
+    snap_ok = {
+        "SOL": {
+            "HL": replace(_make_leg("HL", "SOL", bid=99.99, ask=100.01), at_oi_cap=False),
+            "OKX": replace(_make_leg("OKX", "SOL", bid=100.14, ask=100.16), at_oi_cap=False),
+        }
+    }
+    ctrl.set_latest_snapshot(snap_ok)
+    ok, _ = ctrl._submit_next_slice(
+        position_id="OI-PRES", is_opening=True, spec_l=spec_l, spec_s=spec_s,
+        leg_l_bid=D("99.99"), leg_l_ask=D("100.01"), leg_l_mid=D("100.00"),
+        leg_s_bid=D("100.14"), leg_s_ask=D("100.16"), leg_s_mid=D("100.15"),
+        remaining_base=D("0.5"), sp_l=2.0, sp_s=2.0, now_s=t0,
+    )
+    assert ok is True
+    coid = next(iter(ctrl._active_makers))
+
+    snap_cap = {
+        "SOL": {
+            "HL": replace(_make_leg("HL", "SOL", bid=99.99, ask=100.01), at_oi_cap=True),
+            "OKX": replace(_make_leg("OKX", "SOL", bid=100.14, ask=100.16), at_oi_cap=False),
+        }
+    }
+    assert ctrl.poll_active_orders(live_mids=mids, now_s=t0 + 15, live_quotes=quotes, snapshot=snap_cap) == [coid]
+
+
+def test_round1_fix4_improve_ticks_fallback_checks_entry_min_edge_cost_ratio(tmp_path: Path) -> None:
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    pol = replace(
+        plan.policy,
+        min_hold_h=6,
+        min_entry_basis_bps=D("10"),
+        min_exec_basis_bps=D("10"),
+        taker_fast_entry_basis_bps=D("0"),
+        entry_min_edge_cost_ratio=D("1.25"),
+    )
+    rt = replace(plan.runtime, maker_price_improve_ticks=1)
+    led = CarryLedger(tmp_path / "fix4.sqlite3", plan.fingerprint(), ledger_domain="paper")
+    gw = PaperVenueGateway(fill_maker_immediately=False, use_realistic_bbo=True)
+    spec_l = InstrumentSpec("SOL-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.1"), price_increment=D("0.01"))
+    spec_s = InstrumentSpec("SOL-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), price_increment=D("0.01"))
+    for sp in (spec_l, spec_s):
+        gw.register_spec(sp, D("100"))
+    gw.update_quote(spec_l.instrument_id, D("99.98"), D("100.01"))
+    gw.update_quote(spec_s.instrument_id, D("100.125"), D("100.145"))
+    t0 = 1_800_000_000
+
+    snap = {
+        "SOL": {
+            "HL": replace(_make_leg("HL", "SOL", interval_h=1, next_settle_ts=t0 + HOUR, r8=0.0, r24=0.0, cur_rate=0.0, bid=99.98, ask=100.01, prev_1h=100.0), fetched_ts=t0),
+            "OKX": replace(_make_leg("OKX", "SOL", interval_h=8, next_settle_ts=t0 + 6 * HOUR, r8=2.0, r24=2.0, cur_rate=2.0, bid=100.125, ask=100.145, prev_1h=100.135), fetched_ts=t0),
+        }
+    }
+    cands = evaluate_entry_candidates(
+        snap, open_symbols=set(), venue_notional_used={}, excluded_symbols=set(),
+        policy=pol, risk=plan.risk, now_s=t0,
+    )
+    assert len(cands) == 1
+    ctrl = CarryExecutionController(ledger=led, gateway=gw, risk=plan.risk, runtime=rt, policy=pol)
+    pid, err = ctrl.start_entry(cands[0], specs={spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}, now_s=t0)
+    assert err is None and pid is not None
+    # At 1 tick (99.99): exec_basis=13.49 >= 10, but edge/cost ratio = 25.49/21.0 = 1.214 < 1.25 -> falls back to 99.98!
+    assert next(iter(ctrl._active_makers.values())).limit_price == D("99.98")
+
+    # Replay path enforces the same fallback.
+    tape = tmp_path / "tape_fix4"
+    tape.mkdir()
+    hl_iid, okx_iid = spec_l.instrument_id, spec_s.instrument_id
+    _write_gz(
+        tape / "slow_snapshots_20270115.jsonl.gz",
+        [{"ts": t0, "legs": [
+            _tape_leg("SOL", "HL", hl_iid, 1, t0 + HOUR, 0.0, 0.0, 99.98, 100.01),
+            _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 6 * HOUR, 2.0, 2.0, 100.125, 100.145),
+        ]}],
+    )
+    _write_gz(
+        tape / "fast_bbo_20270115.jsonl.gz",
+        [
+            {"ts": t0 - 1.0, "iid": hl_iid, "b": 99.98, "a": 100.01, "m": 99.995},
+            {"ts": t0 - 0.9, "iid": okx_iid, "b": 100.125, "a": 100.145, "m": 100.135},
+            # Touch 99.98 only -> if improved to 99.99 it would have filled at ask=99.99; fallback to 99.98 stays OPEN!
+            {"ts": t0 + 1.0, "iid": hl_iid, "b": 99.98, "a": 99.99, "m": 99.985},
+        ],
+    )
+    rep = replay_tape(tape_dir=tape, plan=plan, policy_override=pol, runtime_override=rt)
+    assert rep["summary"]["maker_open_submitted"] == 1
+    assert rep["summary"]["maker_open_filled"] == 0
+
+
+def test_round1_fix5_hl_5sigfig_tick_grid_and_replay_observed_ticks(tmp_path: Path) -> None:
+    assert effective_price_tick("HL", D("0.01"), D("3000.5")) == D("0.1")
+    assert effective_price_tick("OKX", D("0.01"), D("3000.5")) == D("0.01")
+
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    led = CarryLedger(tmp_path / "fix5.sqlite3", plan.fingerprint(), ledger_domain="paper")
+    gw = PaperVenueGateway(fill_maker_immediately=False, use_realistic_bbo=True)
+    ctrl = CarryExecutionController(ledger=led, gateway=gw, risk=plan.risk, runtime=replace(plan.runtime, maker_price_improve_ticks=1), policy=plan.policy)
+    spec_hl = InstrumentSpec("ETH-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.01"), price_increment=D("0.01"))
+    # Around 3000 on HL, effective step is 0.1 (5 sig figs), not 0.01.
+    assert ctrl._anchored_maker_price(
+        hedge_mid=D("3005.0"), maker_bid=D("3000.0"), maker_ask=D("3001.0"),
+        side="BUY", spec_maker=spec_hl, is_opening=True, improve_ticks=1,
+    ) == D("3000.1")
+    # 0.1-wide HL book at 3000.0 / 3000.1 cannot step in without violating 5 sig figs -> stays 3000.0.
+    assert ctrl._anchored_maker_price(
+        hedge_mid=D("3005.0"), maker_bid=D("3000.0"), maker_ask=D("3000.1"),
+        side="BUY", spec_maker=spec_hl, is_opening=True, improve_ticks=1,
+    ) == D("3000.0")
+
+    # Replay tracks finest observed tick per iid (so 100.01 history prevents jumping to 100.1 on round 100.0/100.1 quote).
+    tape = tmp_path / "tape_fix5"
+    tape.mkdir()
+    t0 = 1_800_050_400
+    hl_iid, okx_iid = "SOL-USD-PERP.HYPERLIQUID", "SOL-USDT-SWAP.OKX"
+    _write_gz(
+        tape / "slow_snapshots_20270115.jsonl.gz",
+        [{"ts": t0, "legs": [
+            _tape_leg("SOL", "HL", hl_iid, 1, t0 + HOUR, 0.0, 0.0, 100.0, 100.1),
+            _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 2.0, 100.19, 100.21),
+        ]}],
+    )
+    _write_gz(
+        tape / "fast_bbo_20270115.jsonl.gz",
+        [
+            {"ts": t0 - 2.0, "iid": hl_iid, "b": 99.99, "a": 100.09, "m": 100.04},  # teaches 0.01 tick
+            {"ts": t0 - 1.0, "iid": okx_iid, "b": 100.19, "a": 100.21, "m": 100.20},
+            {"ts": t0 - 0.5, "iid": hl_iid, "b": 100.0, "a": 100.1, "m": 100.05},  # trailing zeros
+            # Drops ask to 100.01: fills ONLY if limit was 100.01 (not 100.10).
+            {"ts": t0 + 1.0, "iid": hl_iid, "b": 100.00, "a": 100.01, "m": 100.005},
+        ],
+    )
+    rep = replay_tape(
+        tape_dir=tape,
+        plan=plan,
+        policy_override=replace(plan.policy, taker_fast_entry_basis_bps=D("50")),
+        risk_override=replace(plan.risk, slice_usd=D("100")),
+        runtime_override=replace(plan.runtime, maker_price_improve_ticks=1),
+    )
+    assert rep["summary"]["maker_open_submitted"] == 1
+    assert rep["summary"]["maker_open_filled"] == 1
+
+
+def test_round1_fix6_runtime_recorder_preserves_raw_dex_legs(tmp_path: Path) -> None:
+    base_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    plan = replace(base_plan, state_path=tmp_path / "rt_rec.sqlite3", policy=replace(base_plan.policy, dex_default_spread_bps=D("6.0")))
+    led = CarryLedger(plan.state_path, plan.fingerprint(), ledger_domain="paper")
+    rec_dir = tmp_path / "rec"
+    recorder = CarryRecorder(rec_dir)
+    captured: list[LegMarketInfo] = []
+    orig_rec = recorder.record_slow_snapshot
+
+    def _capture(*, ts_s: int, snapshot: dict, candidates: list, active_count: int, subscribed_count: int) -> bool:
+        captured.append(snapshot["SOL"]["HL"])
+        return orig_rec(
+            ts_s=ts_s, snapshot=snapshot, candidates=candidates,
+            active_count=active_count, subscribed_count=subscribed_count,
+        )
+
+    recorder.record_slow_snapshot = _capture  # type: ignore[method-assign]
+    strat = _create_carry_strategy(plan, led, mode="paper", recorder=recorder)
+    strat._specs_from_cache = lambda: {}  # type: ignore[method-assign]
+    t0 = 1_800_000_000
+    # Use a fixed poll_ts within freshness window via monkeypatch? Set fetched_ts=0 & poll_ts_s=None to use time.time().
+    degen_hl = replace(_make_leg("HL", "SOL", bid=100.0, ask=100.0, r8=0.0, r24=0.0), fetched_ts=0)
+    okx_leg = replace(_make_leg("OKX", "SOL", bid=100.14, ask=100.16, r8=2.0, r24=2.0), fetched_ts=0)
+    strat._apply_slow_snapshot({"SOL": {"HL": degen_hl, "OKX": okx_leg}}, poll_ts_s=None)
+    recorder.close()
+
+    assert strat.snapshot["SOL"]["HL"].spread_bps == pytest.approx(6.0, rel=1e-6)
+    assert len(captured) == 1
+    assert captured[0].bid == 100.0 and captured[0].ask == 100.0
+
+
+def test_round1_fix7_queue_preservation_recomputes_maker_venue(tmp_path: Path) -> None:
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    rt = replace(plan.runtime, maker_requote_secs=15, maker_max_attempts=3, maker_requote_preserve_queue=True)
+    led = CarryLedger(tmp_path / "fix7.sqlite3", plan.fingerprint(), ledger_domain="paper")
+    gw = PaperVenueGateway(fill_maker_immediately=False, use_realistic_bbo=True)
+    spec_l = InstrumentSpec("SOLUSDT-LINEAR.BYBIT", "BYBIT", size_increment=D("0.1"), price_increment=D("0.01"))
+    spec_s = InstrumentSpec("SOL-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), price_increment=D("0.01"))
+    for sp in (spec_l, spec_s):
+        gw.register_spec(sp, D("100"))
+    # Initially OKX has wider spread (10 bps) vs BYBIT (2 bps) -> OKX is chosen as Maker SELL at 100.20.
+    quotes_init = {spec_l.instrument_id: (99.99, 100.01), spec_s.instrument_id: (100.10, 100.20)}
+    mids = {spec_l.instrument_id: 100.00, spec_s.instrument_id: 100.15}
+    gw.update_quote(spec_l.instrument_id, D("99.99"), D("100.01"))
+    gw.update_quote(spec_s.instrument_id, D("100.10"), D("100.20"))
+
+    t0 = 1_800_000_000
+    ctrl = CarryExecutionController(ledger=led, gateway=gw, risk=plan.risk, runtime=rt, policy=plan.policy)
+    led.create_position(
+        position_id="VENUE-FLIP", symbol="SOL", long_venue="BYBIT", short_venue="OKX",
+        iid_long=spec_l.instrument_id, iid_short=spec_s.instrument_id,
+        opened_ts=t0, entry_l=100.00, entry_s=100.15, entry_basis_bps=15.0, target_base_qty=D("0.5"),
+    )
+    ok, _ = ctrl._submit_next_slice(
+        position_id="VENUE-FLIP", is_opening=True, spec_l=spec_l, spec_s=spec_s,
+        leg_l_bid=D("99.99"), leg_l_ask=D("100.01"), leg_l_mid=D("100.00"),
+        leg_s_bid=D("100.10"), leg_s_ask=D("100.20"), leg_s_mid=D("100.15"),
+        remaining_base=D("0.5"), sp_l=2.0, sp_s=10.0, now_s=t0,
+    )
+    assert ok is True
+    coid = next(iter(ctrl._active_makers))
+    assert ctrl._active_makers[coid].maker_venue == "OKX"
+
+    # Now BYBIT spread widens (99.90 / 100.10 = 20 bps > OKX 10 bps) while OKX quotes stay identical -> must cancel!
+    quotes_flipped = {spec_l.instrument_id: (99.90, 100.10), spec_s.instrument_id: (100.10, 100.20)}
+    assert ctrl.poll_active_orders(live_mids=mids, now_s=t0 + 15, live_quotes=quotes_flipped) == [coid]
+
+
+def test_round1_fix8_replay_fee_breakdown_reconciles_with_closed_trades(tmp_path: Path) -> None:
+    tape = tmp_path / "tape_fix8"
+    tape.mkdir()
+    t0 = 1_800_050_400
+    hl_iid, okx_iid = "SOL-USD-PERP.HYPERLIQUID", "SOL-USDT-SWAP.OKX"
+    _write_gz(
+        tape / "slow_snapshots_20270115.jsonl.gz",
+        [{"ts": t0, "legs": [
+            _tape_leg("SOL", "HL", hl_iid, 1, t0 + HOUR, 0.0, 0.0, 99.98, 100.02),
+            _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 2.0, 100.14, 100.16),
+        ]}],
+    )
+    _write_gz(
+        tape / "fast_bbo_20270115.jsonl.gz",
+        [
+            {"ts": t0 - 1.0, "iid": okx_iid, "b": 100.14, "a": 100.16, "m": 100.15},
+            {"ts": t0 - 0.9, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+            # Cross open maker so open position incurs maker + taker fees, but never closes before EOF.
+            {"ts": t0 + 1.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+        ],
+    )
+    plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
+    rep = replay_tape(tape_dir=tape, plan=plan)
+    s = rep["summary"]
+    assert s["total_trades"] == 0
+    assert s["open_positions_count"] == 1
+    assert s["fee_usd"] == "0.0000"
+    assert s["maker_fee_usd"] == "0.0000"
+    assert s["taker_fee_usd"] == "0.0000"
+    assert s["taker_fee_share"] == 0.0
+    assert D(s["all_fills_maker_fee_usd"]) > D("0")
+    assert D(s["all_fills_taker_fee_usd"]) > D("0")
+    assert s["all_fills_taker_fee_share"] > 0.0
+
+    # Mixed closed trade + unclosed trade: summary maker/taker fees match closed fee_usd only.
+    tape_mix = tmp_path / "tape_fix8_mix"
+    tape_mix.mkdir()
+    _write_gz(
+        tape_mix / "slow_snapshots_20270115.jsonl.gz",
+        [
+            {"ts": t0, "legs": [
+                _tape_leg("SOL", "HL", hl_iid, 1, t0 + HOUR, 0.0, 0.0, 99.98, 100.02),
+                _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 2 * HOUR, 2.0, 2.0, 100.14, 100.16),
+            ]},
+            {"ts": t0 + 3700, "legs": [
+                _tape_leg("SOL", "HL", hl_iid, 1, t0 + 2 * HOUR, 0.0, 0.0, 100.20, 100.24),
+                _tape_leg("SOL", "OKX", okx_iid, 8, t0 + 4 * HOUR, 0.0, 0.0, 100.00, 100.02),
+            ]},
+            {"ts": t0 + 3800, "legs": [
+                _tape_leg("ETH", "HL", "ETH-USD-PERP.HYPERLIQUID", 1, t0 + 2 * HOUR, 0.0, 0.0, 99.98, 100.02),
+                _tape_leg("ETH", "OKX", "ETH-USDT-SWAP.OKX", 8, t0 + 4 * HOUR, 2.0, 2.0, 100.14, 100.16),
+            ]},
+        ],
+    )
+    eth_hl, eth_okx = "ETH-USD-PERP.HYPERLIQUID", "ETH-USDT-SWAP.OKX"
+    _write_gz(
+        tape_mix / "fast_bbo_20270115.jsonl.gz",
+        [
+            {"ts": t0 - 1.0, "iid": okx_iid, "b": 100.14, "a": 100.16, "m": 100.15},
+            {"ts": t0 - 0.9, "iid": hl_iid, "b": 99.98, "a": 100.02, "m": 100.00},
+            {"ts": t0 + 1.0, "iid": hl_iid, "b": 99.94, "a": 99.96, "m": 99.95},
+            {"ts": t0 + 3699.0, "iid": okx_iid, "b": 100.00, "a": 100.02, "m": 100.01},
+            {"ts": t0 + 3699.1, "iid": hl_iid, "b": 100.20, "a": 100.24, "m": 100.22},
+            {"ts": t0 + 3701.0, "iid": hl_iid, "b": 100.25, "a": 100.27, "m": 100.26},
+            {"ts": t0 + 3799.0, "iid": eth_hl, "b": 99.98, "a": 100.02, "m": 100.00},
+            {"ts": t0 + 3799.1, "iid": eth_okx, "b": 100.14, "a": 100.16, "m": 100.15},
+            {"ts": t0 + 3801.0, "iid": eth_hl, "b": 99.94, "a": 99.96, "m": 99.95},
+        ],
+    )
+    rep_mix = replay_tape(
+        tape_dir=tape_mix,
+        plan=plan,
+        policy_override=replace(plan.policy, min_hold_h=1, basis_harvest_min_net_bps=D("0")),
+        risk_override=replace(plan.risk, slice_usd=D("120")),
+    )
+    sm = rep_mix["summary"]
+    assert sm["total_trades"] == 1
+    assert sm["open_positions_count"] == 1
+    assert abs((D(sm["maker_fee_usd"]) + D(sm["taker_fee_usd"])) - D(sm["fee_usd"])) <= D("0.0002")
+    assert (D(sm["all_fills_maker_fee_usd"]) + D(sm["all_fills_taker_fee_usd"])) > D(sm["fee_usd"])

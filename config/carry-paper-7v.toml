@@ -90,7 +90,6 @@ maker_requote_secs = 15
 maker_max_attempts = 4
 regular_close_maker_requote_secs = 30
 regular_close_maker_max_attempts = 8
-maker_price_improve_ticks = 1
 basis_harvest_maker_timeout_revert = true
 maker_requote_preserve_queue = true
 hedge_ioc_slippage_bps = "15"

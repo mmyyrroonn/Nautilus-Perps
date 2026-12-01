@@ -17,6 +17,9 @@ from .signal import (
     align_leg_quantities,
     check_entry_oi_gates,
     compute_basis_harvest_net_gain_bps,
+    compute_entry_edge_cost_ratio_parts,
+    effective_price_tick,
+    estimate_first_settle_entry_tax_bps,
     should_exit_basis_harvest,
 )
 
@@ -120,7 +123,17 @@ class PaperVenueGateway:
             ):
                 continue
             px = rec["price"]
-            crossed = (ask <= px or bid < px) if rec.get("side") == "BUY" else (bid >= px or ask > px)
+            ref_px = rec.get("ref_bbo_px", px)
+            if rec.get("side") == "BUY":
+                if bid >= px:
+                    ref_px = px
+                    rec["ref_bbo_px"] = px
+                crossed = ask <= px or bid < ref_px
+            else:
+                if ask <= px:
+                    ref_px = px
+                    rec["ref_bbo_px"] = px
+                crossed = bid >= px or ask > ref_px
             if crossed:
                 rec["filled_base_qty"] = rec["base_qty"]
                 rec["status"] = "FILLED"
@@ -197,10 +210,16 @@ class PaperVenueGateway:
             }
             return OrderAck(client_order_id, vid, status, filled, price)
 
+        quote = None if instrument_id in self._evicted_quotes else self.quotes.get(instrument_id)
+        if quote is not None:
+            q_bid, q_ask = quote
+            ref_bbo_px = min(price, q_bid) if side == "BUY" else max(price, q_ask)
+        else:
+            ref_bbo_px = price
         self.orders[client_order_id] = {
             "venue_order_id": vid, "instrument_id": instrument_id, "side": side, "post_only": post_only,
             "base_qty": base_qty, "filled_base_qty": Decimal("0"), "price": price,
-            "avg_fill_price": None, "status": "OPEN",
+            "avg_fill_price": None, "status": "OPEN", "ref_bbo_px": ref_bbo_px,
         }
         return OrderAck(client_order_id, vid, "OPEN", Decimal("0"), None)
 
@@ -255,6 +274,7 @@ _OPENING_SLICE_GATE_ERRORS = frozenset(
     {
         "exec_basis_below_min",
         "exec_basis_above_max",
+        "low_edge_cost_ratio",
         "entry_basis_below_min",
         "entry_basis_above_max",
         "spread_too_wide",
@@ -419,11 +439,18 @@ class CarryExecutionController:
         self._active_emergency_closes: dict[str, ActiveEmergencyClose] = {}
         self._slice_attempts: dict[str, int] = {}
         self._close_vacuum_defer_started: dict[str, int | None] = {}
+        self._latest_snapshot: Mapping[str, Mapping[str, LegMarketInfo]] | None = None
+        self._opening_entry_metrics: dict[str, tuple[float, float]] = {}
         self._stopping: bool = False
 
     @property
     def is_stopping(self) -> bool:
         return self._stopping
+
+    def set_latest_snapshot(self, snapshot: Mapping[str, Mapping[str, LegMarketInfo]] | None) -> None:
+        """Cache latest slow snapshot for queue-preservation OI and entry-metric checks."""
+        if snapshot is not None:
+            self._latest_snapshot = snapshot
 
     @staticmethod
     def _exec_basis_bps(long_px: Decimal, short_px: Decimal) -> Decimal:
@@ -497,8 +524,8 @@ class CarryExecutionController:
         improve_ticks: int = 0,
     ) -> Decimal:
         """Price Maker order strictly passively inside maker BBO, with optional tick improvement."""
-        tick = spec_maker.price_increment
         if improve_ticks <= 0:
+            tick = spec_maker.price_increment
             if side == "BUY":
                 raw = min(hedge_mid, maker_ask - tick)
                 raw = min(raw, maker_bid)
@@ -507,16 +534,51 @@ class CarryExecutionController:
                 raw = max(raw, maker_ask)
             return max(tick, spec_maker.round_price(raw))
 
+        tick = effective_price_tick(spec_maker.venue, spec_maker.price_increment, max(maker_bid, maker_ask))
         step = Decimal(improve_ticks) * tick
         if side == "BUY":
             step_px = min(maker_bid + step, maker_ask - tick) if (maker_ask - maker_bid) > tick else maker_bid
             raw = min(hedge_mid, maker_ask - tick, step_px) if is_opening else min(maker_ask - tick, step_px)
-            return max(tick, spec_maker.round_price(raw))
+            steps = (raw / tick).to_integral_value(rounding=ROUND_DOWN)
+            return max(tick, steps * tick)
 
         step_px = max(maker_ask - step, maker_bid + tick) if (maker_ask - maker_bid) > tick else maker_ask
         raw = max(hedge_mid, maker_bid + tick, step_px) if is_opening else max(maker_bid + tick, step_px)
         steps = (raw / tick).to_integral_value(rounding=ROUND_CEILING)
         return max(tick, steps * tick)
+
+    def _resolve_opening_entry_metrics(
+        self,
+        position_id: str,
+        *,
+        pos: Mapping[str, object] | None,
+        snapshot: Mapping[str, Mapping[str, LegMarketInfo]] | None,
+        now_s: int,
+    ) -> tuple[float, float] | None:
+        cached = self._opening_entry_metrics.get(position_id)
+        if cached is not None:
+            return cached
+        if pos is None or snapshot is None:
+            return None
+        vmap = snapshot.get(str(pos.get("symbol") or ""), {})
+        leg_l = vmap.get(str(pos.get("long_venue") or ""))
+        leg_s = vmap.get(str(pos.get("short_venue") or ""))
+        if (
+            leg_l is None
+            or leg_s is None
+            or leg_l.r8_bps_h is None
+            or leg_l.r24_bps_h is None
+            or leg_s.r8_bps_h is None
+            or leg_s.r24_bps_h is None
+        ):
+            return None
+        carry_bps_h = min(leg_s.r8_bps_h - leg_l.r8_bps_h, leg_s.r24_bps_h - leg_l.r24_bps_h)
+        entry_tax_bps = estimate_first_settle_entry_tax_bps(
+            leg_l, leg_s, now_s, prefer_predicted=self.policy.prefer_predicted_funding_rate
+        )
+        metrics = (float(carry_bps_h), float(entry_tax_bps))
+        self._opening_entry_metrics[position_id] = metrics
+        return metrics
 
     def _compute_maker_order_price(
         self,
@@ -530,8 +592,11 @@ class CarryExecutionController:
         leg_s_bid: Decimal,
         leg_s_ask: Decimal,
         leg_s_mid: Decimal,
+        long_venue: str = "",
+        short_venue: str = "",
+        opening_metrics: tuple[float, float] | None = None,
     ) -> tuple[Decimal, str | None]:
-        """Compute passive Maker price with opening min_exec_basis fallback when tick-improving."""
+        """Compute passive Maker price with opening min_exec_basis and edge-cost fallback."""
         improve_ticks = self.runtime.maker_price_improve_ticks
         if maker_is_long:
             maker_side = "BUY" if is_opening else "SELL"
@@ -552,9 +617,39 @@ class CarryExecutionController:
         if not is_opening:
             return px, None
 
-        est_l, est_s = (px, leg_s_bid) if maker_is_long else (leg_l_ask, px)
-        maker_exec_b = self._exec_basis_bps(est_l, est_s)
-        if maker_exec_b < self.policy.min_exec_basis_bps and improve_ticks > 0:
+        sp_l_f = float((leg_l_ask - leg_l_bid) / leg_l_mid * Decimal("10000")) if leg_l_mid > 0 else 0.0
+        sp_s_f = float((leg_s_ask - leg_s_bid) / leg_s_mid * Decimal("10000")) if leg_s_mid > 0 else 0.0
+
+        def _opening_err(cand_px: Decimal) -> str | None:
+            est_l, est_s = (cand_px, leg_s_bid) if maker_is_long else (leg_l_ask, cand_px)
+            maker_exec_b = self._exec_basis_bps(est_l, est_s)
+            if maker_exec_b < self.policy.min_exec_basis_bps:
+                return "exec_basis_below_min"
+            if maker_exec_b > self.policy.max_entry_basis_bps:
+                return "exec_basis_above_max"
+            if (
+                self.policy.entry_min_edge_cost_ratio > Decimal("0")
+                and opening_metrics is not None
+                and long_venue
+                and short_venue
+            ):
+                carry_bps_h, entry_tax_bps = opening_metrics
+                _, _, ratio = compute_entry_edge_cost_ratio_parts(
+                    long_venue=long_venue,
+                    short_venue=short_venue,
+                    long_spread_bps=sp_l_f,
+                    short_spread_bps=sp_s_f,
+                    carry_bps_h=carry_bps_h,
+                    exec_basis_bps=float(maker_exec_b),
+                    entry_tax_bps=entry_tax_bps,
+                    policy=self.policy,
+                )
+                if ratio < float(self.policy.entry_min_edge_cost_ratio):
+                    return "low_edge_cost_ratio"
+            return None
+
+        err = _opening_err(px)
+        if err in ("exec_basis_below_min", "low_edge_cost_ratio") and improve_ticks > 0:
             px_fb = self._anchored_maker_price(
                 hedge_mid=hedge_mid,
                 maker_bid=maker_bid,
@@ -564,16 +659,11 @@ class CarryExecutionController:
                 is_opening=True,
                 improve_ticks=0,
             )
-            est_l_fb, est_s_fb = (px_fb, leg_s_bid) if maker_is_long else (leg_l_ask, px_fb)
-            maker_exec_fb = self._exec_basis_bps(est_l_fb, est_s_fb)
-            if maker_exec_fb >= self.policy.min_exec_basis_bps:
-                px = px_fb
-                maker_exec_b = maker_exec_fb
-        if maker_exec_b < self.policy.min_exec_basis_bps:
-            return px, "exec_basis_below_min"
-        if maker_exec_b > self.policy.max_entry_basis_bps:
-            return px, "exec_basis_above_max"
-        return px, None
+            err_fb = _opening_err(px_fb)
+            if err_fb is None:
+                return px_fb, None
+            return px_fb, err_fb
+        return px, err
 
     def _can_preserve_resting_maker(
         self,
@@ -582,6 +672,8 @@ class CarryExecutionController:
         pos_cur: Mapping[str, object] | None,
         live_quotes: Mapping[str, tuple[float, float]] | None,
         eff_max_attempts: int,
+        snapshot: Mapping[str, Mapping[str, LegMarketInfo]] | None = None,
+        now_s: int = 0,
     ) -> bool:
         """Return True if resting Maker price/gates remain valid and attempts remain to preserve queue."""
         expected_status = "OPENING" if ctx.is_opening else "CLOSING"
@@ -601,15 +693,25 @@ class CarryExecutionController:
         bbo_l, bbo_s = (bbo_m, bbo_h) if ctx.maker_side_is_long else (bbo_h, bbo_m)
         leg_l_bid, leg_l_ask, leg_l_mid, _ = bbo_l
         leg_s_bid, leg_s_ask, leg_s_mid, _ = bbo_s
+        sp_l_dec = (leg_l_ask - leg_l_bid) / leg_l_mid * Decimal("10000")
+        sp_s_dec = (leg_s_ask - leg_s_bid) / leg_s_mid * Decimal("10000")
+        v_long = str(pos_cur.get("long_venue") or (ctx.maker_venue if ctx.maker_side_is_long else ctx.hedge_venue))
+        v_short = str(pos_cur.get("short_venue") or (ctx.hedge_venue if ctx.maker_side_is_long else ctx.maker_venue))
+        if self._choose_maker_side(v_long, v_short, float(sp_l_dec), float(sp_s_dec)) != ctx.maker_side_is_long:
+            return False
+        eff_snap = snapshot if snapshot is not None else self._latest_snapshot
+        opening_metrics: tuple[float, float] | None = None
         if ctx.is_opening:
             if ctx.spec_maker.close_only or ctx.spec_hedge.close_only:
                 return False
+            if eff_snap is not None:
+                sym_snap = eff_snap.get(str(pos_cur.get("symbol") or ""), {})
+                if check_entry_oi_gates(sym_snap.get(v_long), sym_snap.get(v_short), self.policy) is not None:
+                    return False
             ratio = leg_s_mid / leg_l_mid
             dev = self.policy.max_price_ratio_deviation
             if ratio < Decimal("1") - dev or ratio > Decimal("1") + dev:
                 return False
-            sp_l_dec = (leg_l_ask - leg_l_bid) / leg_l_mid * Decimal("10000")
-            sp_s_dec = (leg_s_ask - leg_s_bid) / leg_s_mid * Decimal("10000")
             if sp_l_dec > self.policy.max_leg_spread_bps or sp_s_dec > self.policy.max_leg_spread_bps:
                 return False
             mid_basis = self._exec_basis_bps(leg_l_mid, leg_s_mid)
@@ -619,6 +721,9 @@ class CarryExecutionController:
                 taker_b = self._exec_basis_bps(leg_l_ask, leg_s_bid)
                 if taker_b >= self.policy.taker_fast_entry_basis_bps:
                     return False
+            opening_metrics = self._resolve_opening_entry_metrics(
+                ctx.position_id, pos=pos_cur, snapshot=eff_snap, now_s=now_s
+            )
         desired_px, err_px = self._compute_maker_order_price(
             is_opening=ctx.is_opening,
             maker_is_long=ctx.maker_side_is_long,
@@ -629,6 +734,9 @@ class CarryExecutionController:
             leg_s_bid=leg_s_bid,
             leg_s_ask=leg_s_ask,
             leg_s_mid=leg_s_mid,
+            long_venue=v_long,
+            short_venue=v_short,
+            opening_metrics=opening_metrics,
         )
         return err_px is None and desired_px == ctx.limit_price
 
@@ -810,10 +918,12 @@ class CarryExecutionController:
                         close_reason="shutdown_aborted",
                     )
                 self._slice_attempts.pop(pid, None)
+                self._opening_entry_metrics.pop(pid, None)
             else:
                 if status == "OPENING":
                     self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)
                     self._slice_attempts.pop(pid, None)
+                    self._opening_entry_metrics.pop(pid, None)
                 elif status == "CLOSING":
                     if self.ledger.is_kill_halted()[0]:
                         if not self.ledger.is_reconcile_halted()[0] and spec_l is not None and spec_s is not None:
@@ -1124,9 +1234,11 @@ class CarryExecutionController:
                     close_reason="shutdown_aborted",
                 )
                 self._slice_attempts.pop(position_id, None)
+                self._opening_entry_metrics.pop(position_id, None)
             elif min(cur_l, cur_s) >= Decimal(str(pos["target_base_qty"])) * Decimal("0.98"):
                 self.ledger.update_position_status(position_id, status="OPEN", ts_s=now_s)
                 self._slice_attempts.pop(position_id, None)
+                self._opening_entry_metrics.pop(position_id, None)
         elif status == "CLOSING":
             if cur_l <= Decimal("0") and cur_s <= Decimal("0"):
                 self._finalize_closed_position(position_id, now_s=now_s, close_reason=close_reason)
@@ -1230,6 +1342,10 @@ class CarryExecutionController:
             target_base_qty=min(aligned_full.long_base_qty, aligned_full.short_base_qty),
             entry_context=entry_context,
         )
+        self._opening_entry_metrics[pos_id] = (
+            min(float(candidate.carry_8h_bps_h), float(candidate.carry_24h_bps_h)),
+            float(candidate.entry_tax_bps),
+        )
         ok, slice_err = self._submit_next_slice(
             position_id=pos_id,
             is_opening=True,
@@ -1255,6 +1371,7 @@ class CarryExecutionController:
                 self.ledger.update_position_status(
                     pos_id, status="CLOSED", ts_s=ts, close_reason=f"entry_aborted:{slice_err}"
                 )
+            self._opening_entry_metrics.pop(pos_id, None)
             return None, slice_err
         return pos_id, None
 
@@ -1386,6 +1503,13 @@ class CarryExecutionController:
             maker_venue, hedge_venue = str(pos["short_venue"]), str(pos["long_venue"])
             maker_side = "SELL" if is_opening else "BUY"
 
+        opening_metrics = (
+            self._resolve_opening_entry_metrics(
+                position_id, pos=pos, snapshot=self._latest_snapshot, now_s=now_s
+            )
+            if is_opening
+            else None
+        )
         px, px_err = self._compute_maker_order_price(
             is_opening=is_opening,
             maker_is_long=maker_is_long,
@@ -1396,6 +1520,9 @@ class CarryExecutionController:
             leg_s_bid=leg_s_bid,
             leg_s_ask=leg_s_ask,
             leg_s_mid=leg_s_mid,
+            long_venue=str(pos["long_venue"]),
+            short_venue=str(pos["short_venue"]),
+            opening_metrics=opening_metrics,
         )
         if px_err is not None:
             return False, px_err
@@ -2071,6 +2198,8 @@ class CarryExecutionController:
         """Submit the next $50 slice for OPENING or CLOSING positions that have no in-flight orders."""
         if self._stopping or self.ledger.is_reconcile_halted()[0]:
             return []
+        if snapshot is not None:
+            self._latest_snapshot = snapshot
         submitted: list[str] = []
         for pid, pos in sorted(self.ledger.active_positions().items()):
             if only_position_id is not None and pid != only_position_id:
@@ -2141,9 +2270,11 @@ class CarryExecutionController:
                             close_reason="entry_aborted:close_only_contract",
                         )
                         self._slice_attempts.pop(pid, None)
+                        self._opening_entry_metrics.pop(pid, None)
                     elif cur_l > Decimal("0") and cur_s > Decimal("0") and not self._is_position_imbalanced(pos, spec_l, spec_s):
                         self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)
                         self._slice_attempts.pop(pid, None)
+                        self._opening_entry_metrics.pop(pid, None)
                     continue
                 if snapshot is not None:
                     sym_snap = snapshot.get(str(pos["symbol"]), {})
@@ -2163,14 +2294,17 @@ class CarryExecutionController:
                                 close_reason=f"entry_aborted:{oi_gate_err}",
                             )
                             self._slice_attempts.pop(pid, None)
+                            self._opening_entry_metrics.pop(pid, None)
                         elif cur_l > Decimal("0") and cur_s > Decimal("0") and not self._is_position_imbalanced(pos, spec_l, spec_s):
                             self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)
                             self._slice_attempts.pop(pid, None)
+                            self._opening_entry_metrics.pop(pid, None)
                         continue
                 rem = Decimal(str(pos["target_base_qty"])) - min(cur_l, cur_s)
                 if rem <= Decimal("0"):
                     self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)
                     self._slice_attempts.pop(pid, None)
+                    self._opening_entry_metrics.pop(pid, None)
                     continue
                 if self._slice_attempts.get(pid, 0) >= self.runtime.maker_max_attempts:
                     if cur_l <= Decimal("0") and cur_s <= Decimal("0"):
@@ -2180,9 +2314,11 @@ class CarryExecutionController:
                             close_reason="entry_maker_timeout",
                         )
                         self._slice_attempts.pop(pid, None)
+                        self._opening_entry_metrics.pop(pid, None)
                     elif cur_l > Decimal("0") and cur_s > Decimal("0") and not self._is_position_imbalanced(pos, spec_l, spec_s):
                         self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)
                         self._slice_attempts.pop(pid, None)
+                        self._opening_entry_metrics.pop(pid, None)
                     continue
                 if bbo_l is None or bbo_s is None:
                     continue
@@ -2207,9 +2343,11 @@ class CarryExecutionController:
                             close_reason=f"entry_aborted:{err}",
                         )
                         self._slice_attempts.pop(pid, None)
+                        self._opening_entry_metrics.pop(pid, None)
                     elif cur_l > Decimal("0") and cur_s > Decimal("0") and not self._is_position_imbalanced(pos, spec_l, spec_s):
                         self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)
                         self._slice_attempts.pop(pid, None)
+                        self._opening_entry_metrics.pop(pid, None)
                 elif err in _OPENING_SLICE_GATE_ERRORS:
                     cnt = self._slice_attempts.get(pid, 0) + 1
                     self._slice_attempts[pid] = cnt
@@ -2221,9 +2359,11 @@ class CarryExecutionController:
                                 close_reason="entry_maker_timeout",
                             )
                             self._slice_attempts.pop(pid, None)
+                            self._opening_entry_metrics.pop(pid, None)
                         elif cur_l > Decimal("0") and cur_s > Decimal("0") and not self._is_position_imbalanced(pos, spec_l, spec_s):
                             self.ledger.update_position_status(pid, status="OPEN", ts_s=now_s)
                             self._slice_attempts.pop(pid, None)
+                            self._opening_entry_metrics.pop(pid, None)
             elif status == "CLOSING":
                 rem = max(cur_l, cur_s)
                 if rem <= Decimal("0"):
@@ -2687,8 +2827,11 @@ class CarryExecutionController:
         live_mids: Mapping[str, float],
         now_s: int,
         live_quotes: Mapping[str, tuple[float, float]] | None = None,
+        snapshot: Mapping[str, Mapping[str, LegMarketInfo]] | None = None,
     ) -> list[str]:
         """Poll pending makers, dual-takers, hedges, and emergency closes."""
+        if snapshot is not None:
+            self._latest_snapshot = snapshot
         timed_out: list[str] = []
 
         for coid, ctx in list(self._active_makers.items()):
@@ -2770,6 +2913,8 @@ class CarryExecutionController:
                         pos_cur=pos_cur,
                         live_quotes=live_quotes,
                         eff_max_attempts=eff_max_attempts,
+                        snapshot=snapshot,
+                        now_s=now_s,
                     ):
                         self._increment_slice_attempt_if_phase_matches(
                             ctx.position_id, is_opening=ctx.is_opening
@@ -2876,8 +3021,11 @@ class CarryExecutionController:
         live_mids: Mapping[str, float],
         now_s: int,
         live_quotes: Mapping[str, tuple[float, float]] | None = None,
+        snapshot: Mapping[str, Mapping[str, LegMarketInfo]] | None = None,
     ) -> list[str]:
-        return self.poll_active_orders(live_mids=live_mids, now_s=now_s, live_quotes=live_quotes)
+        return self.poll_active_orders(
+            live_mids=live_mids, now_s=now_s, live_quotes=live_quotes, snapshot=snapshot
+        )
 
     def _submit_emergency_close_leg(
         self,

@@ -525,6 +525,7 @@ def _create_carry_strategy(
             self.live_quotes: dict[str, tuple[float, float]] = {}
             self.live_quote_ts: dict[str, float] = {}
             self.observed_spreads = ObservedSpreadCache()
+            self._synthetic_dex_raw_legs: dict[tuple[str, str], LegMarketInfo] = {}
             self._quote_invalidated_ts: dict[str, float] = {}
             self.snapshot: dict[str, dict[str, LegMarketInfo]] = {}
             self.reconciled = mode == "paper"
@@ -896,8 +897,9 @@ def _create_carry_strategy(
         def _overlay_fresh_quotes(self, now_s: float) -> None:
             stale_s = float(self.plan.runtime.quote_stale_secs)
             self._prune_stale_quotes(now_s)
+            self._synthetic_dex_raw_legs.clear()
             dex_prior = float(self.plan.policy.dex_default_spread_bps)
-            for vmap in self.snapshot.values():
+            for sym, vmap in self.snapshot.items():
                 for v, leg in list(vmap.items()):
                     iid = leg.instrument_id
                     q = self.live_quotes.get(iid)
@@ -932,6 +934,7 @@ def _create_carry_strategy(
                                 now_s=now_s,
                             )
                             if fused_leg is not leg:
+                                self._synthetic_dex_raw_legs[(sym, v)] = leg
                                 vmap[v] = fused_leg
 
         def _handle_order_event(self, event: Any) -> None:
@@ -1559,6 +1562,7 @@ def _create_carry_strategy(
 
             # Overlay only fresh WS BBO quotes onto slow snapshot; stale quotes are evicted to REST
             self._overlay_fresh_quotes(time.time())
+            self.controller.set_latest_snapshot(self.snapshot or None)
             if self._notifier_snapshot_enabled:
                 notifier_snap = MappingProxyType(
                     {
@@ -1694,9 +1698,20 @@ def _create_carry_strategy(
                     pass
 
             if self.recorder is not None:
+                rec_snapshot: Mapping[str, Mapping[str, LegMarketInfo]] = self.snapshot
+                if self._synthetic_dex_raw_legs:
+                    raw_syms = {sym for sym, _ in self._synthetic_dex_raw_legs}
+                    mutable_rec = {
+                        sym: (dict(vmap) if sym in raw_syms else vmap)
+                        for sym, vmap in self.snapshot.items()
+                    }
+                    for (sym, v), raw_leg in self._synthetic_dex_raw_legs.items():
+                        if sym in mutable_rec and v in mutable_rec[sym]:
+                            mutable_rec[sym][v] = raw_leg
+                    rec_snapshot = mutable_rec
                 self.recorder.record_slow_snapshot(
                     ts_s=now_s,
-                    snapshot=self.snapshot,
+                    snapshot=rec_snapshot,
                     candidates=strict_cands,
                     active_count=len(active),
                     subscribed_count=len(self.subs.active_instruments),

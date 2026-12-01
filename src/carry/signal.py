@@ -32,6 +32,16 @@ class InstrumentSpec:
         return steps * self.price_increment
 
 
+def effective_price_tick(venue: str, price_increment: Decimal, ref_price: Decimal) -> Decimal:
+    """Return effective minimum price step, enforcing Hyperliquid's 5-sig-fig grid."""
+    tick = price_increment if price_increment > 0 else Decimal("0.0001")
+    if venue.upper() in ("HL", "HYPERLIQUID") and ref_price > 0:
+        sig_step = Decimal(1).scaleb(ref_price.adjusted() - 4)
+        if sig_step > tick:
+            return sig_step
+    return tick
+
+
 @dataclass(frozen=True)
 class AlignedOrderSize:
     long_qty_contracts: Decimal
@@ -612,6 +622,28 @@ def estimate_min_hold_window_net_funding_bps(
     return window_net_bps, recv_after_horizon
 
 
+def compute_entry_edge_cost_ratio_parts(
+    *,
+    long_venue: str,
+    short_venue: str,
+    long_spread_bps: float,
+    short_spread_bps: float,
+    carry_bps_h: float,
+    exec_basis_bps: float,
+    entry_tax_bps: float,
+    policy: CarryPolicy,
+) -> tuple[float, float, float]:
+    """Compare min_hold expected carry + executable entry basis against real fee+spread+tax friction."""
+    raw_rt_fee = float(policy.fee_pair_raw_rt_bps(long_venue, short_venue))
+    rt_cost = float(policy.fee_pair_rt_bps(long_venue, short_venue))
+    sp_l = max(0.0, float(long_spread_bps))
+    sp_s = max(0.0, float(short_spread_bps))
+    friction_bps = max(rt_cost, raw_rt_fee + sp_l + sp_s) + max(0.0, float(entry_tax_bps))
+    edge_bps = max(0.0, float(carry_bps_h)) * float(max(1, int(policy.min_hold_h))) + float(exec_basis_bps)
+    ratio = (edge_bps / friction_bps) if friction_bps > 0.0 else float("inf")
+    return edge_bps, friction_bps, ratio
+
+
 def compute_entry_edge_cost_ratio(
     leg_l: LegMarketInfo,
     leg_s: LegMarketInfo,
@@ -622,14 +654,16 @@ def compute_entry_edge_cost_ratio(
     policy: CarryPolicy,
 ) -> tuple[float, float, float]:
     """Compare min_hold expected carry + executable entry basis against real fee+spread+tax friction."""
-    raw_rt_fee = float(policy.fee_pair_raw_rt_bps(leg_l.venue, leg_s.venue))
-    rt_cost = float(policy.fee_pair_rt_bps(leg_l.venue, leg_s.venue))
-    sp_l = max(0.0, float(leg_l.spread_bps or 0.0))
-    sp_s = max(0.0, float(leg_s.spread_bps or 0.0))
-    friction_bps = max(rt_cost, raw_rt_fee + sp_l + sp_s) + max(0.0, float(entry_tax_bps))
-    edge_bps = max(0.0, float(carry_bps_h)) * float(max(1, int(policy.min_hold_h))) + float(exec_basis_bps)
-    ratio = (edge_bps / friction_bps) if friction_bps > 0.0 else float("inf")
-    return edge_bps, friction_bps, ratio
+    return compute_entry_edge_cost_ratio_parts(
+        long_venue=leg_l.venue,
+        short_venue=leg_s.venue,
+        long_spread_bps=float(leg_l.spread_bps or 0.0),
+        short_spread_bps=float(leg_s.spread_bps or 0.0),
+        carry_bps_h=carry_bps_h,
+        exec_basis_bps=exec_basis_bps,
+        entry_tax_bps=entry_tax_bps,
+        policy=policy,
+    )
 
 
 def evaluate_entry_candidates(
