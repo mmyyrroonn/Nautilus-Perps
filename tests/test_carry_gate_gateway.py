@@ -1009,6 +1009,28 @@ def test_account_reader_gate_trail_list_pagination_dedup_and_fail_closed() -> No
         with pytest.raises(StartupSnapshotError, match="trail/list"):
             bad_reader.fetch_startup_snapshot(("GATE",))
 
+    # Full page followed by terminal page with orders=None and total already reached MUST succeed
+    def exact_100_trail_http(method: str, url: str, *, headers=None, body=None, timeout=10.0) -> Any:
+        if "/futures/usdt/autoorder/v1/trail/list" in url:
+            if "page_num=1" in url:
+                return {
+                    "code": 0,
+                    "data": {
+                        "orders": [
+                            {"order_id": f"tr-{i}", "contract": "BTC_USDT", "status": "open", "is_finished": False}
+                            for i in range(100)
+                        ],
+                        "total": 100,
+                    },
+                }
+            return {"code": 0, "data": {"orders": None, "total": 100}}
+        return ok_http(method, url, headers=headers, body=body, timeout=timeout)
+
+    snap_100 = CarryStartupAccountReader(
+        environment="mainnet", environ=env, http_request=exact_100_trail_http
+    ).fetch_startup_snapshot(("GATE",))
+    assert snap_100.open_orders == {("GATE", "BTC_USDT-PERP.GATE"): 100}
+
 
 def test_account_reader_gate_equity_margin_ratio_variants() -> None:
     env = {"GATE_API_KEY": "gt-key-1", "GATE_API_SECRET": "gt-sec-1"}
@@ -1047,12 +1069,23 @@ def test_account_reader_gate_equity_margin_ratio_variants() -> None:
             "cross_initial_margin": "0",
             "cross_order_margin": "0",
         },
+        # Variant 7: legacy=0 with cross_initial_margin=40 and isolated/mode omitted (even if available differs)
+        {
+            "currency": "USDT",
+            "total": "100",
+            "available": "100",
+            "cross_initial_margin": "40",
+            "cross_order_margin": "0",
+            "position_margin": "0",
+            "order_margin": "0",
+        },
     ]
     expected_ratios = [
         D("0.400000"),
         D("0.400000"),
         D("0.400000"),
         D("0.200000"),
+        D("0.400000"),
         D("0.400000"),
         D("0.400000"),
     ]
@@ -1064,6 +1097,22 @@ def test_account_reader_gate_equity_margin_ratio_variants() -> None:
         )
         eq = reader.fetch_venue_equity("GATE", now_s=1_800_000_000)
         assert eq.margin_ratio == exp_ratio
+
+    # Variant 8: cross_margin_balance fallback without total must NOT deduct isolated_position_margin
+    cross_only_payload = {
+        "currency": "USDT",
+        "cross_margin_balance": "60",
+        "cross_initial_margin": "0",
+        "cross_order_margin": "0",
+        "isolated_position_margin": "40",
+    }
+    eq_cross = CarryStartupAccountReader(
+        environment="mainnet",
+        environ=env,
+        http_request=lambda *_a, **_kw: cross_only_payload,
+    ).fetch_venue_equity("GATE", now_s=1_800_000_000)
+    assert eq_cross.available_margin_usd == D("60")
+    assert eq_cross.margin_ratio == D("0.000000")
 
 
 def test_gate_preflight_uid_fallback_to_account_detail_and_fail_closed() -> None:
@@ -1083,13 +1132,14 @@ def test_gate_preflight_uid_fallback_to_account_detail_and_fail_closed() -> None
     assert seen_paths == ["/api/v4/futures/usdt/accounts", "/api/v4/account/detail"]
     assert gw._resolve_user_id_sync() == "777888"
 
-    def missing_uid_rest(method: str, path: str, _body: dict[str, Any] | None) -> Any:
-        if path.endswith("/futures/usdt/accounts"):
-            return {"in_dual_mode": False, "position_mode": "single", "currency": "USDT"}
-        if path == "/api/v4/account/detail":
-            return {}
-        raise AssertionError(f"unexpected {method} {path}")
+    for bad_det in ({}, {"user_id": []}, {"user_id": "abc"}, {"user_id": 0}, {"user_id": True}):
+        def missing_uid_rest(method: str, path: str, _body: dict[str, Any] | None, d=bad_det) -> Any:
+            if path.endswith("/futures/usdt/accounts"):
+                return {"in_dual_mode": False, "position_mode": "single", "currency": "USDT"}
+            if path == "/api/v4/account/detail":
+                return d
+            raise AssertionError(f"unexpected {method} {path}")
 
-    gw_missing = GateVenueGateway(environ=env, rest_request=missing_uid_rest, enable_ws=True)
-    with pytest.raises(GatePreflightError, match="user id"):
-        gw_missing.preflight_check()
+        gw_missing = GateVenueGateway(environ=env, rest_request=missing_uid_rest, enable_ws=True)
+        with pytest.raises(GatePreflightError, match="user id"):
+            gw_missing.preflight_check()

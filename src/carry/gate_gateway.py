@@ -512,11 +512,7 @@ class GateVenueGateway:
         if contract_multipliers:
             self.update_contract_multipliers(contract_multipliers)
         self._user_id_lock = threading.Lock()
-        self._user_id: str = ""
-        if user_id is not None and not isinstance(user_id, bool):
-            uid_s = str(user_id).strip()
-            if uid_s:
-                self._user_id = uid_s
+        self._user_id: str = self._normalize_user_id(user_id)
 
         self._orders_lock = threading.Lock()
         self._orders: dict[str, _TrackedOrder] = {}
@@ -810,16 +806,23 @@ class GateVenueGateway:
         return None, ""
 
     @staticmethod
-    def _extract_account_user_id(resp: Any) -> str:
+    def _normalize_user_id(raw_uid: Any) -> str:
+        if isinstance(raw_uid, bool) or not isinstance(raw_uid, (int, str)):
+            return ""
+        text = str(raw_uid).strip()
+        if not text.isascii() or not text.isdigit() or int(text) <= 0:
+            return ""
+        return text
+
+    @classmethod
+    def _extract_account_user_id(cls, resp: Any) -> str:
         if not isinstance(resp, dict):
             return ""
         raw_uid = resp.get("user") if resp.get("user") not in (None, "") else resp.get("user_id")
-        if raw_uid is None or isinstance(raw_uid, bool):
-            return ""
-        return str(raw_uid).strip()
+        return cls._normalize_user_id(raw_uid)
 
     def _cache_user_id(self, uid: str) -> None:
-        clean = str(uid or "").strip()
+        clean = self._normalize_user_id(uid)
         if not clean:
             return
         with self._user_id_lock:

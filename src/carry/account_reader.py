@@ -1517,11 +1517,13 @@ class CarryStartupAccountReader:
                 raise StartupSnapshotError(f"GATE {endpoint.lstrip('/')} pagination exceeded max pages")
 
         seen_trail_first_ids: set[str] = set()
+        total_trail_fetched = 0
         for page_num in range(1, _MAX_PAGES + 1):
             trail_resp = self._gate_signed_get(
                 "/autoorder/v1/trail/list",
                 {"is_finished": "false", "page_num": str(page_num), "page_size": "100"},
             )
+            reported_total: int | None = None
             if isinstance(trail_resp, dict):
                 if "code" in trail_resp:
                     raw_code = trail_resp.get("code")
@@ -1531,11 +1533,20 @@ class CarryStartupAccountReader:
                 if isinstance(data, dict):
                     if "orders" not in data:
                         raise StartupSnapshotError("GATE trail/list missing data.orders")
+                    raw_total = data.get("total")
+                    if raw_total is not None:
+                        if isinstance(raw_total, bool):
+                            raise StartupSnapshotError("GATE trail/list invalid total")
+                        try:
+                            reported_total = int(str(raw_total).strip())
+                        except ValueError:
+                            raise StartupSnapshotError("GATE trail/list invalid total") from None
+                        if reported_total < 0:
+                            raise StartupSnapshotError("GATE trail/list negative total")
                     raw_orders = data["orders"]
                     if raw_orders is None:
-                        raw_total = data.get("total")
-                        if raw_total not in (None, 0, "0"):
-                            raise StartupSnapshotError("GATE trail/list missing orders for non-zero total")
+                        if reported_total is not None and total_trail_fetched < reported_total:
+                            raise StartupSnapshotError("GATE trail/list missing orders for remaining total")
                         trail_rows = []
                     elif isinstance(raw_orders, list):
                         trail_rows = raw_orders
@@ -1557,6 +1568,7 @@ class CarryStartupAccountReader:
 
             if not trail_rows:
                 break
+            total_trail_fetched += len(trail_rows)
             first_row = trail_rows[0]
             first_tid = ""
             if isinstance(first_row, dict):
@@ -2019,6 +2031,7 @@ class CarryStartupAccountReader:
         total_wallet = _opt_decimal(acct.get("total"), "GATE total")
         upl = _opt_decimal(acct.get("unrealised_pnl"), "GATE unrealised_pnl")
         cross_margin_bal = _opt_decimal(acct.get("cross_margin_balance"), "GATE cross_margin_balance")
+        is_cross_only_equity = total_wallet is None
         if total_wallet is not None:
             equity_usd = total_wallet + (upl if upl is not None else Decimal("0"))
             wallet_balance_usd = total_wallet
@@ -2041,22 +2054,46 @@ class CarryStartupAccountReader:
         if pos_margin is not None and ord_margin is not None:
             legacy_used = pos_margin + ord_margin
 
-        mode_used: Decimal | None = None
+        cross_used: Decimal | None = None
         if cross_im is not None and (cross_om is not None or ord_margin is not None):
             cross_om_eff = cross_om if cross_om is not None else ord_margin
             assert cross_om_eff is not None
-            if iso_pm is not None:
-                mode_used = cross_im + cross_om_eff + iso_pm
-            elif acct.get("in_cross_margin_mode") is True or available_margin_usd is None:
-                mode_used = cross_im + cross_om_eff
+            cross_used = cross_im + cross_om_eff
 
         used_margin: Decimal | None = None
-        if mode_used is not None and legacy_used is not None:
-            used_margin = max(mode_used, legacy_used)
-        elif mode_used is not None:
-            used_margin = mode_used
-        elif legacy_used is not None:
-            used_margin = legacy_used
+        if is_cross_only_equity:
+            used_margin = cross_used
+        else:
+            lower_bound: Decimal | None = None
+            if cross_used is not None:
+                lower_bound = cross_used + (iso_pm if iso_pm is not None else Decimal("0"))
+            elif iso_pm is not None and ord_margin is not None:
+                lower_bound = iso_pm + ord_margin
+
+            if available_margin_usd is None:
+                cands = [v for v in (legacy_used, lower_bound) if v is not None]
+                if cands and (
+                    legacy_used is not None
+                    or iso_pm is not None
+                    or acct.get("in_cross_margin_mode") is True
+                ):
+                    used_margin = max(cands)
+                elif cross_used is not None:
+                    used_margin = cross_used
+            else:
+                derived_used = max(Decimal("0"), equity_usd - available_margin_usd)
+                if legacy_used is not None and (
+                    iso_pm is not None or acct.get("in_cross_margin_mode") is True
+                ):
+                    used_margin = max(legacy_used, lower_bound if lower_bound is not None else Decimal("0"))
+                elif iso_pm is not None or acct.get("in_cross_margin_mode") is True:
+                    cands = [v for v in (legacy_used, lower_bound) if v is not None]
+                    if cands:
+                        used_margin = max(cands)
+                else:
+                    cands = [v for v in (legacy_used, lower_bound, cross_used) if v is not None]
+                    if cands:
+                        used_margin = max([*cands, derived_used])
         if available_margin_usd is None:
             if used_margin is not None:
                 available_margin_usd = max(Decimal("0"), equity_usd - used_margin)
