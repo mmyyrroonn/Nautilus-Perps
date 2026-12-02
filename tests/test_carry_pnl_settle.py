@@ -98,7 +98,7 @@ def test_legacy_95ba5a1_ledger_upgrade_and_baseline_fingerprints(tmp_path: Path)
     )
     assert (
         replace(live_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/live.sqlite3")).fingerprint()
-        == "d90851835399132a5d8631b0957970704301853e4c3b146ff5d4497eb274571c"
+        == "293a9533d390c6bd481e913e433ad0aad2fb6be44f8731b4fc611619551ed522"
     )
 
     db_path = tmp_path / "legacy_95ba5a1.sqlite3"

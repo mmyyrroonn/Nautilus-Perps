@@ -110,9 +110,12 @@ def test_binance_config_and_baseline_fingerprint_preservation(tmp_path: Path) ->
     live_plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
     bg_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-bitget.toml")
 
-    for p in (paper_plan, live_plan, bg_plan):
+    for p in (paper_plan, bg_plan):
         assert "BINANCE" not in dict(p.policy.maker_fee_bps_by_venue)
         assert "BINANCE" not in dict(p.policy.taker_fee_bps_by_venue)
+    assert "BINANCE" in live_plan.venues
+    assert dict(live_plan.policy.maker_fee_bps_by_venue)["BINANCE"] == D("2.0")
+    assert dict(live_plan.policy.taker_fee_bps_by_venue)["BINANCE"] == D("5.0")
 
     if os.name != "nt":
         assert (
@@ -121,7 +124,7 @@ def test_binance_config_and_baseline_fingerprint_preservation(tmp_path: Path) ->
         )
         assert (
             replace(live_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/live.sqlite3")).fingerprint()
-            == "d90851835399132a5d8631b0957970704301853e4c3b146ff5d4497eb274571c"
+            == "293a9533d390c6bd481e913e433ad0aad2fb6be44f8731b4fc611619551ed522"
         )
         assert (
             replace(bg_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper-bitget.sqlite3")).fingerprint()
@@ -2262,7 +2265,7 @@ def test_carry_paper_7v_config_and_baseline_fingerprints(capsys: pytest.CaptureF
         )
         assert (
             replace(live_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/live.sqlite3")).fingerprint()
-            == "d90851835399132a5d8631b0957970704301853e4c3b146ff5d4497eb274571c"
+            == "293a9533d390c6bd481e913e433ad0aad2fb6be44f8731b4fc611619551ed522"
         )
         assert (
             replace(bg_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper-bitget.sqlite3")).fingerprint()

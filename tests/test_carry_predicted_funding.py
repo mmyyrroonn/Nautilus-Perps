@@ -888,14 +888,14 @@ def test_predicted_funding_config_validation_and_fingerprint_invariance(tmp_path
         ),
         "carry-live.toml": (
             "live.sqlite3",
-            "d90851835399132a5d8631b0957970704301853e4c3b146ff5d4497eb274571c",
-            "cd08af1ce66e7b9a582dd01cf511606d2130aada1e6f09db98986163d570dd14",
+            "293a9533d390c6bd481e913e433ad0aad2fb6be44f8731b4fc611619551ed522",
+            "20b83d24fec56c52049bd63977321d5048eb2fdb32d1132376638bf3bc63d846",
         ),
     }
     for cfg_name, (db_name, exp_fp, exp_leg_fp) in expected_hashes.items():
         plan = load_carry_plan(REPO_ROOT / "config" / cfg_name)
         assert plan.policy.min_predicted_carry_bps_h == D("0")
-        if cfg_name == "carry-paper-7v.toml":
+        if cfg_name in ("carry-paper-7v.toml", "carry-live.toml"):
             assert plan.policy.prefer_predicted_funding_rate is True
         else:
             assert plan.policy.prefer_predicted_funding_rate is False

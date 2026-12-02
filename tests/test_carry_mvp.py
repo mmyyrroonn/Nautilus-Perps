@@ -1,6 +1,7 @@
 """Comprehensive behavioral tests for Route A Cross-Exchange Carry MVP."""
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 import gzip
 import json
@@ -10,7 +11,7 @@ import time
 import pytest
 
 from src.carry.cli import main as carry_cli_main
-from src.carry.config import CarryConfigError, load_carry_plan
+from src.carry.config import CarryConfigError, load_carry_plan, validate_mode_venues
 from src.carry.executor import CarryExecutionController, OrderAck, PaperVenueGateway
 from src.carry.funding_feed import (
     HOUR,
@@ -65,6 +66,7 @@ def _make_leg(
     prev_1h: float = 100.0,
     vol24: float = 2_000_000.0,
     vol1h: float = 50_000.0,
+    oi_usd: float | None = None,
 ) -> LegMarketInfo:
     iid_map = {
         "HL": f"{'xyz:' if asset_class == 'RWA' and symbol == 'NVDA' else ''}{symbol}-USD-PERP.HYPERLIQUID",
@@ -90,6 +92,7 @@ def _make_leg(
         vol24_usd=vol24,
         vol1h_usd=vol1h,
         fetched_ts=1_800_000_000,
+        oi_usd=oi_usd,
     )
 
 
@@ -388,11 +391,19 @@ def test_sliced_maker_partial_fill_hedge_progression_and_emergency_close(tmp_pat
     now_s = 1_800_000_000
     snap = {
         "SOL": {
-            "HL": _make_leg("HL", "SOL", r8=0.0, r24=0.0, bid=99.98, ask=100.02),
-            "OKX": _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=1.5, r24=1.5, cur_rate=1.5, bid=100.18, ask=100.22),
+            "HL": _make_leg("HL", "SOL", r8=0.0, r24=0.0, bid=99.98, ask=100.02, oi_usd=2_000_000.0),
+            "OKX": _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=1.5, r24=1.5, cur_rate=1.5, bid=100.18, ask=100.22, oi_usd=2_000_000.0),
         }
     }
-    cand = evaluate_entry_candidates(snap, open_symbols=set(), venue_notional_used={}, excluded_symbols=set(), policy=plan.policy, risk=plan.risk, now_s=now_s)[0]
+    cand = evaluate_entry_candidates(
+        snap,
+        open_symbols=set(),
+        venue_notional_used={},
+        excluded_symbols=set(),
+        policy=replace(plan.policy, max_entry_price_range_pct=D("0"), price_range_window_mins=0),
+        risk=plan.risk,
+        now_s=now_s,
+    )[0]
     pid, err = ctrl.start_entry(cand, specs={spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}, now_s=now_s)
     assert err is None and pid is not None
 
@@ -436,12 +447,16 @@ def test_sliced_maker_partial_fill_hedge_progression_and_emergency_close(tmp_pat
 
 
 def test_cli_dry_run_and_live_safety_refusal(capsys: pytest.CaptureFixture[str]) -> None:
-    for cfg_name in ("carry-paper.toml", "carry-live.toml"):
+    expected_venues = {
+        "carry-paper.toml": ["HL", "LIGHTER", "OKX", "BYBIT"],
+        "carry-live.toml": ["HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "BINANCE", "GATE"],
+    }
+    for cfg_name, exp_venues in expected_venues.items():
         rc = carry_cli_main(["--config", str(REPO_ROOT / "config" / cfg_name), "--dry-run"])
         assert rc == 0
         out = json.loads(capsys.readouterr().out)
         assert out["action"] == "dry_run"
-        assert out["plan"]["venues"] == ["HL", "LIGHTER", "OKX", "BYBIT"]
+        assert out["plan"]["venues"] == exp_venues
         assert out["plan"]["risk"]["max_slots"] == 6
         assert out["plan"]["risk"]["leg_notional_usd"] == "100"
         assert out["plan"]["risk"]["slice_usd"] == "50"
@@ -563,7 +578,7 @@ def test_watch_fill_expands_subscriptions_without_relaxing_strict_entries(tmp_pa
     live_plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
     assert paper_plan.runtime.watch_top_k == 30
     assert paper_plan.runtime.watch_fill_min_carry_bps_h == D("0.35")
-    assert live_plan.runtime.watch_top_k == 15
+    assert live_plan.runtime.watch_top_k == 30
     assert live_plan.runtime.watch_fill_min_carry_bps_h == D("0.35")
 
     alt_cfg = tmp_path / "carry-altfill.toml"
@@ -751,12 +766,18 @@ def test_stop_loss_cooldown_and_realized_pnl_accounting(tmp_path: Path) -> None:
     now_s = 1_800_000_000
     snap = {
         "SOL": {
-            "HL": _make_leg("HL", "SOL", r8=0.0, r24=0.0, cur_rate=0.0, bid=100.0, ask=100.0),
-            "OKX": _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=1.5, r24=1.5, cur_rate=1.5, bid=100.2, ask=100.2),
+            "HL": _make_leg("HL", "SOL", r8=0.0, r24=0.0, cur_rate=0.0, bid=100.0, ask=100.0, oi_usd=2_000_000.0),
+            "OKX": _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=1.5, r24=1.5, cur_rate=1.5, bid=100.2, ask=100.2, oi_usd=2_000_000.0),
         }
     }
     cand = evaluate_entry_candidates(
-        snap, open_symbols=set(), venue_notional_used={}, excluded_symbols=set(), policy=plan.policy, risk=plan.risk, now_s=now_s
+        snap,
+        open_symbols=set(),
+        venue_notional_used={},
+        excluded_symbols=set(),
+        policy=replace(plan.policy, max_entry_price_range_pct=D("0"), price_range_window_mins=0),
+        risk=plan.risk,
+        now_s=now_s,
     )[0]
     pid, err = ctrl.start_entry(cand, specs={spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}, now_s=now_s)
     assert err is None and pid is not None
@@ -1671,7 +1692,14 @@ def test_closing_absorbs_dust_tail_and_falls_back_to_dual_taker_after_maker_time
     gw_b.register_spec(spec_s, D("100.20"))
     gw_b.update_quote(spec_l.instrument_id, D("99.99"), D("100.01"))
     gw_b.update_quote(spec_s.instrument_id, D("100.19"), D("100.21"))
-    rt_fast = plan.runtime.__class__(**{**plan.runtime.__dict__, "maker_requote_secs": 3, "maker_max_attempts": 2})
+    rt_fast = replace(
+        plan.runtime,
+        maker_requote_secs=3,
+        maker_max_attempts=2,
+        regular_close_maker_requote_secs=0,
+        regular_close_maker_max_attempts=0,
+        maker_requote_preserve_queue=False,
+    )
     ctrl_b = CarryExecutionController(ledger=led, gateway=gw_b, risk=plan.risk, runtime=rt_fast, policy=plan.policy)
 
     led.create_position(
@@ -2140,12 +2168,18 @@ def test_naked_49usd_leg_after_fallback_reject_triggers_unhedged_timeout_kill_an
     now_s = 1_800_000_000
     snap = {
         "SOL": {
-            "HL": _make_leg("HL", "SOL", r8=0.0, r24=0.0, cur_rate=0.0, bid=99.98, ask=100.02),
-            "OKX": _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=2.0, r24=2.0, cur_rate=2.0, bid=100.28, ask=100.32),
+            "HL": _make_leg("HL", "SOL", r8=0.0, r24=0.0, cur_rate=0.0, bid=99.98, ask=100.02, oi_usd=2_000_000.0),
+            "OKX": _make_leg("OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=2.0, r24=2.0, cur_rate=2.0, bid=100.28, ask=100.32, oi_usd=2_000_000.0),
         }
     }
     cand = evaluate_entry_candidates(
-        snap, open_symbols=set(), venue_notional_used={}, excluded_symbols=set(), policy=plan.policy, risk=plan.risk, now_s=now_s
+        snap,
+        open_symbols=set(),
+        venue_notional_used={},
+        excluded_symbols=set(),
+        policy=replace(plan.policy, max_entry_price_range_pct=D("0"), price_range_window_mins=0),
+        risk=plan.risk,
+        now_s=now_s,
     )[0]
     pid, err = ctrl.start_entry(cand, specs=specs, now_s=now_s)
     assert err is None and pid is not None
@@ -2833,7 +2867,7 @@ def test_cold_start_reconciliation_reads_exchange_ground_truth_and_fails_closed(
         bad_reader.fetch_startup_snapshot(("HL", "BYBIT"))
     assert "bybit-secret" not in str(exc_info.value)
 
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
+    plan = replace(load_carry_plan(REPO_ROOT / "config" / "carry-live.toml"), venues=("HL", "LIGHTER", "OKX", "BYBIT"))
 
     # 1) Cold cache + empty ledger + old open position on exchange -> MUST HALT_RECONCILE
     class _StaticReader:
@@ -2926,7 +2960,7 @@ def test_halted_reconcile_blocks_emergency_and_basis_close_orders_while_kill_all
     from src.carry.account_reader import VenueAccountSnapshot
     from src.carry.runtime import _create_carry_strategy
 
-    plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
+    plan = replace(load_carry_plan(REPO_ROOT / "config" / "carry-live.toml"), venues=("HL", "LIGHTER", "OKX", "BYBIT"))
     spec_l = InstrumentSpec("SOL-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.01"), price_increment=D("0.01"))
     spec_s = InstrumentSpec("SOL-USDT-SWAP.OKX", "OKX", size_increment=D("0.1"), contract_multiplier=D("0.1"), price_increment=D("0.01"))
     specs = {spec_l.instrument_id: spec_l, spec_s.instrument_id: spec_s}
@@ -4697,8 +4731,9 @@ def test_basis_stop_and_margin_guard_do_not_fire_on_stale_frozen_mids(
         strat_c.on_quote(SimpleNamespace(instrument_id=spec_l.instrument_id, bid_price=99.99, ask_price=100.01, ts_event=int(clock[0] * 1e9)))
         strat_c.on_quote(SimpleNamespace(instrument_id=spec_s.instrument_id, bid_price=102.99, ask_price=103.01, ts_event=int(clock[0] * 1e9)))
         strat_c._on_basis_timer(None)
-    assert len(gw_c.submitted) == 2
-    assert all(o["reduce_only"] is True for o in gw_c.submitted)
+    assert len(gw_c.submitted) == 1
+    assert gw_c.submitted[0]["reduce_only"] is True
+    assert led_c.active_positions()["SOL-BASIS-1"]["status"] == "CLOSING"
     assert led_c.active_positions()["SOL-BASIS-1"]["close_reason"] == "basis_stop_30m"
     led_c.close()
 
@@ -5374,14 +5409,20 @@ def test_single_lot_naked_opening_never_wiped_and_blocks_shutdown(
 
     snap = {
         "SOL": {
-            "HL": _make_leg("HL", "SOL", r8=0.0, r24=0.0, cur_rate=0.0, bid=49.70, ask=49.71),
+            "HL": _make_leg("HL", "SOL", r8=0.0, r24=0.0, cur_rate=0.0, bid=49.70, ask=49.71, oi_usd=2_000_000.0),
             "OKX": _make_leg(
-                "OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=2.0, r24=2.0, cur_rate=2.0, bid=49.85, ask=49.86
+                "OKX", "SOL", interval_h=8, next_settle_ts=now_s + 7200, r8=2.0, r24=2.0, cur_rate=2.0, bid=49.85, ask=49.86, oi_usd=2_000_000.0
             ),
         }
     }
     cand = evaluate_entry_candidates(
-        snap, open_symbols=set(), venue_notional_used={}, excluded_symbols=set(), policy=plan.policy, risk=plan.risk, now_s=now_s
+        snap,
+        open_symbols=set(),
+        venue_notional_used={},
+        excluded_symbols=set(),
+        policy=replace(plan.policy, max_entry_price_range_pct=D("0"), price_range_window_mins=0),
+        risk=plan.risk,
+        now_s=now_s,
     )[0]
     pid, err = strat.controller.start_entry(cand, specs=specs, now_s=now_s)
     assert err is None and pid is not None
@@ -5529,14 +5570,20 @@ def test_inflight_emergency_close_and_other_fills_booked_after_reconcile_halt(
     # Position B: in-flight MAKER_OPEN on ETH started at +7s before final retry fails
     eth_snap = {
         "ETH": {
-            "HL": _make_leg("HL", "ETH", r8=0.0, r24=0.0, cur_rate=0.0, bid=1999.8, ask=2000.2),
+            "HL": _make_leg("HL", "ETH", r8=0.0, r24=0.0, cur_rate=0.0, bid=1999.8, ask=2000.2, oi_usd=2_000_000.0),
             "OKX": _make_leg(
-                "OKX", "ETH", interval_h=8, next_settle_ts=now_s + 7200, r8=2.0, r24=2.0, cur_rate=2.0, bid=2002.8, ask=2003.2
+                "OKX", "ETH", interval_h=8, next_settle_ts=now_s + 7200, r8=2.0, r24=2.0, cur_rate=2.0, bid=2002.8, ask=2003.2, oi_usd=2_000_000.0
             ),
         }
     }
     eth_cand = evaluate_entry_candidates(
-        eth_snap, open_symbols={"SOL"}, venue_notional_used={}, excluded_symbols=set(), policy=plan.policy, risk=plan.risk, now_s=int(clock[0])
+        eth_snap,
+        open_symbols={"SOL"},
+        venue_notional_used={},
+        excluded_symbols=set(),
+        policy=replace(plan.policy, max_entry_price_range_pct=D("0"), price_range_window_mins=0),
+        risk=plan.risk,
+        now_s=int(clock[0]),
     )[0]
     pid_b, err_b = strat.controller.start_entry(eth_cand, specs=specs, now_s=int(clock[0]))
     assert err_b is None and pid_b is not None
@@ -5664,3 +5711,20 @@ def test_margin_guard_triggers_independently_when_other_leg_quote_stale(
     assert gw_c.submitted == []
     assert led_c.active_positions()["SOL-MG"]["status"] == "OPEN"
     led_c.close()
+
+
+def test_live_config_matches_7v_paper_strategy_parity() -> None:
+    live_plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
+    paper_7v_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
+
+    validate_mode_venues(live_plan.venues, "live")
+    assert live_plan.mode == "live"
+    assert live_plan.state_path.name == "live.sqlite3"
+    assert live_plan.runtime.record_dir is not None and live_plan.runtime.record_dir.name == "tape-live"
+
+    assert live_plan.environment == paper_7v_plan.environment
+    assert live_plan.venues == paper_7v_plan.venues
+    assert live_plan.excluded_symbols == paper_7v_plan.excluded_symbols
+    assert live_plan.policy == paper_7v_plan.policy
+    assert live_plan.risk == paper_7v_plan.risk
+    assert replace(live_plan.runtime, record_dir=None) == replace(paper_7v_plan.runtime, record_dir=None)

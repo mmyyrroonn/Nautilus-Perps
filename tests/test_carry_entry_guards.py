@@ -113,11 +113,6 @@ def test_entry_guards_config_validation_and_fingerprint_invariance(tmp_path: Pat
             "df25a458172843194323fc36fd47c419499af385837d8c4bc0b401fd92b244e8",
             "c4ce39654987391d2d10cb642396afc6809cbcc77e5faa1bac8f4dd7078b565c",
         ),
-        "carry-live.toml": (
-            "live.sqlite3",
-            "d90851835399132a5d8631b0957970704301853e4c3b146ff5d4497eb274571c",
-            "cd08af1ce66e7b9a582dd01cf511606d2130aada1e6f09db98986163d570dd14",
-        ),
     }
     for cfg_name, (db_name, exp_fp, exp_leg_fp) in unchanged_hashes.items():
         plan = load_carry_plan(REPO_ROOT / "config" / cfg_name)
@@ -130,7 +125,7 @@ def test_entry_guards_config_validation_and_fingerprint_invariance(tmp_path: Pat
         assert norm.legacy_fingerprint() == exp_leg_fp
 
     # Explicit disabled defaults preserve identical fingerprint & legacy_fingerprint across configs.
-    for cfg_name in ("carry-paper.toml", "carry-live.toml", "carry-paper-bitget.toml", "carry-paper-gate.toml"):
+    for cfg_name in ("carry-paper.toml", "carry-paper-bitget.toml", "carry-paper-gate.toml"):
         base_plan = load_carry_plan(REPO_ROOT / "config" / cfg_name)
         base_txt = (REPO_ROOT / "config" / cfg_name).read_text(encoding="utf-8")
         for z_str, z_int in (('"0"', "0"), ('"0.00"', "0"), ("0", "0")):
@@ -155,18 +150,23 @@ def test_entry_guards_config_validation_and_fingerprint_invariance(tmp_path: Pat
     # Stripping #203 additions from carry-paper-7v.toml reproduces exact origin/main (3b23f27) 7V hashes
     # while preserving #212 basis-harvest / edge-ratio settings.
     plan_7v = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
-    assert plan_7v.policy.asset_classes == ("CRYPTO",)
-    assert plan_7v.policy.basis_harvest_min_net_bps == D("25")
-    assert plan_7v.policy.basis_harvest_horizon_h == D("4")
-    assert plan_7v.policy.basis_harvest_confirm_secs == 10
-    assert plan_7v.policy.basis_harvest_bounce_cooldown_secs == 60
-    assert plan_7v.policy.basis_harvest_reentry_cooldown_mins == 30
-    assert plan_7v.policy.entry_min_edge_cost_ratio == D("0.9")
-    assert plan_7v.policy.min_live_carry_bps_h == D("0.75")
-    assert plan_7v.policy.prefer_predicted_funding_rate is True
-    assert plan_7v.policy.max_abs_leg_funding_bps_h == D("15")
-    assert plan_7v.policy.max_entry_price_range_pct == D("10")
-    assert plan_7v.policy.price_range_window_mins == 120
+    plan_live = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
+    for p_7v in (plan_7v, plan_live):
+        assert p_7v.policy.asset_classes == ("CRYPTO",)
+        assert p_7v.policy.basis_harvest_min_net_bps == D("25")
+        assert p_7v.policy.basis_harvest_horizon_h == D("4")
+        assert p_7v.policy.basis_harvest_confirm_secs == 10
+        assert p_7v.policy.basis_harvest_bounce_cooldown_secs == 60
+        assert p_7v.policy.basis_harvest_reentry_cooldown_mins == 30
+        assert p_7v.policy.entry_min_edge_cost_ratio == D("0.9")
+        assert p_7v.policy.min_live_carry_bps_h == D("0.75")
+        assert p_7v.policy.prefer_predicted_funding_rate is True
+        assert p_7v.policy.max_abs_leg_funding_bps_h == D("15")
+        assert p_7v.policy.max_entry_price_range_pct == D("10")
+        assert p_7v.policy.price_range_window_mins == 120
+    norm_live = replace(plan_live, state_path=base_dir / "live.sqlite3")
+    assert norm_live.fingerprint() == "293a9533d390c6bd481e913e433ad0aad2fb6be44f8731b4fc611619551ed522"
+    assert norm_live.legacy_fingerprint() == "20b83d24fec56c52049bd63977321d5048eb2fdb32d1132376638bf3bc63d846"
     pre203_7v = replace(
         plan_7v,
         state_path=base_dir / "paper-7v.sqlite3",

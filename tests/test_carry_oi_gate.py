@@ -98,7 +98,7 @@ def test_min_oi_usd_config_validation_and_fingerprint_invariance(tmp_path: Path)
     live_plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
     paper_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper.toml")
     bitget_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-bitget.toml")
-    assert live_plan.policy.min_oi_usd == D("0")
+    assert live_plan.policy.min_oi_usd == D("500000")
     assert paper_plan.policy.min_oi_usd == D("0")
     assert bitget_plan.policy.min_oi_usd == D("0")
     assert (
@@ -107,7 +107,7 @@ def test_min_oi_usd_config_validation_and_fingerprint_invariance(tmp_path: Path)
     )
     assert (
         replace(live_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/live.sqlite3")).fingerprint()
-        == "d90851835399132a5d8631b0957970704301853e4c3b146ff5d4497eb274571c"
+        == "293a9533d390c6bd481e913e433ad0aad2fb6be44f8731b4fc611619551ed522"
     )
 
     # Adding explicit min_oi_usd = "0" / "0.00" preserves identical fingerprint and legacy_fingerprint.
