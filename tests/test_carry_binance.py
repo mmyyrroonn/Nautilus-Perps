@@ -1,36 +1,62 @@
-"""Unit, loopback WebSocket, paper execution, and safety boundary tests for Binance USDT-M (#183)."""
+"""Unit, native adapter config/strategy, paper execution, and safety boundary tests for Binance USDT-M (#183, #219)."""
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
 from decimal import Decimal
 import gzip
+import hashlib
+import hmac
 import io
 import json
 import os
 from pathlib import Path
-import socket
-import threading
 import time
 from types import SimpleNamespace
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
 
+from nautilus_trader.adapters.binance import (
+    BinanceDataClientConfig,
+    BinanceDataClientFactory,
+    BinanceEnvironment,
+    BinanceExecutionClientConfig,
+    BinanceExecutionClientFactory,
+    BinanceProductType,
+)
+from nautilus_trader.model import (
+    AccountId,
+    CryptoPerpetual,
+    Currency,
+    InstrumentId,
+    Money,
+    OmsType,
+    Price,
+    Quantity,
+    QuoteTick,
+    Symbol,
+)
 import pytest
-import websockets
 
-from src.carry.account_reader import CarryStartupAccountReader, StartupSnapshotError
+from src.carry.account_reader import (
+    CarryStartupAccountReader,
+    StartupSnapshotError,
+    VenueAccountSnapshot,
+    VenueEquitySnapshot,
+    VenueFundingBill,
+    binance_credential_keys,
+    binance_rest_base_url,
+    binance_rest_headers,
+    binance_signed_query,
+)
 from src.carry.binance_public import (
     BINANCE_REST_BASE,
     BINANCE_TESTNET_REST_BASE,
-    BINANCE_WS_PUBLIC_MAINNET,
-    BINANCE_WS_PUBLIC_TESTNET,
-    BinancePublicQuoteFeed,
     binance_instrument_id,
     binance_raw_symbol,
     parse_binance_exchange_info,
 )
+from src.carry.bitget_gateway import RoutingVenueGateway
 from src.carry.cli import main as carry_cli_main
 from src.carry.config import (
     CEX_VENUES,
@@ -49,11 +75,11 @@ from src.carry.funding_feed import (
 from src.carry.ledger import CarryLedger
 from src.carry.recorder import CarryRecorder
 from src.carry.runtime import (
+    _NautilusStrategyGateway,
     _create_carry_strategy,
+    _live_exec_engine_config,
     build_data_clients,
     build_execution_clients,
-    build_live_node,
-    run_node,
 )
 from src.carry.signal import (
     InstrumentSpec,
@@ -74,98 +100,6 @@ def _wait_until(pred: Callable[[], bool], *, timeout: float = 3.0, interval: flo
             return
         time.sleep(interval)
     raise AssertionError(f"condition not met within {timeout}s")
-
-
-class _LoopbackBinanceWsServer:
-    """Thread-hosted local websockets server for deterministic Binance WS integration tests."""
-
-    def __init__(self, on_message: Callable[[Any, str | bytes], Any] | None = None) -> None:
-        self.on_message = on_message
-        self.received_messages: list[str | bytes] = []
-        self.connection_count: int = 0
-        self._connections: set[Any] = set()
-        self._loop: asyncio.AbstractEventLoop | None = None
-        self._server: Any = None
-        self._stop_evt: asyncio.Event | None = None
-        self._ready = threading.Event()
-        self._thread: threading.Thread | None = None
-        self.port: int = 0
-
-    @property
-    def url(self) -> str:
-        return f"ws://127.0.0.1:{self.port}"
-
-    def start(self) -> None:
-        self._thread = threading.Thread(target=self._run, name="test-bn-ws-loopback", daemon=True)
-        self._thread.start()
-        assert self._ready.wait(timeout=3.0)
-
-    def stop(self) -> None:
-        loop = self._loop
-        if loop is not None and not loop.is_closed() and self._stop_evt is not None:
-            loop.call_soon_threadsafe(self._stop_evt.set)
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-
-    def send_json(self, obj: dict[str, Any]) -> None:
-        raw = json.dumps(obj, separators=(",", ":"))
-        loop = self._loop
-        assert loop is not None
-
-        async def _broadcast() -> None:
-            for ws in list(self._connections):
-                await ws.send(raw)
-
-        asyncio.run_coroutine_threadsafe(_broadcast(), loop).result(timeout=2.0)
-
-    def kick_all(self) -> None:
-        loop = self._loop
-        assert loop is not None
-
-        async def _close_all() -> None:
-            for ws in list(self._connections):
-                await ws.close(code=1012, reason="test_restart")
-
-        asyncio.run_coroutine_threadsafe(_close_all(), loop).result(timeout=2.0)
-
-    def _run(self) -> None:
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        self._loop = loop
-        try:
-            loop.run_until_complete(self._serve())
-        finally:
-            loop.close()
-
-    async def _serve(self) -> None:
-        self._stop_evt = asyncio.Event()
-
-        async def _handler(ws: Any) -> None:
-            self.connection_count += 1
-            self._connections.add(ws)
-            try:
-                async for msg in ws:
-                    self.received_messages.append(msg)
-                    if self.on_message is not None:
-                        res = self.on_message(ws, msg)
-                        if asyncio.iscoroutine(res):
-                            await res
-            except Exception:
-                pass
-            finally:
-                self._connections.discard(ws)
-
-        self._server = await websockets.serve(_handler, "127.0.0.1", 0)
-        self.port = int(self._server.sockets[0].getsockname()[1])
-        self._ready.set()
-        await self._stop_evt.wait()
-        for ws in list(self._connections):
-            try:
-                await ws.close()
-            except Exception:
-                pass
-        self._server.close()
-        await self._server.wait_closed()
 
 
 def test_binance_config_and_baseline_fingerprint_preservation(tmp_path: Path) -> None:
@@ -681,73 +615,605 @@ def test_binance_oi_collection_caching_rate_limit_and_error_isolation() -> None:
     assert test_feed._binance_base == BINANCE_TESTNET_REST_BASE
     test_feed.poll_snapshot(now_s=now_s, include_details=False)
     assert any(u.startswith(BINANCE_TESTNET_REST_BASE) for u in testnet_urls)
-    assert BINANCE_WS_PUBLIC_MAINNET != BINANCE_WS_PUBLIC_TESTNET
 
 
-def test_binance_public_quote_feed_loopback_ws_dynamic_subs_and_reconnect() -> None:
-    sub_requests: list[dict[str, Any]] = []
-    fail_next_sub_for: set[str] = {"ETHUSDT"}
+def test_binance_account_reader_env_and_signing_helpers() -> None:
+    assert binance_credential_keys("mainnet") == ("BINANCE_API_KEY", "BINANCE_API_SECRET")
+    assert binance_credential_keys("testnet") == ("BINANCE_TESTNET_API_KEY", "BINANCE_TESTNET_API_SECRET")
+    assert binance_rest_base_url("mainnet") == BINANCE_REST_BASE
+    assert binance_rest_base_url("testnet") == BINANCE_TESTNET_REST_BASE
+    with pytest.raises(ValueError):
+        binance_credential_keys("staging")
+    with pytest.raises(ValueError):
+        binance_rest_base_url("staging")
 
-    def on_msg(ws: Any, msg: str | bytes) -> Any:
-        obj = json.loads(msg)
-        sub_requests.append(obj)
-        method = obj.get("method")
-        req_id = obj.get("id")
-        params = obj.get("params", [])
-        if method == "SUBSCRIBE" and any(p.startswith("ethusdt@") for p in params) and "ETHUSDT" in fail_next_sub_for:
-            fail_next_sub_for.discard("ETHUSDT")
-            return ws.send(json.dumps({"error": {"code": 2, "msg": "retryable"}, "id": req_id}))
-        return ws.send(json.dumps({"result": None, "id": req_id}))
-
-    srv = _LoopbackBinanceWsServer(on_message=on_msg)
-    srv.start()
-    feed = BinancePublicQuoteFeed(
-        ws_url=srv.url,
-        ping_interval_secs=0.2,
-        recv_timeout_secs=1.0,
-        reconnect_backoffs=(0.05,),
-        sub_retry_backoffs=(0.08, 0.15),
+    qs = binance_signed_query(
+        {"symbol": "BTCUSDT", "side": "BUY", "quantity": D("0.0100"), "reduceOnly": False},
+        api_secret="bn-secret-xyz",
+        ts_ms=1700000000123,
+        recv_window=5000,
     )
+    expected_payload = "quantity=0.01&reduceOnly=false&side=BUY&symbol=BTCUSDT&recvWindow=5000&timestamp=1700000000123"
+    expected_sig = hmac.new(b"bn-secret-xyz", expected_payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    assert qs == f"{expected_payload}&signature={expected_sig}"
+    assert binance_rest_headers(api_key="bn-key-123") == {"X-MBX-APIKEY": "bn-key-123"}
+
+
+def test_account_reader_binance_positions_orders_equity_funding_bills_and_toctou() -> None:
+    env = {"BINANCE_API_KEY": "bn-key-123", "BINANCE_API_SECRET": "bn-secret-456"}
+    t0 = 1_800_000_000
+
+    def ok_http(method: str, url: str, *, headers=None, body=None, timeout=10.0) -> Any:
+        assert headers and headers.get("X-MBX-APIKEY") == "bn-key-123"
+        assert "signature=" in url
+        if "/fapi/v1/positionSide/dual" in url:
+            return {"dualSidePosition": False}
+        if "/fapi/v2/positionRisk" in url:
+            return [
+                {"symbol": "BTCUSDT", "positionAmt": "0.05", "positionSide": "BOTH"},
+                {"symbol": "ETHUSDT", "positionAmt": "-1.25", "positionSide": "BOTH"},
+                {"symbol": "SOLUSDT", "positionAmt": "0.0", "positionSide": "BOTH"},
+            ]
+        if "/fapi/v1/openOrders" in url:
+            return [
+                {"symbol": "BTCUSDT", "orderId": 1001},
+                {"symbol": "BTCUSDT", "orderId": 1001},  # duplicate orderId deduped
+                {"symbol": "BTCUSDT", "orderId": 1002},
+                {"symbol": "SOLUSDT", "orderId": 1003},
+            ]
+        if "/fapi/v1/openAlgoOrders" in url:
+            return []
+        if "/fapi/v2/account" in url:
+            return {
+                "totalWalletBalance": "1000.00",
+                "totalUnrealizedProfit": "50.00",
+                "totalMarginBalance": "1050.00",
+                "totalInitialMargin": "210.00",
+                "availableBalance": "840.00",
+            }
+        if "/fapi/v1/income" in url:
+            if f"startTime={t0 * 1000}" in url:
+                rows = [
+                    {
+                        "symbol": "BTCUSDT",
+                        "incomeType": "FUNDING_FEE",
+                        "income": "0.1000",
+                        "asset": "USDT",
+                        "time": (t0 + 100 + i) * 1000,
+                        "tranId": 10_000 + i,
+                    }
+                    for i in range(1000)
+                ]
+                return rows
+            return [
+                {
+                    "symbol": "BTCUSDT",
+                    "incomeType": "FUNDING_FEE",
+                    "income": "-0.2500",
+                    "asset": "USDT",
+                    "time": (t0 + 3600) * 1000,
+                    "tranId": 20_001,
+                }
+            ]
+        raise AssertionError(f"unexpected {method} {url}")
+
+    reader = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=ok_http)
+    snap = reader.fetch_startup_snapshot(("BINANCE",))
+    assert snap.positions == {
+        ("BINANCE", "BTCUSDT-PERP.BINANCE"): D("0.05"),
+        ("BINANCE", "ETHUSDT-PERP.BINANCE"): D("-1.25"),
+    }
+    assert snap.open_orders == {
+        ("BINANCE", "BTCUSDT-PERP.BINANCE"): 2,
+        ("BINANCE", "SOLUSDT-PERP.BINANCE"): 1,
+    }
+
+    eq = reader.fetch_venue_equity("BINANCE", now_s=t0 + 500)
+    assert eq == VenueEquitySnapshot("BINANCE", D("1000.00"), D("1050.00"), D("840.00"), D("0.200000"), t0 + 500)
+
+    bills = reader.fetch_venue_funding_bills("BINANCE", start_ts=t0, end_ts=t0 + 7200)
+    assert len(bills) == 1001
+    assert bills[-1] == VenueFundingBill(
+        venue="BINANCE",
+        symbol="BTC",
+        instrument_id="BTCUSDT-PERP.BINANCE",
+        bill_id="20001",
+        settle_ts=t0 + 3600,
+        funding_usd=D("-0.2500"),
+        asset="USDT",
+    )
+
+    # Hedge mode fail-closed
+    hedge_reader = CarryStartupAccountReader(
+        environment="mainnet",
+        environ=env,
+        http_request=lambda *_a, **_kw: {"dualSidePosition": True},
+    )
+    with pytest.raises(StartupSnapshotError, match="dualSidePosition"):
+        hedge_reader.fetch_startup_snapshot(("BINANCE",))
+
+    # TOCTOU position change fail-closed
+    pos_calls = [0]
+
+    def race_http(method: str, url: str, **kw):
+        if "/fapi/v2/positionRisk" in url:
+            pos_calls[0] += 1
+            return [{"symbol": "BTCUSDT", "positionAmt": "0.1" if pos_calls[0] == 1 else "0.2", "positionSide": "BOTH"}]
+        return ok_http(method, url, **kw)
+
+    with pytest.raises(StartupSnapshotError, match="positions changed"):
+        CarryStartupAccountReader(environment="mainnet", environ=env, http_request=race_http).fetch_startup_snapshot(("BINANCE",))
+
+    # Testnet env isolation + error sanitization
+    with pytest.raises(StartupSnapshotError, match="BINANCE_TESTNET_API_KEY"):
+        CarryStartupAccountReader(environment="testnet", environ=env).fetch_venue_equity("BINANCE")
+
+    def leaky_http(*_a, **_kw):
+        raise StartupSnapshotError("fail https://fapi.binance.com/x key=bn-secret-456")
+
+    with pytest.raises(StartupSnapshotError) as exc_san:
+        CarryStartupAccountReader(environment="mainnet", environ=env, http_request=leaky_http).fetch_venue_equity("BINANCE")
+    assert "bn-secret-456" not in str(exc_san.value)
+    assert "fapi.binance.com" not in str(exc_san.value)
+
+
+def test_account_reader_binance_open_orders_per_symbol_and_open_algo_orders() -> None:
+    env = {"BINANCE_API_KEY": "bn-key-123", "BINANCE_API_SECRET": "bn-secret-456"}
+    algo_mode = {"shape": "list"}
+
+    def ok_http(method: str, url: str, *, headers=None, body=None, timeout=10.0) -> Any:
+        if "/fapi/v1/positionSide/dual" in url:
+            return {"dualSidePosition": False}
+        if "/fapi/v2/positionRisk" in url:
+            return []
+        if "/fapi/v1/openOrders" in url:
+            # Same numeric orderId across different symbols must not collide
+            return [
+                {"symbol": "BTCUSDT", "orderId": 1001},
+                {"symbol": "ETHUSDT", "orderId": 1001},
+                {"symbol": "ETHUSDT", "orderId": 1001},
+            ]
+        if "/fapi/v1/openAlgoOrders" in url:
+            if algo_mode["shape"] == "error":
+                return {"code": -2015, "msg": "Invalid key"}
+            rows = [
+                {"symbol": "BTCUSDT", "algoId": 7001, "algoStatus": "NEW"},
+                {"symbol": "BTCUSDT", "algoId": 7001, "algoStatus": "NEW"},
+                {"symbol": "ETHUSDT", "algoId": 7001, "algoStatus": "TRIGGERING"},
+                {"symbol": "SOLUSDT", "algoId": 7002, "algoStatus": "CANCELED"},
+                {"symbol": "SOLUSDT", "algoId": 7003, "algoStatus": "FILLED"},
+                {"symbol": "SOLUSDT", "algoId": 7004, "algoStatus": "EXPIRED"},
+                {"symbol": "SOLUSDT", "algoId": 7005, "algoStatus": "FINISHED"},
+                {"symbol": "SOLUSDT", "algoId": 7006, "algoStatus": "REJECTED"},
+                {"symbol": "SOLUSDT", "algoId": 7007, "algoStatus": "NEW"},
+            ]
+            return rows if algo_mode["shape"] == "list" else {"orders": rows}
+        raise AssertionError(f"unexpected {method} {url}")
+
+    reader = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=ok_http)
+    snap_list = reader.fetch_startup_snapshot(("BINANCE",))
+    assert snap_list.open_orders == {
+        ("BINANCE", "BTCUSDT-PERP.BINANCE"): 2,
+        ("BINANCE", "ETHUSDT-PERP.BINANCE"): 2,
+        ("BINANCE", "SOLUSDT-PERP.BINANCE"): 1,
+    }
+
+    algo_mode["shape"] = "dict"
+    snap_dict = reader.fetch_startup_snapshot(("BINANCE",))
+    assert snap_dict.open_orders == snap_list.open_orders
+
+    algo_mode["shape"] = "error"
+    with pytest.raises(StartupSnapshotError, match="BINANCE API error"):
+        reader.fetch_startup_snapshot(("BINANCE",))
+
+
+def test_binance_native_data_and_execution_client_builders(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "carry-bn-native.toml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'mode = "live"',
+                'environment = "mainnet"',
+                f'state_path = "{(tmp_path / "live.sqlite3").as_posix()}"',
+                'venues = ["HL", "BINANCE"]',
+                "[runtime]",
+                "update_instruments_interval_mins = 60",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    main_plan = replace(load_carry_plan(cfg_path), venues=("BINANCE",))
+    test_plan = replace(main_plan, environment="testnet")
+    clamped_plan = replace(
+        main_plan,
+        runtime=replace(main_plan.runtime, update_instruments_interval_mins=0),
+    )
+
+    for plan_cur, exp_env, exp_refresh in (
+        (main_plan, BinanceEnvironment.LIVE, 3600),
+        (test_plan, BinanceEnvironment.TESTNET, 3600),
+        (clamped_plan, BinanceEnvironment.LIVE, 60),
+    ):
+        d_clients = build_data_clients(plan_cur)
+        assert len(d_clients) == 1
+        cid, dfac, dcfg = d_clients[0]
+        assert cid == "BINANCE"
+        assert isinstance(dfac, BinanceDataClientFactory)
+        assert isinstance(dcfg, BinanceDataClientConfig)
+        assert dcfg.product_type == BinanceProductType.USD_M
+        assert dcfg.environment == exp_env
+        assert dcfg.instrument_provider.load_all is True
+        assert dcfg.instrument_provider.log_warnings is False
+        assert dcfg.instrument_refresh_interval_secs == exp_refresh
+
+    main_env = {"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s"}
+    test_env = {"BINANCE_TESTNET_API_KEY": "k2", "BINANCE_TESTNET_API_SECRET": "s2"}
+
+    for plan_cur, env_cur, exp_env, exp_refresh in (
+        (main_plan, main_env, BinanceEnvironment.LIVE, 3600),
+        (test_plan, test_env, BinanceEnvironment.TESTNET, 3600),
+        (clamped_plan, main_env, BinanceEnvironment.LIVE, 60),
+    ):
+        e_clients = build_execution_clients(plan_cur, environ=env_cur)
+        assert len(e_clients) == 1
+        cid, efac, ecfg = e_clients[0]
+        assert cid == "BINANCE"
+        assert isinstance(efac, BinanceExecutionClientFactory)
+        assert isinstance(ecfg, BinanceExecutionClientConfig)
+        assert ecfg.account_id == AccountId.from_str("BINANCE-001")
+        assert ecfg.product_type == BinanceProductType.USD_M
+        assert ecfg.environment == exp_env
+        assert ecfg.oms_type == OmsType.NETTING
+        assert ecfg.instrument_provider.load_all is True
+        assert ecfg.instrument_provider.log_warnings is False
+        assert ecfg.instrument_refresh_interval_secs == exp_refresh
+
+    # Strict mainnet/testnet credential namespace isolation
+    with pytest.raises(ValueError, match="BINANCE_API_KEY"):
+        build_execution_clients(main_plan, environ={})
+    with pytest.raises(ValueError, match="BINANCE_API_KEY"):
+        build_execution_clients(main_plan, environ=test_env)
+    with pytest.raises(ValueError, match="BINANCE_TESTNET_API_KEY"):
+        build_execution_clients(test_plan, environ=main_env)
+
+
+def test_binance_native_strategy_routing_specs_subscriptions_quotes_and_bnb_fee(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now_s = 1_800_000_000
+    clock = [float(now_s)]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    # 1. Native live routing (HL + BINANCE -> _NautilusStrategyGateway; 7v -> RoutingVenueGateway for BITGET/GATE only)
+    cfg_2v = tmp_path / "live_2v.toml"
+    cfg_2v.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'mode = "live"',
+                'environment = "mainnet"',
+                f'state_path = "{(tmp_path / "live_2v.sqlite3").as_posix()}"',
+                'venues = ["HL", "BINANCE"]',
+                "[policy]",
+                'route_scope = "ALL"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    plan_2v = load_carry_plan(cfg_2v)
+    led_2v = CarryLedger(plan_2v.state_path, plan_2v.fingerprint(), ledger_domain="live")
     try:
-        feed.subscribe("BTCUSDT-PERP.BINANCE")
-        feed.start()
-        _wait_until(lambda: len(sub_requests) >= 1)
-        assert sub_requests[0]["method"] == "SUBSCRIBE"
-        assert sub_requests[0]["params"] == ["btcusdt@bookTicker"]
-
-        # Raw bookTicker event + combined stream envelope + crossed invalidation + bad ts dropped
-        srv.send_json({"e": "bookTicker", "s": "BTCUSDT", "b": "61000.5", "a": "61001.5", "T": 1700000000123, "E": 1700000000124})
-        srv.send_json({"stream": "btcusdt@bookTicker", "data": {"e": "bookTicker", "s": "BTCUSDT", "b": "61002.0", "a": "61003.0", "T": 1700000000200}})
-        srv.send_json({"e": "bookTicker", "s": "BTCUSDT", "b": "61005.0", "a": "61004.0", "E": 1700000000300})  # crossed -> invalidation
-        srv.send_json({"e": "bookTicker", "s": "BTCUSDT", "b": "61000.0", "a": "61001.0", "E": True})  # bad ts -> dropped
-        _wait_until(lambda: len(feed._quote_queue.queue) >= 3)
-        quotes = feed.drain_quotes()
-        assert quotes == [
-            ("BTCUSDT-PERP.BINANCE", 61000.5, 61001.5, 1700000000124 * 1_000_000),
-            ("BTCUSDT-PERP.BINANCE", 61002.0, 61003.0, 1700000000200 * 1_000_000),
-            ("BTCUSDT-PERP.BINANCE", 0.0, 0.0, 1700000000300 * 1_000_000),
-        ]
-
-        # Dynamic subscribe with initial error triggers retry; dynamic unsubscribe sends UNSUBSCRIBE
-        prev_reqs = len(sub_requests)
-        feed.subscribe("ETHUSDT-PERP.BINANCE")
-        _wait_until(lambda: sum(1 for r in sub_requests[prev_reqs:] if r.get("method") == "SUBSCRIBE" and "ethusdt@bookTicker" in r.get("params", [])) >= 2)
-        logs = feed.drain_logs()
-        assert any(lvl == "WARNING" and "code=2" in msg for lvl, msg in logs)
-
-        feed.unsubscribe("BTCUSDT-PERP.BINANCE")
-        _wait_until(lambda: any(r.get("method") == "UNSUBSCRIBE" and r.get("params") == ["btcusdt@bookTicker"] for r in sub_requests))
-
-        # Reconnect replays remaining desired subscription (ETHUSDT only)
-        prev_len = len(sub_requests)
-        srv.kick_all()
-        _wait_until(lambda: srv.connection_count >= 2 and len(sub_requests) > prev_len)
-        replayed = {p for r in sub_requests[prev_len:] if r.get("method") == "SUBSCRIBE" for p in r.get("params", [])}
-        assert replayed == {"ethusdt@bookTicker"}
+        strat_2v = _create_carry_strategy(plan_2v, led_2v, mode="live")
+        assert not hasattr(strat_2v, "binance_quote_feed")
+        assert not hasattr(strat_2v, "binance_gateway")
+        assert isinstance(strat_2v.gateway, _NautilusStrategyGateway)
     finally:
-        feed.stop(timeout=2.0)
-        srv.stop()
-    assert not feed.alive()
+        led_2v.close()
+
+    plan_7v_live = replace(
+        load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml"),
+        mode="live",
+        state_path=tmp_path / "live_7v.sqlite3",
+    )
+    led_7v = CarryLedger(plan_7v_live.state_path, plan_7v_live.fingerprint(), ledger_domain="live")
+    try:
+        strat_7v = _create_carry_strategy(
+            plan_7v_live,
+            led_7v,
+            mode="live",
+            environ={
+                "BITGET_API_KEY": "k",
+                "BITGET_API_SECRET": "s",
+                "BITGET_API_PASSPHRASE": "p",
+                "GATE_API_KEY": "k",
+                "GATE_API_SECRET": "s",
+            },
+        )
+        assert not hasattr(strat_7v, "binance_quote_feed")
+        assert not hasattr(strat_7v, "binance_gateway")
+        assert isinstance(strat_7v.gateway, RoutingVenueGateway)
+        assert set(strat_7v.gateway.venue_gateways.keys()) == {"BITGET", "GATE"}
+    finally:
+        led_7v.close()
+
+    # 2. _specs_from_cache uses cache.instruments() exclusively for BINANCE (ignores feed._binance_specs)
+    cfg_paper = tmp_path / "paper_2v.toml"
+    cfg_paper.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'mode = "paper"',
+                'environment = "mainnet"',
+                f'state_path = "{(tmp_path / "paper_2v.sqlite3").as_posix()}"',
+                'venues = ["HL", "BINANCE"]',
+                "[policy]",
+                'route_scope = "ALL"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    plan_p = load_carry_plan(cfg_paper)
+    led_p = CarryLedger(plan_p.state_path, plan_p.fingerprint(), ledger_domain="paper")
+    try:
+        strat = _create_carry_strategy(plan_p, led_p, mode="paper")
+        monkeypatch.setattr(
+            type(strat),
+            "log",
+            property(lambda _s: SimpleNamespace(info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None, debug=lambda *_: None)),
+        )
+        bn_iid = "BTCUSDT-PERP.BINANCE"
+        bn_inst = CryptoPerpetual(
+            instrument_id=InstrumentId.from_str(bn_iid),
+            raw_symbol=Symbol("BTCUSDT"),
+            base_currency=Currency.from_str("BTC"),
+            quote_currency=Currency.from_str("USDT"),
+            settlement_currency=Currency.from_str("USDT"),
+            is_inverse=False,
+            price_precision=1,
+            size_precision=3,
+            price_increment=Price.from_str("0.1"),
+            size_increment=Quantity.from_str("0.001"),
+            min_quantity=Quantity.from_str("0.001"),
+            min_notional=Money.from_str("5.0 USDT"),
+            ts_event=0,
+            ts_init=0,
+        )
+        strat.feed._binance_specs = {
+            "STALEUSDT-PERP.BINANCE": InstrumentSpec(
+                "STALEUSDT-PERP.BINANCE", "BINANCE", size_increment=D("1"), price_increment=D("1")
+            )
+        }
+        cache_specs = type(strat)._specs_from_cache(
+            SimpleNamespace(
+                cache=SimpleNamespace(instruments=lambda: [bn_inst]),
+                feed=strat.feed,
+                paper_gateway=strat.paper_gateway,
+                live_mids={bn_iid: 60000.0},
+            )
+        )
+        assert list(cache_specs.keys()) == [bn_iid]
+        assert cache_specs[bn_iid].size_increment == D("0.001")
+        assert cache_specs[bn_iid].min_notional_usd == D("5")
+
+        # 3. Native subscribe_quotes / unsubscribe_quotes for *.BINANCE
+        sub_calls: list[str] = []
+        unsub_calls: list[str] = []
+        monkeypatch.setattr(strat, "subscribe_quotes", lambda iid_obj: sub_calls.append(str(iid_obj)))
+        monkeypatch.setattr(strat, "unsubscribe_quotes", lambda iid_obj: unsub_calls.append(str(iid_obj)))
+        hl_leg = _make_leg("HL", "BTC", r8=0.0, r24=0.0, bid=59999.0, ask=60001.0, prev_1h=60000.0)
+        bn_leg = LegMarketInfo(
+            venue="BINANCE", symbol="BTC", raw_symbol="BTCUSDT", instrument_id=bn_iid,
+            asset_class="CRYPTO", interval_h=8, next_settle_ts=now_s + 7200, r8_bps_h=2.0, r24_bps_h=2.0,
+            current_rate_bps_h=2.0, mark_price=60000.0, prev_1h_price=60000.0, bid=59999.0, ask=60001.0,
+            vol24_usd=50_000_000.0, vol1h_usd=1_000_000.0, fetched_ts=now_s, oi_usd=10_000_000.0,
+        )
+        strat._specs_from_cache = lambda: {
+            hl_leg.instrument_id: InstrumentSpec(hl_leg.instrument_id, "HL", size_increment=D("0.001"), price_increment=D("1")),
+            bn_iid: cache_specs[bn_iid],
+        }
+        strat._apply_slow_snapshot({"BTC": {"HL": hl_leg, "BINANCE": bn_leg}}, poll_ts_s=now_s)
+        assert bn_iid in sub_calls
+        assert hl_leg.instrument_id in sub_calls
+
+        clock[0] = float(now_s + 601)
+        strat._apply_slow_snapshot({}, poll_ts_s=now_s + 601)
+        assert bn_iid in unsub_calls
+
+        # 4. Native QuoteTick ingestion + zero bid_size/ask_size eviction + mock tick compatibility
+        nt_bn_iid = InstrumentId.from_str(bn_iid)
+        strat.on_quote(
+            QuoteTick(
+                nt_bn_iid,
+                Price.from_str("60000.0"),
+                Price.from_str("60002.0"),
+                Quantity.from_str("1.500"),
+                Quantity.from_str("2.000"),
+                (now_s + 602) * 1_000_000_000,
+                (now_s + 602) * 1_000_000_000,
+            )
+        )
+        assert strat.live_quotes[bn_iid] == (60000.0, 60002.0)
+
+        clock[0] = float(now_s + 603)
+        strat.on_quote(
+            QuoteTick(
+                nt_bn_iid,
+                Price.from_str("60000.0"),
+                Price.from_str("60002.0"),
+                Quantity.from_str("1.500"),
+                Quantity.from_str("0.000"),
+                (now_s + 603) * 1_000_000_000,
+                (now_s + 603) * 1_000_000_000,
+            )
+        )
+        assert bn_iid not in strat.live_quotes
+
+        clock[0] = float(now_s + 604)
+        strat.on_quote(
+            SimpleNamespace(
+                instrument_id=bn_iid,
+                bid_price=60002.0,
+                ask_price=60003.0,
+                ts_event=(now_s + 604) * 1_000_000_000,
+            )
+        )
+        assert strat.live_quotes[bn_iid] == (60002.0, 60003.0)
+
+        clock[0] = float(now_s + 605)
+        strat.on_quote(
+            QuoteTick(
+                nt_bn_iid,
+                Price.from_str("60002.0"),
+                Price.from_str("60003.0"),
+                Quantity.from_str("0.000"),
+                Quantity.from_str("1.000"),
+                (now_s + 605) * 1_000_000_000,
+                (now_s + 605) * 1_000_000_000,
+            )
+        )
+        assert bn_iid not in strat.live_quotes
+    finally:
+        led_p.close()
+
+    # 5. Non-USD (BNB) fill commission invalidation -> _order_fee_invalid + schedule bps fallback
+    led_fee = CarryLedger(plan_2v.state_path, plan_2v.fingerprint(), ledger_domain="live")
+    try:
+        strat_fee = _create_carry_strategy(plan_2v, led_fee, mode="live")
+        strat_fee.reconciled = True
+        monkeypatch.setattr(
+            type(strat_fee),
+            "log",
+            property(lambda _s: SimpleNamespace(info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None, debug=lambda *_: None)),
+        )
+        pid = "POS-BN-FEE-1"
+        coid_bnb = "coid-bn-bnb-1"
+        coid_usdt = "coid-bn-usdt-1"
+        led_fee.create_position(
+            position_id=pid,
+            symbol="BTC",
+            long_venue="HL",
+            short_venue="BINANCE",
+            iid_long="BTC-USD-PERP.HYPERLIQUID",
+            iid_short="BTCUSDT-PERP.BINANCE",
+            opened_ts=now_s,
+            entry_l=60000.0,
+            entry_s=60000.0,
+            entry_basis_bps=0.0,
+            target_base_qty=D("0.1"),
+        )
+        led_fee.register_order_intent(
+            client_order_id=coid_bnb,
+            position_id=pid,
+            venue="BINANCE",
+            instrument_id="BTCUSDT-PERP.BINANCE",
+            side="SELL",
+            role="HEDGE_SHORT",
+            order_type="MARKET",
+            qty_contracts=D("0.1"),
+            base_qty=D("0.1"),
+            price=D("60000"),
+            ts_s=now_s,
+        )
+        led_fee.update_order_state(
+            coid_bnb,
+            status="FILLED",
+            filled_base_qty=D("0.1"),
+            fill_price=D("60000"),
+            fee_usd=D("0.50"),
+            ts_s=now_s,
+        )
+        led_fee.register_order_intent(
+            client_order_id=coid_usdt,
+            position_id=pid,
+            venue="BINANCE",
+            instrument_id="BTCUSDT-PERP.BINANCE",
+            side="BUY",
+            role="CLOSE_SHORT",
+            order_type="LIMIT",
+            qty_contracts=D("0.1"),
+            base_qty=D("0.1"),
+            price=D("60000"),
+            ts_s=now_s + 10,
+        )
+        led_fee.update_order_state(
+            coid_usdt,
+            status="FILLED",
+            filled_base_qty=D("0.1"),
+            fill_price=D("60000"),
+            ts_s=now_s + 10,
+        )
+
+        # Mock cache orders for _NautilusStrategyGateway.poll_order
+        mock_orders = {
+            coid_bnb: SimpleNamespace(
+                instrument_id=InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
+                filled_qty="0.1",
+                avg_px="60000",
+                status="FILLED",
+                venue_order_id="v-bnb-1",
+                commissions=lambda: [Money.from_str("0.001 BNB")],
+            ),
+            coid_usdt: SimpleNamespace(
+                instrument_id=InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
+                filled_qty="0.1",
+                avg_px="60000",
+                status="FILLED",
+                venue_order_id="v-usdt-1",
+                commissions=lambda: [Money.from_str("1.20 USDT")],
+            ),
+        }
+        monkeypatch.setattr(
+            type(strat_fee),
+            "cache",
+            property(
+                lambda _s: SimpleNamespace(
+                    order=lambda cid: mock_orders.get(str(cid)),
+                    instrument=lambda _iid: None,
+                )
+            ),
+        )
+
+        # BNB fill clears prior fee_usd and marks order invalid so schedule fallback applies
+        strat_fee.on_order_filled(
+            SimpleNamespace(
+                client_order_id=coid_bnb,
+                trade_id="bn-bnb-fill-1",
+                commission=Money.from_str("0.001 BNB"),
+            )
+        )
+        assert coid_bnb in strat_fee._order_fee_invalid
+        assert coid_bnb not in strat_fee._order_fill_fees_usd
+        bnb_row = led_fee.conn.execute("SELECT fee_usd FROM orders WHERE client_order_id=?", (coid_bnb,)).fetchone()
+        assert bnb_row["fee_usd"] is None
+        bnb_ack = strat_fee.gateway.poll_order(
+            client_order_id=coid_bnb, venue="BINANCE", instrument_id="BTCUSDT-PERP.BINANCE"
+        )
+        assert bnb_ack.status == "FILLED" and bnb_ack.fee_usd is None
+
+        # USDT fill persists exact USD commission
+        strat_fee.on_order_filled(
+            SimpleNamespace(
+                client_order_id=coid_usdt,
+                trade_id="bn-usdt-fill-1",
+                commission=Money.from_str("1.20 USDT"),
+            )
+        )
+        assert strat_fee._order_fill_fees_usd[coid_usdt] == D("1.20000000")
+        usdt_ack = strat_fee.gateway.poll_order(
+            client_order_id=coid_usdt, venue="BINANCE", instrument_id="BTCUSDT-PERP.BINANCE"
+        )
+        assert usdt_ack.fee_usd == D("1.20000000")
+
+        # Ledger compute_position_fee_usd combines BINANCE taker fallback on coid_bnb (0.1*60000*5/10000 = 3.0) + recorded 1.20 = 4.20
+        pos_fee = led_fee.compute_position_fee_usd(
+            pid,
+            maker_fee_bps_by_venue=plan_2v.policy.maker_fee_bps_by_venue,
+            taker_fee_bps_by_venue=plan_2v.policy.taker_fee_bps_by_venue,
+        )
+        assert pos_fee == D("4.20000000")
+    finally:
+        led_fee.close()
 
 
 def test_binance_paper_alignment_strategy_ws_bbo_fill_and_recorder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -780,16 +1246,16 @@ def test_binance_paper_alignment_strategy_ws_bbo_fill_and_recorder(tmp_path: Pat
         encoding="utf-8",
     )
     plan = load_carry_plan(cfg_path)
-    assert build_data_clients(plan) != []
-    assert build_data_clients(replace(plan, venues=("BINANCE",))) == []
+    assert len(build_data_clients(plan)) == 2
+    bn_only_clients = build_data_clients(replace(plan, venues=("BINANCE",)))
+    assert len(bn_only_clients) == 1 and bn_only_clients[0][0] == "BINANCE"
 
     now_s = 1_800_000_000
     monkeypatch.setattr(time, "time", lambda: float(now_s))
 
     led = CarryLedger(plan.state_path, plan.fingerprint(), ledger_domain="paper")
     rec = CarryRecorder(rec_dir)
-    bn_feed = BinancePublicQuoteFeed(ws_url="ws://127.0.0.1:9")
-    strat = _create_carry_strategy(plan, led, mode="paper", recorder=rec, binance_quote_feed=bn_feed)
+    strat = _create_carry_strategy(plan, led, mode="paper", recorder=rec)
     monkeypatch.setattr(
         type(strat),
         "log",
@@ -798,21 +1264,38 @@ def test_binance_paper_alignment_strategy_ws_bbo_fill_and_recorder(tmp_path: Pat
 
     spec_hl_sol = InstrumentSpec("SOL-USD-PERP.HYPERLIQUID", "HL", size_increment=D("0.01"), price_increment=D("0.01"))
     spec_bn_sol = InstrumentSpec("SOLUSDT-PERP.BINANCE", "BINANCE", size_increment=D("0.01"), min_quantity=D("0.01"), min_notional_usd=D("5"), price_increment=D("0.01"))
-    strat.feed._binance_specs = {spec_bn_sol.instrument_id: spec_bn_sol}
+    bn_inst_sol = CryptoPerpetual(
+        instrument_id=InstrumentId.from_str(spec_bn_sol.instrument_id),
+        raw_symbol=Symbol("SOLUSDT"),
+        base_currency=Currency.from_str("SOL"),
+        quote_currency=Currency.from_str("USDT"),
+        settlement_currency=Currency.from_str("USDT"),
+        is_inverse=False,
+        price_precision=2,
+        size_precision=2,
+        price_increment=Price.from_str("0.01"),
+        size_increment=Quantity.from_str("0.01"),
+        min_quantity=Quantity.from_str("0.01"),
+        min_notional=Money.from_str("5.0 USDT"),
+        ts_event=0,
+        ts_init=0,
+    )
     assert strat.paper_gateway is not None
     strat.live_mids[spec_bn_sol.instrument_id] = 100.2
     merged_specs = type(strat)._specs_from_cache(
         SimpleNamespace(
-            cache=SimpleNamespace(instruments=lambda: []),
+            cache=SimpleNamespace(instruments=lambda: [bn_inst_sol]),
             feed=strat.feed,
             paper_gateway=strat.paper_gateway,
             live_mids=strat.live_mids,
         )
     )
-    assert merged_specs == {spec_bn_sol.instrument_id: spec_bn_sol}
+    assert merged_specs[spec_bn_sol.instrument_id].size_increment == D("0.01")
     assert spec_bn_sol.instrument_id in strat.paper_gateway.specs
 
-    # Wire full cache + dynamic WS subscribe/unsubscribe + PaperVenueGateway BBO fill + CarryRecorder
+    # Wire full cache + native subscribe_quotes + PaperVenueGateway BBO fill + CarryRecorder
+    subscribed_iids: list[str] = []
+    monkeypatch.setattr(strat, "subscribe_quotes", lambda iid_obj: subscribed_iids.append(str(iid_obj)))
     strat._specs_from_cache = lambda: {
         spec_hl_sol.instrument_id: spec_hl_sol,
         spec_bn_sol.instrument_id: spec_bn_sol,
@@ -831,22 +1314,41 @@ def test_binance_paper_alignment_strategy_ws_bbo_fill_and_recorder(tmp_path: Pat
     assert _cex_entry_blackout_hit(hl_leg, bn_pay_soon, plan.policy, now_s) is True
 
     bn_leg = LegMarketInfo(**{**bn_pay_soon.__dict__, "next_settle_ts": now_s + 7200, "current_rate_bps_h": 2.0})
-    # Push Binance WS quote -> drain -> live_quotes + fast_bbo
-    bn_feed._enqueue_quote((spec_bn_sol.instrument_id, 100.19, 100.21, now_s * 1_000_000_000))
-    strat._drain_external_events()
+    nt_bn_sol_iid = InstrumentId.from_str(spec_bn_sol.instrument_id)
+    # Push native Binance QuoteTick -> on_quote -> live_quotes + fast_bbo
+    strat.on_quote(
+        QuoteTick(
+            nt_bn_sol_iid,
+            Price.from_str("100.19"),
+            Price.from_str("100.21"),
+            Quantity.from_str("10.00"),
+            Quantity.from_str("10.00"),
+            now_s * 1_000_000_000,
+            now_s * 1_000_000_000,
+        )
+    )
     assert strat.live_quotes[spec_bn_sol.instrument_id] == (100.19, 100.21)
 
-    # Apply slow snapshot: subscribes SOLUSDT-PERP.BINANCE via binance_quote_feed, records slow_snapshots with oi, and opens position
+    # Apply slow snapshot: subscribes SOLUSDT-PERP.BINANCE via native subscribe_quotes, records slow_snapshots with oi, and opens position
     strat._apply_slow_snapshot({"SOL": {"HL": hl_leg, "BINANCE": bn_leg}}, poll_ts_s=now_s)
-    assert spec_bn_sol.instrument_id in bn_feed._desired_subs
+    assert spec_bn_sol.instrument_id in subscribed_iids
     active_pos = led.active_positions()
     assert len(active_pos) == 1
     pid = next(iter(active_pos))
     assert active_pos[pid]["short_venue"] == "BINANCE"
 
     # Crossing maker quote on HL fills HL maker + Binance IOC hedge via PaperVenueGateway
-    bn_feed._enqueue_quote((spec_bn_sol.instrument_id, 100.20, 100.22, (now_s + 1) * 1_000_000_000))
-    strat._drain_external_events()
+    strat.on_quote(
+        QuoteTick(
+            nt_bn_sol_iid,
+            Price.from_str("100.20"),
+            Price.from_str("100.22"),
+            Quantity.from_str("10.00"),
+            Quantity.from_str("10.00"),
+            (now_s + 1) * 1_000_000_000,
+            (now_s + 1) * 1_000_000_000,
+        )
+    )
     strat._ingest_quote(spec_hl_sol.instrument_id, 99.97, 99.99, (now_s + 1) * 1_000_000_000)
     pos_open = led.active_positions()[pid]
     assert D(pos_open["long_base_qty"]) > 0 and D(pos_open["short_base_qty"]) == D(pos_open["long_base_qty"])
@@ -901,9 +1403,16 @@ def test_binance_rejected_in_live_and_readonly_boundaries(tmp_path: Path, capsys
     live_plan = load_carry_plan(live_cfg)
     ro_plan = load_carry_plan(ro_cfg)
 
-    # build_data_clients & build_execution_clients skip BINANCE cleanly
-    assert build_data_clients(replace(live_plan, venues=("BINANCE",))) == []
-    assert build_execution_clients(replace(live_plan, venues=("BINANCE",)), environ={}) == []
+    # build_data_clients emits native BINANCE client; build_execution_clients requires BINANCE creds
+    bn_dc = build_data_clients(replace(live_plan, venues=("BINANCE",)))
+    assert len(bn_dc) == 1 and bn_dc[0][0] == "BINANCE"
+    with pytest.raises(ValueError, match="BINANCE_API_KEY"):
+        build_execution_clients(replace(live_plan, venues=("BINANCE",)), environ={})
+    bn_ec = build_execution_clients(
+        replace(live_plan, venues=("BINANCE",)),
+        environ={"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s"},
+    )
+    assert len(bn_ec) == 1 and bn_ec[0][0] == "BINANCE"
 
     # CLI permits --dry-run for live/readonly with BINANCE while still requiring --execute-live for --mode live --run
     for argv, exp_rc in (
@@ -916,16 +1425,14 @@ def test_binance_rejected_in_live_and_readonly_boundaries(tmp_path: Path, capsys
         capsys.readouterr()
         assert rc == exp_rc
 
-    # Strategy builds BinanceVenueGateway + RoutingVenueGateway in live mode, and skips gateway in readonly mode
+    # Strategy uses native _NautilusStrategyGateway for HL + BINANCE in both live and readonly modes
     for plan_cur, mode_cur in ((live_plan, "live"), (ro_plan, "readonly")):
         tmp_led = CarryLedger(tmp_path / f"led_{mode_cur}.sqlite3", plan_cur.fingerprint(), ledger_domain="live")
         try:
             strat = _create_carry_strategy(plan_cur, tmp_led, mode=mode_cur)
-            if mode_cur == "live":
-                assert strat.binance_gateway is not None
-                assert strat.gateway.venue_gateways.get("BINANCE") is strat.binance_gateway
-            else:
-                assert strat.binance_gateway is None
+            assert not hasattr(strat, "binance_gateway")
+            assert not hasattr(strat, "binance_quote_feed")
+            assert isinstance(strat.gateway, _NautilusStrategyGateway)
         finally:
             tmp_led.close()
 
@@ -1013,28 +1520,42 @@ def test_binance_withdrawn_book_side_invalidation_and_rest_missing_side(
     )
     plan = load_carry_plan(cfg_path)
     led = CarryLedger(plan.state_path, plan.fingerprint(), ledger_domain="paper")
-    bn_ws = BinancePublicQuoteFeed(ws_url="ws://127.0.0.1:9")
-    strat = _create_carry_strategy(plan, led, mode="paper", binance_quote_feed=bn_ws)
+    strat = _create_carry_strategy(plan, led, mode="paper")
     try:
         iid = "BTCUSDT-PERP.BINANCE"
+        nt_iid = InstrumentId.from_str(iid)
         assert strat.paper_gateway is not None
         spec_bn = InstrumentSpec(iid, "BINANCE", size_increment=D("0.001"), price_increment=D("0.1"))
         strat.paper_gateway.register_spec(spec_bn)
 
         # Valid quote admitted
-        bn_ws._handle_public_message(
-            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "99", "B": "5", "a": "101", "A": "4", "E": now_s * 1000})
+        strat.on_quote(
+            QuoteTick(
+                nt_iid,
+                Price.from_str("99.0"),
+                Price.from_str("101.0"),
+                Quantity.from_str("5.000"),
+                Quantity.from_str("4.000"),
+                now_s * 1_000_000_000,
+                now_s * 1_000_000_000,
+            )
         )
-        strat._drain_external_events()
         assert strat.live_quotes[iid] == (99.0, 101.0)
         assert strat.paper_gateway.quotes[iid] == (D("99.0"), D("101.0"))
 
         # Zero-qty ask invalidates quote; PaperVenueGateway IOC buy refuses to fill
         clock[0] = float(now_s + 1)
-        bn_ws._handle_public_message(
-            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "99", "B": "5", "a": "101", "A": "0", "E": (now_s + 1) * 1000})
+        strat.on_quote(
+            QuoteTick(
+                nt_iid,
+                Price.from_str("99.0"),
+                Price.from_str("101.0"),
+                Quantity.from_str("5.000"),
+                Quantity.from_str("0.000"),
+                (now_s + 1) * 1_000_000_000,
+                (now_s + 1) * 1_000_000_000,
+            )
         )
-        strat._drain_external_events()
         assert iid not in strat.live_quotes
         assert iid not in strat.live_mids
         assert iid not in strat.paper_gateway.quotes
@@ -1062,10 +1583,17 @@ def test_binance_withdrawn_book_side_invalidation_and_rest_missing_side(
 
         # Newer valid quote recovers, and subsequent zero-price ask invalidates again
         clock[0] = float(now_s + 3)
-        bn_ws._handle_public_message(
-            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "99", "B": "2", "a": "101", "A": "2", "E": (now_s + 3) * 1000})
+        strat.on_quote(
+            QuoteTick(
+                nt_iid,
+                Price.from_str("99.0"),
+                Price.from_str("101.0"),
+                Quantity.from_str("2.000"),
+                Quantity.from_str("2.000"),
+                (now_s + 3) * 1_000_000_000,
+                (now_s + 3) * 1_000_000_000,
+            )
         )
-        strat._drain_external_events()
         assert strat.paper_gateway.quotes[iid] == (D("99.0"), D("101.0"))
 
         # Stale invalidation (ts=now_s+2 < live_quote_ts=now_s+3) cannot clobber newer valid quote
@@ -1074,10 +1602,17 @@ def test_binance_withdrawn_book_side_invalidation_and_rest_missing_side(
 
         # Fresh zero-price ask (ts=now_s+4) evicts cleanly
         clock[0] = float(now_s + 4)
-        bn_ws._handle_public_message(
-            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "99", "B": "2", "a": "0", "A": "0", "E": (now_s + 4) * 1000})
+        strat.on_quote(
+            QuoteTick(
+                nt_iid,
+                Price.from_str("99.0"),
+                Price.from_str("0.0"),
+                Quantity.from_str("2.000"),
+                Quantity.from_str("0.000"),
+                (now_s + 4) * 1_000_000_000,
+                (now_s + 4) * 1_000_000_000,
+            )
         )
-        strat._drain_external_events()
         assert iid not in strat.live_quotes and iid not in strat.paper_gateway.quotes
     finally:
         led.close()
@@ -1159,7 +1694,7 @@ def test_binance_removed_funding_info_override_expires_and_resolves_from_history
     assert snap3["SOL"]["BINANCE"].current_rate_bps_h == pytest.approx(1.0)
 
 
-def test_binance_non_ascii_symbol_parsing_rest_encoding_and_ws_subscription() -> None:
+def test_binance_non_ascii_symbol_parsing_and_rest_encoding() -> None:
     now_s = 1_800_000_000
     raw_sym = "币安人生USDT"
     expected_iid = "币安人生USDT-PERP.BINANCE"
@@ -1221,31 +1756,6 @@ def test_binance_non_ascii_symbol_parsing_rest_encoding_and_ws_subscription() ->
     for ep in ("fundingRate", "klines", "openInterest"):
         matched = [u for u in seen_urls if f"/fapi/v1/{ep}" in u]
         assert matched and all(f"symbol={encoded_q}" in u for u in matched)
-
-    # WS subscribe & quote parse for non-ASCII symbol
-    raw_frames: list[str] = []
-
-    def on_msg(ws: Any, msg: str | bytes) -> Any:
-        raw_text = msg.decode("utf-8") if isinstance(msg, bytes) else msg
-        raw_frames.append(raw_text)
-        obj = json.loads(raw_text)
-        return ws.send(json.dumps({"result": None, "id": obj["id"]}))
-
-    srv = _LoopbackBinanceWsServer(on_message=on_msg)
-    srv.start()
-    ws_feed = BinancePublicQuoteFeed(ws_url=srv.url)
-    try:
-        ws_feed.subscribe(expected_iid)
-        ws_feed.start()
-        _wait_until(lambda: len(raw_frames) >= 1)
-        assert f"{raw_sym.lower()}@bookTicker" in raw_frames[0]
-        assert "\\u" not in raw_frames[0]
-        srv.send_json({"e": "bookTicker", "s": raw_sym, "b": "0.1499", "B": "100", "a": "0.1501", "A": "200", "E": now_s * 1000})
-        _wait_until(lambda: len(ws_feed._quote_queue.queue) >= 1)
-        assert ws_feed.drain_quotes() == [(expected_iid, 0.1499, 0.1501, now_s * 1_000_000_000)]
-    finally:
-        ws_feed.stop(timeout=2.0)
-        srv.stop()
 
 
 def test_binance_klines_selects_completed_1h_bars_relative_to_now_s() -> None:
@@ -1365,59 +1875,6 @@ def test_binance_http_418_retry_after_shared_cooldown_preserves_other_venues() -
     assert snap_ok["BTC"]["BINANCE"].oi_usd == pytest.approx(100_000.0 * 60000.0)
 
 
-def test_binance_ws_stop_cancels_stalled_handshake_cleanly() -> None:
-    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv_sock.bind(("127.0.0.1", 0))
-    srv_sock.listen(4)
-    port = srv_sock.getsockname()[1]
-    accepted: list[socket.socket] = []
-    accept_evt = threading.Event()
-    stop_accept = threading.Event()
-    received_bytes = bytearray()
-
-    def _acceptor() -> None:
-        srv_sock.settimeout(0.05)
-        while not stop_accept.is_set():
-            try:
-                conn, _addr = srv_sock.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            conn.settimeout(0.05)
-            accepted.append(conn)
-            accept_evt.set()
-            try:
-                chunk = conn.recv(4096)
-                if chunk:
-                    received_bytes.extend(chunk)
-            except OSError:
-                pass
-
-    t = threading.Thread(target=_acceptor, daemon=True)
-    t.start()
-    feed = BinancePublicQuoteFeed(ws_url=f"ws://127.0.0.1:{port}", reconnect_backoffs=(0.05,))
-    try:
-        feed.subscribe("BTCUSDT-PERP.BINANCE")
-        feed.start()
-        assert accept_evt.wait(timeout=2.0)
-        t0 = time.monotonic()
-        feed.stop(timeout=1.5)
-        elapsed = time.monotonic() - t0
-        assert elapsed < 1.2
-        assert not feed.alive()
-        assert b"SUBSCRIBE" not in bytes(received_bytes)
-    finally:
-        stop_accept.set()
-        for c in accepted:
-            try:
-                c.close()
-            except OSError:
-                pass
-        srv_sock.close()
-        t.join(timeout=2.0)
-
-
 def test_binance_withdrawn_ask_blocks_emergency_close_market_buy_until_bbo_returns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1442,8 +1899,7 @@ def test_binance_withdrawn_ask_blocks_emergency_close_market_buy_until_bbo_retur
     monkeypatch.setattr(time, "time", lambda: clock[0])
 
     led = CarryLedger(bn_plan.state_path, bn_plan.fingerprint(), ledger_domain="paper")
-    bn_ws = BinancePublicQuoteFeed(ws_url="ws://127.0.0.1:9")
-    strat = _create_carry_strategy(bn_plan, led, mode="paper", binance_quote_feed=bn_ws)
+    strat = _create_carry_strategy(bn_plan, led, mode="paper")
     monkeypatch.setattr(
         type(strat),
         "log",
@@ -1452,6 +1908,7 @@ def test_binance_withdrawn_ask_blocks_emergency_close_market_buy_until_bbo_retur
     try:
         iid_hl = "BTC-USD-PERP.HYPERLIQUID"
         iid_bn = "BTCUSDT-PERP.BINANCE"
+        nt_iid_bn = InstrumentId.from_str(iid_bn)
         spec_hl = InstrumentSpec(iid_hl, "HL", size_increment=D("0.001"), price_increment=D("0.1"))
         spec_bn = InstrumentSpec(iid_bn, "BINANCE", size_increment=D("0.001"), price_increment=D("0.1"))
         specs = {iid_hl: spec_hl, iid_bn: spec_bn}
@@ -1476,18 +1933,34 @@ def test_binance_withdrawn_ask_blocks_emergency_close_market_buy_until_bbo_retur
         )
         led.update_position_status(pid, status="OPEN", ts_s=now_s - 600, long_base_qty=qty, short_base_qty=qty)
 
-        # Valid two-sided WS BBOs at T, then Binance ask withdraws (A="0") at T + 1
+        # Valid two-sided WS BBOs at T, then Binance ask withdraws (ask_size=0) at T + 1
         strat._ingest_quote(iid_hl, 59999.0, 60001.0, now_s * 1_000_000_000)
-        bn_ws._handle_public_message(
-            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "59999", "B": "10", "a": "60001", "A": "10", "E": now_s * 1000})
+        q_open = QuoteTick(
+            nt_iid_bn,
+            Price.from_str("59999.0"),
+            Price.from_str("60001.0"),
+            Quantity.from_str("10.000"),
+            Quantity.from_str("10.000"),
+            now_s * 1_000_000_000,
+            now_s * 1_000_000_000,
         )
-        strat._drain_external_events()
-        assert strat.paper_gateway.quotes[iid_bn] == (D("59999"), D("60001"))
+        strat.on_quote(q_open)
+        assert strat.paper_gateway.quotes[iid_bn] == (
+            D(str(float(q_open.bid_price))),
+            D(str(float(q_open.ask_price))),
+        )
 
-        bn_ws._handle_public_message(
-            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "59999", "B": "10", "a": "60001", "A": "0", "E": (now_s + 1) * 1000})
+        strat.on_quote(
+            QuoteTick(
+                nt_iid_bn,
+                Price.from_str("59999.0"),
+                Price.from_str("60001.0"),
+                Quantity.from_str("10.000"),
+                Quantity.from_str("0.000"),
+                (now_s + 1) * 1_000_000_000,
+                (now_s + 1) * 1_000_000_000,
+            )
         )
-        strat._drain_external_events()
         assert iid_bn not in strat.live_quotes
         assert iid_bn not in strat.paper_gateway.quotes
         assert iid_bn not in strat.paper_gateway.mids
@@ -1524,10 +1997,17 @@ def test_binance_withdrawn_ask_blocks_emergency_close_market_buy_until_bbo_retur
 
         # Restore valid Binance BBO past 2s backoff -> emergency close retries and fills at ask=60002
         clock[0] = float(now_s + 5)
-        bn_ws._handle_public_message(
-            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "60000", "B": "10", "a": "60002", "A": "10", "E": (now_s + 5) * 1000})
+        strat.on_quote(
+            QuoteTick(
+                nt_iid_bn,
+                Price.from_str("60000.0"),
+                Price.from_str("60002.0"),
+                Quantity.from_str("10.000"),
+                Quantity.from_str("10.000"),
+                (now_s + 5) * 1_000_000_000,
+                (now_s + 5) * 1_000_000_000,
+            )
         )
-        strat._drain_external_events()
         assert strat.live_quotes[iid_bn] == (60000.0, 60002.0)
 
         strat.controller.poll_active_orders(live_mids=strat.live_mids, now_s=now_s + 5, live_quotes=strat.live_quotes)
@@ -1592,10 +2072,10 @@ def test_binance_rest_zero_ask_evicts_previously_rest_seeded_quote(
     pi = [{"symbol": "BTCUSDT", "markPrice": "100.0", "lastFundingRate": "0.0001"}]
 
     led = CarryLedger(bn_plan.state_path, bn_plan.fingerprint(), ledger_domain="paper")
-    bn_ws = BinancePublicQuoteFeed(ws_url="ws://127.0.0.1:9")
-    strat = _create_carry_strategy(bn_plan, led, mode="paper", binance_quote_feed=bn_ws)
+    strat = _create_carry_strategy(bn_plan, led, mode="paper")
     try:
         iid = "BTCUSDT-PERP.BINANCE"
+        nt_iid = InstrumentId.from_str(iid)
         assert strat.paper_gateway is not None
         spec_bn = InstrumentSpec(iid, "BINANCE", size_increment=D("0.001"), price_increment=D("0.1"))
         strat.paper_gateway.register_spec(spec_bn)
@@ -1649,10 +2129,17 @@ def test_binance_rest_zero_ask_evicts_previously_rest_seeded_quote(
 
         # 3. Stale invalid REST snapshot cannot evict a newer valid WS quote
         clock[0] = float(now_s + 62)
-        bn_ws._handle_public_message(
-            json.dumps({"e": "bookTicker", "s": "BTCUSDT", "b": "99.5", "B": "3", "a": "100.5", "A": "3", "E": (now_s + 62) * 1000})
+        strat.on_quote(
+            QuoteTick(
+                nt_iid,
+                Price.from_str("99.5"),
+                Price.from_str("100.5"),
+                Quantity.from_str("3.000"),
+                Quantity.from_str("3.000"),
+                (now_s + 62) * 1_000_000_000,
+                (now_s + 62) * 1_000_000_000,
+            )
         )
-        strat._drain_external_events()
         assert strat.paper_gateway.quotes[iid] == (D("99.5"), D("100.5"))
     finally:
         led.close()
@@ -2328,3 +2815,309 @@ def test_binance_oi_same_pair_tier1_attribution_and_watch_symbols_wiring(
         min_24h_vol_usd=500_000.0,
     )
     assert oi_calls == ["1000PEPEUSDT"]
+
+
+def test_live_exec_engine_config_bounded_inflight_checks_in_live_only() -> None:
+    live_cfg = _live_exec_engine_config("live")
+    assert live_cfg.reconciliation is True
+    assert live_cfg.reconciliation_lookback_mins == 60
+    assert live_cfg.generate_missing_orders is True
+    assert live_cfg.inflight_check_interval_ms == 2000
+    assert live_cfg.inflight_check_threshold_ms == 5000
+    assert live_cfg.inflight_check_retries == 5
+
+    ro_cfg = _live_exec_engine_config("readonly")
+    assert ro_cfg.reconciliation is True
+    assert ro_cfg.generate_missing_orders is True
+    assert ro_cfg.inflight_check_interval_ms == 0
+
+    paper_cfg = _live_exec_engine_config("paper")
+    assert paper_cfg.reconciliation is False
+    assert paper_cfg.generate_missing_orders is False
+    assert paper_cfg.inflight_check_interval_ms == 0
+
+
+def test_specs_from_cache_preserves_binance_close_only_when_metadata_stale(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "paper_stale_specs.toml"
+    cfg_path.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'mode = "paper"',
+                'environment = "mainnet"',
+                f'state_path = "{(tmp_path / "stale_specs.sqlite3").as_posix()}"',
+                'venues = ["HL", "BINANCE"]',
+                "[policy]",
+                'route_scope = "ALL"',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    plan = load_carry_plan(cfg_path)
+    led = CarryLedger(plan.state_path, plan.fingerprint(), ledger_domain="paper")
+    try:
+        strat = _create_carry_strategy(plan, led, mode="paper")
+        bn_iid = "BTCUSDT-PERP.BINANCE"
+        bn_inst = CryptoPerpetual(
+            instrument_id=InstrumentId.from_str(bn_iid),
+            raw_symbol=Symbol("BTCUSDT"),
+            base_currency=Currency.from_str("BTC"),
+            quote_currency=Currency.from_str("USDT"),
+            settlement_currency=Currency.from_str("USDT"),
+            is_inverse=False,
+            price_precision=1,
+            size_precision=3,
+            price_increment=Price.from_str("0.1"),
+            size_increment=Quantity.from_str("0.001"),
+            min_quantity=Quantity.from_str("0.001"),
+            min_notional=Money.from_str("5.0 USDT"),
+            ts_event=0,
+            ts_init=0,
+        )
+        strat.feed._binance_specs = {
+            "UNCACHEDUSDT-PERP.BINANCE": InstrumentSpec(
+                "UNCACHEDUSDT-PERP.BINANCE", "BINANCE", size_increment=D("1"), price_increment=D("1")
+            )
+        }
+        cache_stub = SimpleNamespace(instruments=lambda: [bn_inst])
+
+        # Normal state: close_only=False and uncached feed._binance_specs ignored
+        normal_specs = type(strat)._specs_from_cache(
+            SimpleNamespace(
+                cache=cache_stub,
+                feed=strat.feed,
+                paper_gateway=None,
+                live_mids={},
+                _stale_meta_venues=set(),
+            )
+        )
+        assert list(normal_specs.keys()) == [bn_iid]
+        assert normal_specs[bn_iid].close_only is False
+        assert normal_specs[bn_iid].size_increment == D("0.001")
+        assert normal_specs[bn_iid].price_increment == D("0.1")
+
+        # _stale_meta_venues contains BINANCE -> close_only=True with cache increments preserved
+        stale_attr_specs = type(strat)._specs_from_cache(
+            SimpleNamespace(
+                cache=cache_stub,
+                feed=strat.feed,
+                paper_gateway=None,
+                live_mids={},
+                _stale_meta_venues={"BINANCE"},
+            )
+        )
+        assert list(stale_attr_specs.keys()) == [bn_iid]
+        assert stale_attr_specs[bn_iid].close_only is True
+        assert stale_attr_specs[bn_iid].size_increment == D("0.001")
+        assert stale_attr_specs[bn_iid].price_increment == D("0.1")
+
+        # feed.stale_metadata_venues() returns BINANCE -> close_only=True
+        stale_feed = SimpleNamespace(
+            stale_metadata_venues=lambda: {"BINANCE": "expired"},
+            _binance_specs=strat.feed._binance_specs,
+        )
+        stale_feed_specs = type(strat)._specs_from_cache(
+            SimpleNamespace(
+                cache=cache_stub,
+                feed=stale_feed,
+                paper_gateway=None,
+                live_mids={},
+                _stale_meta_venues=set(),
+            )
+        )
+        assert list(stale_feed_specs.keys()) == [bn_iid]
+        assert stale_feed_specs[bn_iid].close_only is True
+        assert stale_feed_specs[bn_iid].size_increment == D("0.001")
+        assert stale_feed_specs[bn_iid].price_increment == D("0.1")
+    finally:
+        led.close()
+
+
+def test_binance_can_trade_live_preflight_and_readonly_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env = {"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s"}
+    CarryStartupAccountReader(
+        environment="mainnet",
+        environ=env,
+        http_request=lambda *_a, **_kw: {"canTrade": True},
+    ).verify_binance_can_trade()
+
+    with pytest.raises(StartupSnapshotError, match="canTrade=false"):
+        CarryStartupAccountReader(
+            environment="mainnet",
+            environ=env,
+            http_request=lambda *_a, **_kw: {"canTrade": False},
+        ).verify_binance_can_trade()
+
+    with pytest.raises(StartupSnapshotError, match="invalid account payload"):
+        CarryStartupAccountReader(
+            environment="mainnet",
+            environ=env,
+            http_request=lambda *_a, **_kw: [],
+        ).verify_binance_can_trade()
+
+    cfg_live = tmp_path / "live_cantrade.toml"
+    cfg_live.write_text(
+        "\n".join(
+            [
+                "schema_version = 1",
+                'mode = "live"',
+                'environment = "mainnet"',
+                f'state_path = "{(tmp_path / "live_cantrade.sqlite3").as_posix()}"',
+                'venues = ["HL", "BINANCE"]',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    live_plan = load_carry_plan(cfg_live)
+    ro_plan = replace(live_plan, mode="readonly")
+
+    # 1. Live mode halts on canTrade=False before calling fetch_startup_snapshot
+    snap_calls: list[str] = []
+    led_fail = CarryLedger(tmp_path / "led_cantrade_fail.sqlite3", live_plan.fingerprint(), ledger_domain="live")
+    try:
+        reader_fail = CarryStartupAccountReader(
+            environment="mainnet",
+            environ=env,
+            http_request=lambda *_a, **_kw: {"canTrade": False},
+        )
+        monkeypatch.setattr(
+            reader_fail,
+            "fetch_startup_snapshot",
+            lambda *_a, **_kw: (snap_calls.append("called"), VenueAccountSnapshot({}, {}))[1],
+        )
+        strat_fail = _create_carry_strategy(live_plan, led_fail, mode="live", account_reader=reader_fail)
+        monkeypatch.setattr(
+            type(strat_fail),
+            "log",
+            property(lambda _s: SimpleNamespace(info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None, debug=lambda *_: None)),
+        )
+        strat_fail._reconcile_on_start()
+        assert strat_fail.reconciled is False
+        halted, halt_reason = led_fail.is_reconcile_halted()
+        assert halted is True and str(halt_reason).startswith("binance_preflight_failed:")
+        assert snap_calls == []
+    finally:
+        led_fail.close()
+
+    # 2. Live mode halts on unexpected Exception from verify_binance_can_trade
+    led_exc = CarryLedger(tmp_path / "led_cantrade_exc.sqlite3", live_plan.fingerprint(), ledger_domain="live")
+    try:
+        reader_exc = SimpleNamespace(
+            verify_binance_can_trade=lambda: (_ for _ in ()).throw(RuntimeError("boom")),
+            fetch_startup_snapshot=lambda *_a, **_kw: VenueAccountSnapshot({}, {}),
+        )
+        strat_exc = _create_carry_strategy(live_plan, led_exc, mode="live", account_reader=reader_exc)  # type: ignore[arg-type]
+        monkeypatch.setattr(
+            type(strat_exc),
+            "log",
+            property(lambda _s: SimpleNamespace(info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None, debug=lambda *_: None)),
+        )
+        strat_exc._reconcile_on_start()
+        assert strat_exc.reconciled is False
+        halted, halt_reason = led_exc.is_reconcile_halted()
+        assert halted is True and halt_reason == "binance_preflight_failed:RuntimeError"
+    finally:
+        led_exc.close()
+
+    # 3. Readonly mode does not call verify_binance_can_trade and reconciles cleanly
+    verify_calls: list[str] = []
+    led_ro = CarryLedger(tmp_path / "led_cantrade_ro.sqlite3", ro_plan.fingerprint(), ledger_domain="live")
+    try:
+        reader_ro = SimpleNamespace(
+            verify_binance_can_trade=lambda: verify_calls.append("called"),
+            fetch_startup_snapshot=lambda *_a, **_kw: VenueAccountSnapshot({}, {}),
+        )
+        strat_ro = _create_carry_strategy(ro_plan, led_ro, mode="readonly", account_reader=reader_ro)  # type: ignore[arg-type]
+        monkeypatch.setattr(
+            type(strat_ro),
+            "log",
+            property(lambda _s: SimpleNamespace(info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None, debug=lambda *_: None)),
+        )
+        strat_ro._reconcile_on_start()
+        assert verify_calls == []
+        assert strat_ro.reconciled is True
+    finally:
+        led_ro.close()
+
+
+def test_carry_strategy_external_order_claims_for_active_native_positions(tmp_path: Path) -> None:
+    plan_7v_paper = replace(
+        load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml"),
+        state_path=tmp_path / "claims_paper.sqlite3",
+    )
+    plan_7v_live = replace(
+        plan_7v_paper,
+        mode="live",
+        state_path=tmp_path / "claims_live.sqlite3",
+    )
+    plan_7v_ro = replace(plan_7v_live, mode="readonly")
+
+    # Empty ledger in live mode -> no claims
+    led_empty = CarryLedger(plan_7v_live.state_path, plan_7v_live.fingerprint(), ledger_domain="live")
+    try:
+        strat_empty = _create_carry_strategy(plan_7v_live, led_empty, mode="live")
+        assert strat_empty.config.external_order_claims is None
+    finally:
+        led_empty.close()
+
+    # Populated ledger: native venues claimed (sorted/deduped); BITGET/GATE excluded; malformed skipped
+    now_s = 1_800_000_000
+    led_live = CarryLedger(tmp_path / "claims_active_live.sqlite3", plan_7v_live.fingerprint(), ledger_domain="live")
+    try:
+        for pid, sym, lv, sv, iidl, iids in (
+            ("P1", "BTC", "HL", "BINANCE", "BTC-USD-PERP.HYPERLIQUID", "BTCUSDT-PERP.BINANCE"),
+            ("P2", "ETH", "OKX", "BITGET", "ETH-USDT-SWAP.OKX", "SOLUSDT-PERP.BITGET"),
+            ("P3", "SOL", "GATE", "BINANCE", "SOL_USDT-PERP.GATE", "BTCUSDT-PERP.BINANCE"),
+            ("P4", "BAD", "HL", "BINANCE", "BAD-NO-VENUE", "BTCUSDT-PERP.BINANCE"),
+        ):
+            led_live.create_position(
+                position_id=pid,
+                symbol=sym,
+                long_venue=lv,
+                short_venue=sv,
+                iid_long=iidl,
+                iid_short=iids,
+                opened_ts=now_s,
+                entry_l=100.0,
+                entry_s=100.0,
+                entry_basis_bps=0.0,
+                target_base_qty=D("1"),
+            )
+        expected_claims = [
+            InstrumentId.from_str("BTC-USD-PERP.HYPERLIQUID"),
+            InstrumentId.from_str("BTCUSDT-PERP.BINANCE"),
+            InstrumentId.from_str("ETH-USDT-SWAP.OKX"),
+        ]
+        for mode_cur, plan_cur in (("live", plan_7v_live), ("readonly", plan_7v_ro)):
+            strat = _create_carry_strategy(
+                plan_cur,
+                led_live,
+                mode=mode_cur,
+                environ={"BITGET_API_KEY": "k", "BITGET_API_SECRET": "s", "BITGET_API_PASSPHRASE": "p", "GATE_API_KEY": "k", "GATE_API_SECRET": "s"},
+            )
+            assert strat.config.external_order_claims == expected_claims
+    finally:
+        led_live.close()
+
+    # Paper mode with active positions -> no claims
+    led_paper = CarryLedger(plan_7v_paper.state_path, plan_7v_paper.fingerprint(), ledger_domain="paper")
+    try:
+        led_paper.create_position(
+            position_id="PP1",
+            symbol="BTC",
+            long_venue="HL",
+            short_venue="BINANCE",
+            iid_long="BTC-USD-PERP.HYPERLIQUID",
+            iid_short="BTCUSDT-PERP.BINANCE",
+            opened_ts=now_s,
+            entry_l=100.0,
+            entry_s=100.0,
+            entry_basis_bps=0.0,
+            target_base_qty=D("1"),
+        )
+        strat_paper = _create_carry_strategy(plan_7v_paper, led_paper, mode="paper")
+        assert strat_paper.config.external_order_claims is None
+    finally:
+        led_paper.close()

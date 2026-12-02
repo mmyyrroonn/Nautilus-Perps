@@ -22,8 +22,6 @@ from .account_reader import (
     VenueEquitySnapshot,
     VenueFundingBill,
 )
-from .binance_gateway import BinancePreflightError, BinanceVenueGateway
-from .binance_public import BinancePublicQuoteFeed
 from .bitget_gateway import (
     BitgetPreflightError,
     BitgetPublicQuoteFeed,
@@ -322,7 +320,25 @@ def build_data_clients(plan: CarryPlan) -> list[tuple[str, Any, Any]]:
                     update_instruments_interval_mins=iv_mins,
                 ),
             ))
-        elif venue in ("BITGET", "BINANCE", "GATE"):
+        elif venue == "BINANCE":
+            from nautilus_trader.adapters.binance import (
+                BinanceDataClientConfig,
+                BinanceDataClientFactory,
+                BinanceEnvironment,
+                BinanceInstrumentProviderConfig,
+                BinanceProductType,
+            )
+            clients.append((
+                "BINANCE",
+                BinanceDataClientFactory(),
+                BinanceDataClientConfig(
+                    product_type=BinanceProductType.USD_M,
+                    environment=BinanceEnvironment.LIVE if is_main else BinanceEnvironment.TESTNET,
+                    instrument_provider=BinanceInstrumentProviderConfig(load_all=True, log_warnings=False),
+                    instrument_refresh_interval_secs=max(60, int(iv_mins) * 60),
+                ),
+            ))
+        elif venue in ("BITGET", "GATE"):
             continue
         else:
             raise ValueError(f"unsupported venue {venue}")
@@ -421,7 +437,32 @@ def build_execution_clients(plan: CarryPlan, *, environ: Mapping[str, str] | Non
                     margin_mode=BybitMarginMode.REGULAR_MARGIN,
                 ),
             ))
-        elif venue in ("BITGET", "BINANCE", "GATE"):
+        elif venue == "BINANCE":
+            from nautilus_trader.adapters.binance import (
+                BinanceEnvironment,
+                BinanceExecutionClientConfig,
+                BinanceExecutionClientFactory,
+                BinanceInstrumentProviderConfig,
+                BinanceProductType,
+            )
+            pfx = "BINANCE_" if is_main else "BINANCE_TESTNET_"
+            creds = _require_env(env, (pfx + "API_KEY", pfx + "API_SECRET"), "BINANCE")
+            iv_mins = plan.runtime.update_instruments_interval_mins
+            clients.append((
+                "BINANCE",
+                BinanceExecutionClientFactory(),
+                BinanceExecutionClientConfig(
+                    account_id=nt_model.AccountId.from_str("BINANCE-001"),
+                    product_type=BinanceProductType.USD_M,
+                    environment=BinanceEnvironment.LIVE if is_main else BinanceEnvironment.TESTNET,
+                    api_key=creds[pfx + "API_KEY"],
+                    api_secret=creds[pfx + "API_SECRET"],
+                    oms_type=nt_model.OmsType.NETTING,
+                    instrument_provider=BinanceInstrumentProviderConfig(load_all=True, log_warnings=False),
+                    instrument_refresh_interval_secs=max(60, int(iv_mins) * 60),
+                ),
+            ))
+        elif venue in ("BITGET", "GATE"):
             continue
     return clients
 
@@ -436,8 +477,6 @@ def _create_carry_strategy(
     account_reader: CarryStartupAccountReader | None = None,
     bitget_quote_feed: BitgetPublicQuoteFeed | None = None,
     bitget_gateway: BitgetVenueGateway | None = None,
-    binance_quote_feed: BinancePublicQuoteFeed | None = None,
-    binance_gateway: BinanceVenueGateway | None = None,
     gate_quote_feed: GatePublicQuoteFeed | None = None,
     gate_gateway: GateVenueGateway | None = None,
 ):
@@ -447,13 +486,26 @@ def _create_carry_strategy(
 
     class CarryStrategy(Strategy):
         def __init__(self) -> None:
-            super().__init__(StrategyConfig())
+            claims: list[InstrumentId] = []
+            if mode in ("readonly", "live"):
+                raw_claim_iids: set[str] = set()
+                for pos in ledger.active_positions().values():
+                    for k in ("iid_long", "iid_short"):
+                        iid_str = str(pos.get(k) or "").strip()
+                        if iid_str and not iid_str.endswith((".BITGET", ".GATE")):
+                            raw_claim_iids.add(iid_str)
+                for iid_str in sorted(raw_claim_iids):
+                    try:
+                        claims.append(InstrumentId.from_str(iid_str))
+                    except Exception:
+                        continue
+            strat_cfg = StrategyConfig(external_order_claims=claims) if claims else StrategyConfig()
+            super().__init__(strat_cfg)
             self.plan = plan
             self.ledger = ledger
             self.mode = mode
             self.recorder = recorder
             self.has_bitget = "BITGET" in plan.venues
-            self.has_binance = "BINANCE" in plan.venues
             self.has_gate = "GATE" in plan.venues
             self.account_reader = (
                 account_reader
@@ -502,20 +554,10 @@ def _create_carry_strategy(
                 if bitget_quote_feed is not None
                 else (BitgetPublicQuoteFeed(environment=plan.environment) if self.has_bitget else None)
             )
-            self.binance_quote_feed: BinancePublicQuoteFeed | None = (
-                binance_quote_feed
-                if binance_quote_feed is not None
-                else (BinancePublicQuoteFeed(environment=plan.environment) if self.has_binance else None)
-            )
             self.bitget_gateway: BitgetVenueGateway | None = (
                 bitget_gateway
                 if bitget_gateway is not None
                 else (BitgetVenueGateway(environment=plan.environment, environ=environ) if (self.has_bitget and mode == "live") else None)
-            )
-            self.binance_gateway: BinanceVenueGateway | None = (
-                binance_gateway
-                if binance_gateway is not None
-                else (BinanceVenueGateway(environment=plan.environment, environ=environ) if (self.has_binance and mode == "live") else None)
             )
             self.gate_quote_feed: GatePublicQuoteFeed | None = (
                 gate_quote_feed
@@ -534,8 +576,6 @@ def _create_carry_strategy(
                 ext_gateways: dict[str, Any] = {}
                 if self.bitget_gateway is not None:
                     ext_gateways["BITGET"] = self.bitget_gateway
-                if self.binance_gateway is not None:
-                    ext_gateways["BINANCE"] = self.binance_gateway
                 if self.gate_gateway is not None:
                     ext_gateways["GATE"] = self.gate_gateway
                 if ext_gateways:
@@ -615,9 +655,7 @@ def _create_carry_strategy(
         def close_external_gateways(self, *, timeout: float = 2.0) -> None:
             for ext in (
                 getattr(self, "bitget_quote_feed", None),
-                getattr(self, "binance_quote_feed", None),
                 getattr(self, "bitget_gateway", None),
-                getattr(self, "binance_gateway", None),
                 getattr(self, "gate_quote_feed", None),
                 getattr(self, "gate_gateway", None),
             ):
@@ -719,15 +757,9 @@ def _create_carry_strategy(
             bitget_feed = getattr(self, "bitget_quote_feed", None)
             if bitget_feed is not None:
                 bitget_feed.start()
-            binance_feed = getattr(self, "binance_quote_feed", None)
-            if binance_feed is not None:
-                binance_feed.start()
             bitget_gw = getattr(self, "bitget_gateway", None)
             if bitget_gw is not None and self._can_trade():
                 bitget_gw.start()
-            binance_gw = getattr(self, "binance_gateway", None)
-            if binance_gw is not None and self._can_trade():
-                binance_gw.start()
             gate_feed = getattr(self, "gate_quote_feed", None)
             if gate_feed is not None:
                 gate_feed.start()
@@ -736,9 +768,7 @@ def _create_carry_strategy(
                 gate_gw.start()
             if (
                 bitget_feed is not None
-                or binance_feed is not None
                 or bitget_gw is not None
-                or binance_gw is not None
                 or gate_feed is not None
                 or gate_gw is not None
             ):
@@ -789,7 +819,6 @@ def _create_carry_strategy(
         def _drain_external_events(self, _event: Any = None) -> None:
             for quote_feed in (
                 getattr(self, "bitget_quote_feed", None),
-                getattr(self, "binance_quote_feed", None),
                 getattr(self, "gate_quote_feed", None),
             ):
                 if quote_feed is not None:
@@ -801,7 +830,6 @@ def _create_carry_strategy(
             now_s_evt = int(time.time())
             for ext_gw in (
                 getattr(self, "bitget_gateway", None),
-                getattr(self, "binance_gateway", None),
                 getattr(self, "gate_gateway", None),
             ):
                 if ext_gw is None:
@@ -907,10 +935,16 @@ def _create_carry_strategy(
                 )
 
         def on_quote(self, tick: Any) -> None:
+            bid_size = getattr(tick, "bid_size", None)
+            ask_size = getattr(tick, "ask_size", None)
+            bid_sz = float(bid_size) if bid_size is not None else None
+            ask_sz = float(ask_size) if ask_size is not None else None
+            bid = 0.0 if (bid_sz is not None and (not math.isfinite(bid_sz) or bid_sz <= 0.0)) else float(tick.bid_price)
+            ask = 0.0 if (ask_sz is not None and (not math.isfinite(ask_sz) or ask_sz <= 0.0)) else float(tick.ask_price)
             self._ingest_quote(
                 str(tick.instrument_id),
-                float(tick.bid_price),
-                float(tick.ask_price),
+                bid,
+                ask,
                 getattr(tick, "ts_event", None),
             )
 
@@ -1050,7 +1084,6 @@ def _create_carry_strategy(
             if getattr(self, "mode", None) == "live":
                 for gw_attr, label_pfx, preflight_exc_cls in (
                     ("bitget_gateway", "bitget", BitgetPreflightError),
-                    ("binance_gateway", "binance", BinancePreflightError),
                     ("gate_gateway", "gate", GatePreflightError),
                 ):
                     ext_gw = getattr(self, gw_attr, None)
@@ -1070,6 +1103,23 @@ def _create_carry_strategy(
                         self.reconciled = False
                         self.log.error(f"[carry] HALTED_RECONCILE: {reason}")
                         return
+                if "BINANCE" in self.plan.venues:
+                    verify_bn_fn = getattr(self.account_reader, "verify_binance_can_trade", None)
+                    if callable(verify_bn_fn):
+                        try:
+                            verify_bn_fn()
+                        except StartupSnapshotError as exc:
+                            reason = f"binance_preflight_failed:{exc}"[:240]
+                            self.ledger.set_halt("HALTED_RECONCILE", reason, now_s)
+                            self.reconciled = False
+                            self.log.error(f"[carry] HALTED_RECONCILE: {reason}")
+                            return
+                        except Exception as exc:
+                            reason = f"binance_preflight_failed:{type(exc).__name__}"[:240]
+                            self.ledger.set_halt("HALTED_RECONCILE", reason, now_s)
+                            self.reconciled = False
+                            self.log.error(f"[carry] HALTED_RECONCILE: {reason}")
+                            return
             okx_multipliers: dict[str, Decimal] = {}
             try:
                 for inst in self.cache.instruments():
@@ -1133,6 +1183,14 @@ def _create_carry_strategy(
                 self.log.error(f"[carry] HALTED_RECONCILE: {res.discrepancies}")
 
         def _specs_from_cache(self) -> dict[str, InstrumentSpec]:
+            feed = getattr(self, "feed", None)
+            stale_venues: set[str] = set(getattr(self, "_stale_meta_venues", ()))
+            stale_fn = getattr(feed, "stale_metadata_venues", None)
+            if callable(stale_fn):
+                try:
+                    stale_venues.update((stale_fn() or {}).keys())
+                except Exception:
+                    pass
             specs: dict[str, InstrumentSpec] = {}
             for inst in self.cache.instruments():
                 iid = str(inst.id)
@@ -1146,13 +1204,13 @@ def _create_carry_strategy(
                     min_quantity=Decimal(str(getattr(inst, "min_quantity", 0) or 0)),
                     min_notional_usd=_extract_money_decimal(getattr(inst, "min_notional", None)),
                     price_increment=Decimal(str(inst.price_increment)),
+                    close_only=(norm_v in stale_venues),
                 )
                 specs[iid] = spec
                 if self.paper_gateway is not None and iid in self.live_mids:
                     self.paper_gateway.register_spec(spec, Decimal(str(self.live_mids[iid])))
-            feed = getattr(self, "feed", None)
             gate_gw = getattr(self, "gate_gateway", None)
-            for spec_getter in ("bitget_instrument_specs", "binance_instrument_specs", "gate_instrument_specs"):
+            for spec_getter in ("bitget_instrument_specs", "gate_instrument_specs"):
                 fn = getattr(feed, spec_getter, None)
                 if callable(fn):
                     extra_specs = fn()
@@ -1730,20 +1788,12 @@ def _create_carry_strategy(
             open_iids = {str(p["iid_long"]) for p in active.values()} | {str(p["iid_short"]) for p in active.values()}
             to_sub, to_unsub = self.subs.reconcile(open_instrument_ids=open_iids, ranked_candidates=watch_cands, now_s=now_s)
             bitget_feed = getattr(self, "bitget_quote_feed", None)
-            binance_feed = getattr(self, "binance_quote_feed", None)
             gate_feed = getattr(self, "gate_quote_feed", None)
             for iid in to_sub:
                 if iid.endswith(".BITGET"):
                     if bitget_feed is not None:
                         try:
                             bitget_feed.subscribe(iid)
-                        except Exception:
-                            pass
-                    continue
-                if iid.endswith(".BINANCE"):
-                    if binance_feed is not None:
-                        try:
-                            binance_feed.subscribe(iid)
                         except Exception:
                             pass
                     continue
@@ -1764,13 +1814,6 @@ def _create_carry_strategy(
                     if bitget_feed is not None:
                         try:
                             bitget_feed.unsubscribe(iid)
-                        except Exception:
-                            pass
-                    continue
-                if iid.endswith(".BINANCE"):
-                    if binance_feed is not None:
-                        try:
-                            binance_feed.unsubscribe(iid)
                         except Exception:
                             pass
                     continue
@@ -2394,6 +2437,15 @@ def _live_exec_engine_config(mode: str):
     from nautilus_trader.live import LiveExecutionEngineConfig
 
     enable_reconcile = mode in ("readonly", "live")
+    if mode == "live":
+        return LiveExecutionEngineConfig(
+            reconciliation=True,
+            reconciliation_lookback_mins=60,
+            generate_missing_orders=True,
+            inflight_check_interval_ms=2000,
+            inflight_check_threshold_ms=5000,
+            inflight_check_retries=5,
+        )
     return LiveExecutionEngineConfig(
         reconciliation=enable_reconcile,
         reconciliation_lookback_mins=60 if enable_reconcile else None,

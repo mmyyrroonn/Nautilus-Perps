@@ -24,7 +24,6 @@ from src.carry.account_reader import (
     VenueEquitySnapshot,
     VenueFundingBill,
 )
-from src.carry.binance_gateway import BinanceGatewayEvent, BinanceVenueGateway
 from src.carry.bitget_gateway import BitgetVenueGateway, RoutingVenueGateway
 from src.carry.config import PAPER_ONLY_VENUES, load_carry_plan
 from src.carry.executor import make_client_order_id
@@ -684,10 +683,17 @@ def test_seven_venue_readonly_and_live_routing_runtime_e2e(tmp_path: Path, monke
         policy=replace(base_7v.policy, max_entry_price_range_pct=D("0"), price_range_window_mins=0),
     )
 
-    assert build_execution_clients(replace(live_7v, venues=("BITGET", "BINANCE", "GATE")), environ={}) == []
-    assert build_data_clients(replace(live_7v, venues=("BITGET", "BINANCE", "GATE"))) == []
+    assert build_execution_clients(replace(live_7v, venues=("BITGET", "GATE")), environ={}) == []
+    assert build_data_clients(replace(live_7v, venues=("BITGET", "GATE"))) == []
+    bn_data = build_data_clients(replace(live_7v, venues=("BITGET", "BINANCE", "GATE")))
+    assert len(bn_data) == 1 and bn_data[0][0] == "BINANCE"
+    bn_exec = build_execution_clients(
+        replace(live_7v, venues=("BITGET", "BINANCE", "GATE")),
+        environ={"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s"},
+    )
+    assert len(bn_exec) == 1 and bn_exec[0][0] == "BINANCE"
 
-    # RoutingVenueGateway routes BITGET, BINANCE, GATE separately and delegates others to native_gateway
+    # RoutingVenueGateway routes BITGET, GATE externally and delegates BINANCE + HL to native_gateway
     native_stub = DelayedAsyncVenueGateway()
     bg_gw = BitgetVenueGateway(
         environ={"BITGET_API_KEY": "k", "BITGET_API_SECRET": "s", "BITGET_API_PASSPHRASE": "p"},
@@ -698,19 +704,6 @@ def test_seven_venue_readonly_and_live_routing_runtime_e2e(tmp_path: Path, monke
                 {"code": "00000", "data": []}
                 if "/isolated-symbols" in p
                 else {"code": "00000", "data": {"orderId": "BG-1"}}
-            )
-        ),
-        enable_ws=False,
-    )
-    bn_gw = BinanceVenueGateway(
-        environ={"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s"},
-        rest_request=lambda m, p, b: (
-            {"dualSidePosition": False}
-            if "/positionSide/dual" in p
-            else (
-                {"canTrade": True, "totalWalletBalance": "100"}
-                if "/v2/account" in p
-                else {"orderId": "BN-1", "status": "NEW", "executedQty": "0"}
             )
         ),
         enable_ws=False,
@@ -727,7 +720,7 @@ def test_seven_venue_readonly_and_live_routing_runtime_e2e(tmp_path: Path, monke
     )
     router = RoutingVenueGateway(
         native_gateway=native_stub,
-        venue_gateways={"BITGET": bg_gw, "BINANCE": bn_gw, "GATE": gt_gw},
+        venue_gateways={"BITGET": bg_gw, "GATE": gt_gw},
     )
     router.submit_limit(
         client_order_id="r-hl", venue="HL", instrument_id="BTC-USD-PERP.HYPERLIQUID",
@@ -741,8 +734,7 @@ def test_seven_venue_readonly_and_live_routing_runtime_e2e(tmp_path: Path, monke
         client_order_id="r-gt", venue="GATE", instrument_id="BTC_USDT-PERP.GATE",
         side="SELL", qty_contracts=D("10"), price=D("60000"), post_only=True, ioc=False, reduce_only=False,
     )
-    assert len(native_stub.submitted) == 1
-    assert bn_gw.poll_order(client_order_id="r-bn", venue="BINANCE", instrument_id="BTCUSDT-PERP.BINANCE").client_order_id == "r-bn"
+    assert [s["client_order_id"] for s in native_stub.submitted] == ["r-hl", "r-bn"]
     assert gt_gw.poll_order(client_order_id="r-gt", venue="GATE", instrument_id="BTC_USDT-PERP.GATE").client_order_id == "r-gt"
 
     # Readonly 7-venue strategy instantiates without private gateways and reconciles cleanly
@@ -764,7 +756,7 @@ def test_seven_venue_readonly_and_live_routing_runtime_e2e(tmp_path: Path, monke
         "log",
         property(lambda _s: SimpleNamespace(info=lambda *_: None, warning=lambda *_: None, error=lambda *_: None, debug=lambda *_: None)),
     )
-    assert strat_ro.bitget_gateway is None and strat_ro.binance_gateway is None and strat_ro.gate_gateway is None
+    assert strat_ro.bitget_gateway is None and not hasattr(strat_ro, "binance_gateway") and strat_ro.gate_gateway is None
     strat_ro.feed._gate_specs = {
         "BTC_USDT-PERP.GATE": InstrumentSpec("BTC_USDT-PERP.GATE", "GATE", size_increment=D("1"), contract_multiplier=D("0.0001"), price_increment=D("0.1"))
     }
@@ -774,7 +766,7 @@ def test_seven_venue_readonly_and_live_routing_runtime_e2e(tmp_path: Path, monke
     strat_ro.on_stop()
     led_ro.close()
 
-    # Live 7-venue preflight fail-closed on Binance/Gate
+    # Live 7-venue preflight fail-closed on Gate
     led_fail = CarryLedger(tmp_path / "fail_live.sqlite3", live_7v.fingerprint(), ledger_domain="live")
     bad_gt = GateVenueGateway(
         environ={"GATE_API_KEY": "k", "GATE_API_SECRET": "s"},
@@ -787,7 +779,6 @@ def test_seven_venue_readonly_and_live_routing_runtime_e2e(tmp_path: Path, monke
         mode="live",
         account_reader=SimpleNamespace(fetch_startup_snapshot=lambda *_a, **_kw: VenueAccountSnapshot({}, {})),
         bitget_gateway=bg_gw,
-        binance_gateway=bn_gw,
         gate_gateway=bad_gt,
     )
     monkeypatch.setattr(
@@ -800,11 +791,10 @@ def test_seven_venue_readonly_and_live_routing_runtime_e2e(tmp_path: Path, monke
     strat_fail.on_stop()
     led_fail.close()
 
-    # Live 7-venue strategy routes order via RoutingVenueGateway + drains Binance/Gate fee & cancel_rejected events
+    # Live 7-venue strategy routes order via RoutingVenueGateway (BITGET/GATE external, BINANCE native) + records fee events
     now_s = 1_800_000_000
     monkeypatch.setattr(time, "time", lambda: float(now_s))
     led_live = CarryLedger(live_7v.state_path, live_7v.fingerprint(), ledger_domain="live")
-    bn_gw.start()
     gt_gw.start()
     strat_live = _create_carry_strategy(
         live_7v,
@@ -812,9 +802,10 @@ def test_seven_venue_readonly_and_live_routing_runtime_e2e(tmp_path: Path, monke
         mode="live",
         account_reader=SimpleNamespace(fetch_startup_snapshot=lambda *_a, **_kw: VenueAccountSnapshot({}, {})),
         bitget_gateway=bg_gw,
-        binance_gateway=bn_gw,
         gate_gateway=gt_gw,
     )
+    assert isinstance(strat_live.gateway, RoutingVenueGateway)
+    assert set(strat_live.gateway.venue_gateways.keys()) == {"BITGET", "GATE"}
     monkeypatch.setattr(
         type(strat_live),
         "log",
@@ -866,21 +857,20 @@ def test_seven_venue_readonly_and_live_routing_runtime_e2e(tmp_path: Path, monke
         mk_venue = str(mk_row["venue"])
         assert mk_venue in ("BINANCE", "GATE")
 
-        # Push realized fee from Gate/Binance into _drain_external_events -> persisted on ledger order
+        # Push realized fee from Gate (_drain_external_events) or native Binance (on_order_filled) -> persisted on ledger order
         if mk_venue == "GATE":
             gt_gw._enqueue_event(GateGatewayEvent(client_order_id=mk_coid, fee_usd=D("0.012")))
+            strat_live._drain_external_events()
         else:
-            bn_gw._enqueue_event(BinanceGatewayEvent(client_order_id=mk_coid, fee_usd=D("0.012")))
-        strat_live._drain_external_events()
+            strat_live.on_order_filled(SimpleNamespace(client_order_id=mk_coid, trade_id="bn-fill-1", commission="0.012 USDT"))
         fee_row = led_live.conn.execute("SELECT fee_usd FROM orders WHERE client_order_id=?", (mk_coid,)).fetchone()
         assert D(fee_row["fee_usd"]) == D("0.012")
     finally:
         strat_live.on_stop()
         bg_gw.stop(timeout=2.0)
-        bn_gw.stop(timeout=2.0)
         gt_gw.stop(timeout=2.0)
         led_live.close()
-    assert not bn_gw.alive() and not gt_gw.alive()
+    assert not gt_gw.alive()
 
 
 def test_gate_private_ws_preflight_caches_uid_and_retry_uses_uid_all_payload() -> None:
