@@ -22,6 +22,7 @@ from .account_reader import (
     VenueEquitySnapshot,
     VenueFundingBill,
 )
+from .binance_gateway import BinancePreflightError, BinanceVenueGateway
 from .binance_public import BinancePublicQuoteFeed
 from .bitget_gateway import (
     BitgetPreflightError,
@@ -33,6 +34,7 @@ from .config import CarryPlan, CarryPolicy, ledger_domain_for_mode, validate_mod
 from .executor import CarryExecutionController, OrderAck, PaperVenueGateway
 from .funding_feed import LegMarketInfo, PublicCarryFeed
 from .gate_feed import GatePublicQuoteFeed
+from .gate_gateway import GatePreflightError, GateVenueGateway
 from .ledger import CarryLedger, LedgerOwnershipError
 from .recorder import CarryRecorder
 from .risk import BasisStopTracker, CarryInversionTracker, FastRiskEvaluator
@@ -419,7 +421,7 @@ def build_execution_clients(plan: CarryPlan, *, environ: Mapping[str, str] | Non
                     margin_mode=BybitMarginMode.REGULAR_MARGIN,
                 ),
             ))
-        elif venue == "BITGET":
+        elif venue in ("BITGET", "BINANCE", "GATE"):
             continue
     return clients
 
@@ -435,7 +437,9 @@ def _create_carry_strategy(
     bitget_quote_feed: BitgetPublicQuoteFeed | None = None,
     bitget_gateway: BitgetVenueGateway | None = None,
     binance_quote_feed: BinancePublicQuoteFeed | None = None,
+    binance_gateway: BinanceVenueGateway | None = None,
     gate_quote_feed: GatePublicQuoteFeed | None = None,
+    gate_gateway: GateVenueGateway | None = None,
 ):
     validate_mode_venues(plan.venues, mode)
     from nautilus_trader.model import InstrumentId
@@ -508,21 +512,39 @@ def _create_carry_strategy(
                 if bitget_gateway is not None
                 else (BitgetVenueGateway(environment=plan.environment, environ=environ) if (self.has_bitget and mode == "live") else None)
             )
+            self.binance_gateway: BinanceVenueGateway | None = (
+                binance_gateway
+                if binance_gateway is not None
+                else (BinanceVenueGateway(environment=plan.environment, environ=environ) if (self.has_binance and mode == "live") else None)
+            )
             self.gate_quote_feed: GatePublicQuoteFeed | None = (
                 gate_quote_feed
                 if gate_quote_feed is not None
                 else (GatePublicQuoteFeed(environment=plan.environment) if self.has_gate else None)
             )
+            self.gate_gateway: GateVenueGateway | None = (
+                gate_gateway
+                if gate_gateway is not None
+                else (GateVenueGateway(environment=plan.environment, environ=environ) if (self.has_gate and mode == "live") else None)
+            )
             self.paper_gateway = PaperVenueGateway(fill_maker_immediately=False, use_realistic_bbo=True) if mode == "paper" else None
             if self.paper_gateway is not None:
                 self.gateway = self.paper_gateway
-            elif self.bitget_gateway is not None:
-                self.gateway = RoutingVenueGateway(
-                    native_gateway=_NautilusStrategyGateway(self),
-                    bitget_gateway=self.bitget_gateway,
-                )
             else:
-                self.gateway = _NautilusStrategyGateway(self)
+                ext_gateways: dict[str, Any] = {}
+                if self.bitget_gateway is not None:
+                    ext_gateways["BITGET"] = self.bitget_gateway
+                if self.binance_gateway is not None:
+                    ext_gateways["BINANCE"] = self.binance_gateway
+                if self.gate_gateway is not None:
+                    ext_gateways["GATE"] = self.gate_gateway
+                if ext_gateways:
+                    self.gateway = RoutingVenueGateway(
+                        native_gateway=_NautilusStrategyGateway(self),
+                        venue_gateways=ext_gateways,
+                    )
+                else:
+                    self.gateway = _NautilusStrategyGateway(self)
             self.controller = CarryExecutionController(
                 ledger=ledger,
                 gateway=self.gateway,
@@ -595,7 +617,9 @@ def _create_carry_strategy(
                 getattr(self, "bitget_quote_feed", None),
                 getattr(self, "binance_quote_feed", None),
                 getattr(self, "bitget_gateway", None),
+                getattr(self, "binance_gateway", None),
                 getattr(self, "gate_quote_feed", None),
+                getattr(self, "gate_gateway", None),
             ):
                 if ext is not None:
                     try:
@@ -701,14 +725,22 @@ def _create_carry_strategy(
             bitget_gw = getattr(self, "bitget_gateway", None)
             if bitget_gw is not None and self._can_trade():
                 bitget_gw.start()
+            binance_gw = getattr(self, "binance_gateway", None)
+            if binance_gw is not None and self._can_trade():
+                binance_gw.start()
             gate_feed = getattr(self, "gate_quote_feed", None)
             if gate_feed is not None:
                 gate_feed.start()
+            gate_gw = getattr(self, "gate_gateway", None)
+            if gate_gw is not None and self._can_trade():
+                gate_gw.start()
             if (
                 bitget_feed is not None
                 or binance_feed is not None
                 or bitget_gw is not None
+                or binance_gw is not None
                 or gate_feed is not None
+                or gate_gw is not None
             ):
                 self.clock.set_timer(
                     "carry_external_drain",
@@ -765,13 +797,18 @@ def _create_carry_strategy(
                     for iid, bid, ask, ts_ns in quote_feed.drain_quotes():
                         self._ingest_quote(iid, bid, ask, ts_ns)
 
-            bitget_gw = getattr(self, "bitget_gateway", None)
-            if bitget_gw is not None:
-                self._emit_queued_logs(bitget_gw)
-                events = bitget_gw.drain_events()
+            should_poll = False
+            now_s_evt = int(time.time())
+            for ext_gw in (
+                getattr(self, "bitget_gateway", None),
+                getattr(self, "binance_gateway", None),
+                getattr(self, "gate_gateway", None),
+            ):
+                if ext_gw is None:
+                    continue
+                self._emit_queued_logs(ext_gw)
+                events = ext_gw.drain_events()
                 if events and self._can_book_in_flight_orders():
-                    should_poll = False
-                    now_s_evt = int(time.time())
                     for evt in events:
                         coid = str(evt.client_order_id or "")
                         if not coid:
@@ -809,17 +846,17 @@ def _create_carry_strategy(
                             self.controller.on_cancel_rejected(coid)
                         if self.controller.is_tracked_order(coid):
                             should_poll = True
-                    if should_poll:
-                        now_f = time.time()
-                        now_s = int(now_f)
-                        self._prune_stale_quotes(now_f)
-                        self.controller.poll_active_orders(
-                            live_mids=self._exec_fresh_mids(now_f),
-                            now_s=now_s,
-                            live_quotes=self.live_quotes,
-                        )
-                        if self._shutdown_requested.is_set():
-                            self._drive_graceful_shutdown(now_s)
+            if should_poll:
+                now_f = time.time()
+                now_s = int(now_f)
+                self._prune_stale_quotes(now_f)
+                self.controller.poll_active_orders(
+                    live_mids=self._exec_fresh_mids(now_f),
+                    now_s=now_s,
+                    live_quotes=self.live_quotes,
+                )
+                if self._shutdown_requested.is_set():
+                    self._drive_graceful_shutdown(now_s)
 
         def _ingest_quote(self, iid: str, bid: float, ask: float, ts_event_ns: int | None) -> None:
             ts_now = time.time()
@@ -1010,22 +1047,29 @@ def _create_carry_strategy(
 
         def _reconcile_on_start(self) -> None:
             now_s = int(time.time())
-            bitget_gw = getattr(self, "bitget_gateway", None)
-            if bitget_gw is not None and getattr(self, "mode", None) == "live":
-                try:
-                    bitget_gw.preflight_check()
-                except BitgetPreflightError as exc:
-                    reason = f"bitget_preflight_failed:{exc}"[:240]
-                    self.ledger.set_halt("HALTED_RECONCILE", reason, now_s)
-                    self.reconciled = False
-                    self.log.error(f"[carry] HALTED_RECONCILE: {reason}")
-                    return
-                except Exception as exc:
-                    reason = f"bitget_preflight_failed:{type(exc).__name__}"[:240]
-                    self.ledger.set_halt("HALTED_RECONCILE", reason, now_s)
-                    self.reconciled = False
-                    self.log.error(f"[carry] HALTED_RECONCILE: {reason}")
-                    return
+            if getattr(self, "mode", None) == "live":
+                for gw_attr, label_pfx, preflight_exc_cls in (
+                    ("bitget_gateway", "bitget", BitgetPreflightError),
+                    ("binance_gateway", "binance", BinancePreflightError),
+                    ("gate_gateway", "gate", GatePreflightError),
+                ):
+                    ext_gw = getattr(self, gw_attr, None)
+                    if ext_gw is None:
+                        continue
+                    try:
+                        ext_gw.preflight_check()
+                    except preflight_exc_cls as exc:
+                        reason = f"{label_pfx}_preflight_failed:{exc}"[:240]
+                        self.ledger.set_halt("HALTED_RECONCILE", reason, now_s)
+                        self.reconciled = False
+                        self.log.error(f"[carry] HALTED_RECONCILE: {reason}")
+                        return
+                    except Exception as exc:
+                        reason = f"{label_pfx}_preflight_failed:{type(exc).__name__}"[:240]
+                        self.ledger.set_halt("HALTED_RECONCILE", reason, now_s)
+                        self.reconciled = False
+                        self.log.error(f"[carry] HALTED_RECONCILE: {reason}")
+                        return
             okx_multipliers: dict[str, Decimal] = {}
             try:
                 for inst in self.cache.instruments():
@@ -1036,9 +1080,30 @@ def _create_carry_strategy(
                             okx_multipliers[iid] = mult
             except Exception:
                 pass
+            gate_multipliers: dict[str, Decimal] = {}
+            gate_gw = getattr(self, "gate_gateway", None)
+            if gate_gw is not None:
+                try:
+                    for k, v in gate_gw.contract_multipliers.items():
+                        if isinstance(v, Decimal) and v > 0:
+                            gate_multipliers[k] = v
+                except Exception:
+                    pass
+            feed = getattr(self, "feed", None)
+            gate_specs_fn = getattr(feed, "gate_instrument_specs", None)
+            if callable(gate_specs_fn):
+                try:
+                    for iid, spec in (gate_specs_fn() or {}).items():
+                        if spec.contract_multiplier > 0:
+                            gate_multipliers[iid] = spec.contract_multiplier
+                except Exception:
+                    pass
             try:
+                snap_kwargs: dict[str, Any] = {"okx_multipliers": okx_multipliers}
+                if gate_multipliers:
+                    snap_kwargs["gate_multipliers"] = gate_multipliers
                 snap = self.account_reader.fetch_startup_snapshot(
-                    self.plan.venues, okx_multipliers=okx_multipliers
+                    self.plan.venues, **snap_kwargs
                 )
             except StartupSnapshotError as exc:
                 reason = f"startup_snapshot_failed:{exc}"[:240]
@@ -1086,6 +1151,7 @@ def _create_carry_strategy(
                 if self.paper_gateway is not None and iid in self.live_mids:
                     self.paper_gateway.register_spec(spec, Decimal(str(self.live_mids[iid])))
             feed = getattr(self, "feed", None)
+            gate_gw = getattr(self, "gate_gateway", None)
             for spec_getter in ("bitget_instrument_specs", "binance_instrument_specs", "gate_instrument_specs"):
                 fn = getattr(feed, spec_getter, None)
                 if callable(fn):
@@ -1096,6 +1162,10 @@ def _create_carry_strategy(
                             if self.paper_gateway is not None:
                                 mid_dec = Decimal(str(self.live_mids[iid])) if iid in self.live_mids else None
                                 self.paper_gateway.register_spec(spec, mid_dec)
+                        if spec_getter == "gate_instrument_specs" and gate_gw is not None:
+                            gate_gw.update_contract_multipliers(
+                                {iid: spec.contract_multiplier for iid, spec in extra_specs.items()}
+                            )
             return specs
 
         def _on_fast_risk_timer(self, _event: Any) -> None:
@@ -1573,6 +1643,14 @@ def _create_carry_strategy(
 
             # Overlay only fresh WS BBO quotes onto slow snapshot; stale quotes are evicted to REST
             self._overlay_fresh_quotes(time.time())
+            gate_gw = getattr(self, "gate_gateway", None)
+            gate_specs_fn = getattr(getattr(self, "feed", None), "gate_instrument_specs", None)
+            if gate_gw is not None and callable(gate_specs_fn):
+                gate_specs = gate_specs_fn()
+                if gate_specs:
+                    gate_gw.update_contract_multipliers(
+                        {iid: spec.contract_multiplier for iid, spec in gate_specs.items()}
+                    )
             self.controller.set_latest_snapshot(self.snapshot or None)
             if self._notifier_snapshot_enabled:
                 notifier_snap = MappingProxyType(

@@ -14,7 +14,7 @@ from .limits import LimitValidationError, clamp_limits, exact_decimal
 SUPPORTED_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "BINANCE", "GATE"})
 DEX_VENUES = frozenset({"HL", "LIGHTER"})
 CEX_VENUES = frozenset({"OKX", "BYBIT", "BITGET", "BINANCE", "GATE"})
-PAPER_ONLY_VENUES = frozenset({"BINANCE", "GATE"})
+PAPER_ONLY_VENUES = frozenset()
 ROUTE_SCOPES = frozenset({"ALL", "ALL_4V", "DEX_CEX_ONLY", "DEX_ONLY", "CEX_ONLY"})
 ASSET_CLASSES = frozenset({"CRYPTO", "RWA"})
 MODES = frozenset({"paper", "readonly", "live"})
