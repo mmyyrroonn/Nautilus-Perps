@@ -54,6 +54,13 @@ from .signal import (
 
 _GRACEFUL_SHUTDOWN_DRAIN_SECS = 30.0
 
+OKX_WS_PUBLIC_LIVE = "wss://ws.okx.com/ws/v5/public"
+OKX_WS_PRIVATE_LIVE = "wss://ws.okx.com/ws/v5/private"
+OKX_WS_BUSINESS_LIVE = "wss://ws.okx.com/ws/v5/business"
+OKX_WS_PUBLIC_DEMO = "wss://wspap.okx.com/ws/v5/public"
+OKX_WS_PRIVATE_DEMO = "wss://wspap.okx.com/ws/v5/private"
+OKX_WS_BUSINESS_DEMO = "wss://wspap.okx.com/ws/v5/business"
+
 
 @dataclass(frozen=True)
 class _SlowPollResult:
@@ -295,6 +302,8 @@ def build_data_clients(plan: CarryPlan) -> list[tuple[str, Any, Any]]:
                 OKXDataClientConfig(
                     instrument_types=[OKXInstrumentType.SWAP],
                     environment=OKXEnvironment.LIVE if is_main else OKXEnvironment.DEMO,
+                    base_url_ws_public=OKX_WS_PUBLIC_LIVE if is_main else OKX_WS_PUBLIC_DEMO,
+                    base_url_ws_business=OKX_WS_BUSINESS_LIVE if is_main else OKX_WS_BUSINESS_DEMO,
                     update_instruments_interval_mins=iv_mins,
                 ),
             ))
@@ -384,6 +393,8 @@ def build_execution_clients(plan: CarryPlan, *, environ: Mapping[str, str] | Non
                     account_id=nt_model.AccountId.from_str("OKX-001"),
                     instrument_types=[OKXInstrumentType.SWAP],
                     environment=OKXEnvironment.LIVE if is_main else OKXEnvironment.DEMO,
+                    base_url_ws_private=OKX_WS_PRIVATE_LIVE if is_main else OKX_WS_PRIVATE_DEMO,
+                    base_url_ws_business=OKX_WS_BUSINESS_LIVE if is_main else OKX_WS_BUSINESS_DEMO,
                     api_key=creds[pfx + "API_KEY"],
                     api_secret=creds[pfx + "API_SECRET"],
                     api_passphrase=creds[pfx + "API_PASSPHRASE"],
