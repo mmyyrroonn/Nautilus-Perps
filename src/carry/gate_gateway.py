@@ -813,7 +813,7 @@ class GateVenueGateway:
     def _extract_account_user_id(resp: Any) -> str:
         if not isinstance(resp, dict):
             return ""
-        raw_uid = resp.get("user")
+        raw_uid = resp.get("user") if resp.get("user") not in (None, "") else resp.get("user_id")
         if raw_uid is None or isinstance(raw_uid, bool):
             return ""
         return str(raw_uid).strip()
@@ -825,6 +825,20 @@ class GateVenueGateway:
         with self._user_id_lock:
             self._user_id = clean
 
+    def _lookup_account_detail_uid_sync(self) -> tuple[str, str | None]:
+        """Fallback to GET /api/v4/account/detail to resolve user_id. Returns (uid, error_code)."""
+        try:
+            status, resp = self._signed_rest("GET", "/api/v4/account/detail")
+        except Exception as exc:
+            return "", type(exc).__name__
+        label, _ = self._extract_error_label_msg(status, resp)
+        if label is not None:
+            return "", _sanitize_code(label)
+        uid = self._extract_account_user_id(resp)
+        if not uid:
+            return "", "missing_user_id"
+        return uid, None
+
     def _resolve_user_id_sync(self) -> str:
         with self._user_id_lock:
             if self._user_id:
@@ -835,7 +849,9 @@ class GateVenueGateway:
             raise GateTransportError(f"gate accounts uid lookup failed label={_sanitize_code(label)}")
         uid = self._extract_account_user_id(resp)
         if not uid:
-            raise GateTransportError("gate accounts response missing user uid")
+            uid, det_err = self._lookup_account_detail_uid_sync()
+            if not uid:
+                raise GateTransportError(f"gate accounts response missing user uid ({det_err or 'unknown'})")
         self._cache_user_id(uid)
         return uid
 
@@ -868,6 +884,16 @@ class GateVenueGateway:
         uid = self._extract_account_user_id(resp)
         if uid:
             self._cache_user_id(uid)
+        elif self._enable_ws:
+            with self._user_id_lock:
+                cached_uid = self._user_id
+            if not cached_uid:
+                det_uid, det_err = self._lookup_account_detail_uid_sync()
+                if not det_uid:
+                    raise GatePreflightError(
+                        f"Gate preflight failed to resolve account user id for private WS ({det_err or 'unknown'})"
+                    )
+                self._cache_user_id(det_uid)
 
     def submit_limit(
         self,

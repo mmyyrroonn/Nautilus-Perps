@@ -993,6 +993,22 @@ def test_account_reader_gate_trail_list_pagination_dedup_and_fail_closed() -> No
     with pytest.raises(StartupSnapshotError, match="GATE trail/list API error"):
         reader.fetch_startup_snapshot(("GATE",))
 
+    # Malformed trail/list responses missing orders list MUST fail closed (never silently return empty)
+    for bad_trail_payload in (
+        {"code": 0, "data": {"total": 1}},
+        {"code": 0, "data": {"orders": None, "total": 1}},
+        {"code": 0},
+    ):
+        bad_reader = CarryStartupAccountReader(
+            environment="mainnet",
+            environ=env,
+            http_request=lambda m, u, p=bad_trail_payload, **_kw: (
+                p if "/futures/usdt/autoorder/v1/trail/list" in u else ok_http(m, u)
+            ),
+        )
+        with pytest.raises(StartupSnapshotError, match="trail/list"):
+            bad_reader.fetch_startup_snapshot(("GATE",))
+
 
 def test_account_reader_gate_equity_margin_ratio_variants() -> None:
     env = {"GATE_API_KEY": "gt-key-1", "GATE_API_SECRET": "gt-sec-1"}
@@ -1014,8 +1030,32 @@ def test_account_reader_gate_equity_margin_ratio_variants() -> None:
             "cross_initial_margin": "0",
             "cross_order_margin": "0",
         },
+        # Variant 5: isolated_position_margin=40 with zero cross fields and no legacy position_margin
+        {
+            "currency": "USDT",
+            "total": "100",
+            "available": "60",
+            "cross_initial_margin": "0",
+            "cross_order_margin": "0",
+            "isolated_position_margin": "40",
+        },
+        # Variant 6: cross fields 0 without isolated_position_margin / in_cross_margin_mode -> derived from equity - available
+        {
+            "currency": "USDT",
+            "total": "100",
+            "available": "60",
+            "cross_initial_margin": "0",
+            "cross_order_margin": "0",
+        },
     ]
-    expected_ratios = [D("0.400000"), D("0.400000"), D("0.400000"), D("0.200000")]
+    expected_ratios = [
+        D("0.400000"),
+        D("0.400000"),
+        D("0.400000"),
+        D("0.200000"),
+        D("0.400000"),
+        D("0.400000"),
+    ]
     for acct_payload, exp_ratio in zip(payloads, expected_ratios):
         reader = CarryStartupAccountReader(
             environment="mainnet",
@@ -1024,3 +1064,32 @@ def test_account_reader_gate_equity_margin_ratio_variants() -> None:
         )
         eq = reader.fetch_venue_equity("GATE", now_s=1_800_000_000)
         assert eq.margin_ratio == exp_ratio
+
+
+def test_gate_preflight_uid_fallback_to_account_detail_and_fail_closed() -> None:
+    env = {"GATE_API_KEY": "gt-key-1", "GATE_API_SECRET": "gt-sec-1"}
+    seen_paths: list[str] = []
+
+    def fallback_rest(method: str, path: str, _body: dict[str, Any] | None) -> Any:
+        seen_paths.append(path)
+        if path.endswith("/futures/usdt/accounts"):
+            return {"in_dual_mode": False, "position_mode": "single", "currency": "USDT"}
+        if path == "/api/v4/account/detail":
+            return {"user_id": 777888}
+        raise AssertionError(f"unexpected {method} {path}")
+
+    gw = GateVenueGateway(environ=env, rest_request=fallback_rest, enable_ws=True)
+    gw.preflight_check()
+    assert seen_paths == ["/api/v4/futures/usdt/accounts", "/api/v4/account/detail"]
+    assert gw._resolve_user_id_sync() == "777888"
+
+    def missing_uid_rest(method: str, path: str, _body: dict[str, Any] | None) -> Any:
+        if path.endswith("/futures/usdt/accounts"):
+            return {"in_dual_mode": False, "position_mode": "single", "currency": "USDT"}
+        if path == "/api/v4/account/detail":
+            return {}
+        raise AssertionError(f"unexpected {method} {path}")
+
+    gw_missing = GateVenueGateway(environ=env, rest_request=missing_uid_rest, enable_ws=True)
+    with pytest.raises(GatePreflightError, match="user id"):
+        gw_missing.preflight_check()

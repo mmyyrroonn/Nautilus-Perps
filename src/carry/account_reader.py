@@ -1529,20 +1529,23 @@ class CarryStartupAccountReader:
                         raise StartupSnapshotError(f"GATE trail/list API error code={_sanitize_provider_code(raw_code)}")
                 data = trail_resp.get("data")
                 if isinstance(data, dict):
-                    raw_orders = data.get("orders")
+                    if "orders" not in data:
+                        raise StartupSnapshotError("GATE trail/list missing data.orders")
+                    raw_orders = data["orders"]
                     if raw_orders is None:
+                        raw_total = data.get("total")
+                        if raw_total not in (None, 0, "0"):
+                            raise StartupSnapshotError("GATE trail/list missing orders for non-zero total")
                         trail_rows = []
                     elif isinstance(raw_orders, list):
                         trail_rows = raw_orders
                     else:
                         raise StartupSnapshotError("GATE trail/list invalid orders list")
-                elif data is None and "orders" in trail_resp:
+                elif "data" not in trail_resp and "orders" in trail_resp:
                     if isinstance(trail_resp["orders"], list):
                         trail_rows = trail_resp["orders"]
                     else:
                         raise StartupSnapshotError("GATE trail/list invalid orders list")
-                elif data is None and "code" in trail_resp:
-                    trail_rows = []
                 elif isinstance(data, list):
                     trail_rows = data
                 else:
@@ -2030,21 +2033,28 @@ class CarryStartupAccountReader:
             available_margin_usd = _opt_decimal(acct.get("cross_available"), "GATE cross_available")
         cross_im = _opt_decimal(acct.get("cross_initial_margin"), "GATE cross_initial_margin")
         cross_om = _opt_decimal(acct.get("cross_order_margin"), "GATE cross_order_margin")
+        iso_pm = _opt_decimal(acct.get("isolated_position_margin"), "GATE isolated_position_margin")
         pos_margin = _opt_decimal(acct.get("position_margin"), "GATE position_margin")
         ord_margin = _opt_decimal(acct.get("order_margin"), "GATE order_margin")
-        cross_used: Decimal | None = None
-        if cross_im is not None and (cross_om is not None or ord_margin is not None):
-            cross_om_eff = cross_om if cross_om is not None else ord_margin
-            assert cross_om_eff is not None
-            cross_used = cross_im + cross_om_eff
+
         legacy_used: Decimal | None = None
         if pos_margin is not None and ord_margin is not None:
             legacy_used = pos_margin + ord_margin
+
+        mode_used: Decimal | None = None
+        if cross_im is not None and (cross_om is not None or ord_margin is not None):
+            cross_om_eff = cross_om if cross_om is not None else ord_margin
+            assert cross_om_eff is not None
+            if iso_pm is not None:
+                mode_used = cross_im + cross_om_eff + iso_pm
+            elif acct.get("in_cross_margin_mode") is True or available_margin_usd is None:
+                mode_used = cross_im + cross_om_eff
+
         used_margin: Decimal | None = None
-        if cross_used is not None and legacy_used is not None:
-            used_margin = max(cross_used, legacy_used)
-        elif cross_used is not None:
-            used_margin = cross_used
+        if mode_used is not None and legacy_used is not None:
+            used_margin = max(mode_used, legacy_used)
+        elif mode_used is not None:
+            used_margin = mode_used
         elif legacy_used is not None:
             used_margin = legacy_used
         if available_margin_usd is None:
