@@ -1326,7 +1326,7 @@ class CarryStartupAccountReader:
         ord_rows = self._binance_signed_get("/fapi/v1/openOrders")
         if not isinstance(ord_rows, list):
             raise StartupSnapshotError("BINANCE openOrders missing list")
-        seen_ord_ids: set[str] = set()
+        seen_ord_ids: set[tuple[str, str]] = set()
         for row in ord_rows:
             if not isinstance(row, dict):
                 raise StartupSnapshotError("BINANCE invalid openOrders row")
@@ -1337,13 +1337,48 @@ class CarryStartupAccountReader:
             oid_str = str(raw_oid).strip()
             if not oid_str:
                 raise StartupSnapshotError("BINANCE openOrders empty orderId")
-            if oid_str in seen_ord_ids:
+            sym_u = symbol.strip().upper()
+            dedup_key = (sym_u, oid_str)
+            if dedup_key in seen_ord_ids:
                 continue
-            seen_ord_ids.add(oid_str)
+            seen_ord_ids.add(dedup_key)
             try:
-                iid = binance_instrument_id(symbol)
+                iid = binance_instrument_id(sym_u)
             except ValueError:
                 raise StartupSnapshotError("BINANCE openOrders invalid symbol") from None
+            key = ("BINANCE", iid)
+            open_orders[key] = open_orders.get(key, 0) + 1
+
+        algo_resp = self._binance_signed_get("/fapi/v1/openAlgoOrders")
+        if isinstance(algo_resp, list):
+            algo_rows = algo_resp
+        elif isinstance(algo_resp, dict) and isinstance(algo_resp.get("orders"), list):
+            algo_rows = algo_resp["orders"]
+        else:
+            raise StartupSnapshotError("BINANCE openAlgoOrders invalid payload")
+        inactive_algo_statuses = frozenset({"CANCELED", "CANCELLED", "FILLED", "EXPIRED", "FINISHED", "REJECTED"})
+        for row in algo_rows:
+            if not isinstance(row, dict):
+                raise StartupSnapshotError("BINANCE invalid openAlgoOrders row")
+            algo_status = str(row.get("algoStatus") or row.get("status") or "").strip().upper()
+            if algo_status in inactive_algo_statuses:
+                continue
+            symbol = row.get("symbol")
+            raw_aid = row.get("algoId")
+            if not isinstance(symbol, str) or not symbol.strip() or raw_aid is None or isinstance(raw_aid, bool):
+                raise StartupSnapshotError("BINANCE openAlgoOrders missing symbol or algoId")
+            aid_str = str(raw_aid).strip()
+            if not aid_str:
+                raise StartupSnapshotError("BINANCE openAlgoOrders empty algoId")
+            sym_u = symbol.strip().upper()
+            dedup_key = (sym_u, f"algo:{aid_str}")
+            if dedup_key in seen_ord_ids:
+                continue
+            seen_ord_ids.add(dedup_key)
+            try:
+                iid = binance_instrument_id(sym_u)
+            except ValueError:
+                raise StartupSnapshotError("BINANCE openAlgoOrders invalid symbol") from None
             key = ("BINANCE", iid)
             open_orders[key] = open_orders.get(key, 0) + 1
 
@@ -1480,6 +1515,107 @@ class CarryStartupAccountReader:
                 offset += len(page)
             else:
                 raise StartupSnapshotError(f"GATE {endpoint.lstrip('/')} pagination exceeded max pages")
+
+        seen_trail_first_ids: set[str] = set()
+        for page_num in range(1, _MAX_PAGES + 1):
+            trail_resp = self._gate_signed_get(
+                "/autoorder/v1/trail/list",
+                {"is_finished": "false", "page_num": str(page_num), "page_size": "100"},
+            )
+            if isinstance(trail_resp, dict):
+                if "code" in trail_resp:
+                    raw_code = trail_resp.get("code")
+                    if isinstance(raw_code, bool) or str(raw_code).strip() != "0":
+                        raise StartupSnapshotError(f"GATE trail/list API error code={_sanitize_provider_code(raw_code)}")
+                data = trail_resp.get("data")
+                if isinstance(data, dict):
+                    raw_orders = data.get("orders")
+                    if raw_orders is None:
+                        trail_rows = []
+                    elif isinstance(raw_orders, list):
+                        trail_rows = raw_orders
+                    else:
+                        raise StartupSnapshotError("GATE trail/list invalid orders list")
+                elif data is None and "orders" in trail_resp:
+                    if isinstance(trail_resp["orders"], list):
+                        trail_rows = trail_resp["orders"]
+                    else:
+                        raise StartupSnapshotError("GATE trail/list invalid orders list")
+                elif data is None and "code" in trail_resp:
+                    trail_rows = []
+                elif isinstance(data, list):
+                    trail_rows = data
+                else:
+                    raise StartupSnapshotError("GATE trail/list missing data.orders")
+            elif isinstance(trail_resp, list):
+                trail_rows = trail_resp
+            else:
+                raise StartupSnapshotError("GATE trail/list invalid payload")
+
+            if not trail_rows:
+                break
+            first_row = trail_rows[0]
+            first_tid = ""
+            if isinstance(first_row, dict):
+                raw_first = (
+                    first_row.get("order_id")
+                    if first_row.get("order_id") not in (None, "")
+                    else (
+                        first_row.get("id_string")
+                        if first_row.get("id_string") not in (None, "")
+                        else first_row.get("id")
+                    )
+                )
+                if raw_first not in (None, "") and not isinstance(raw_first, bool):
+                    first_tid = str(raw_first).strip()
+            if first_tid and first_tid in seen_trail_first_ids:
+                raise StartupSnapshotError("GATE trail/list pagination loop")
+            if first_tid:
+                seen_trail_first_ids.add(first_tid)
+
+            for row in trail_rows:
+                if not isinstance(row, dict):
+                    raise StartupSnapshotError("GATE invalid trail/list row")
+                is_fin = row.get("is_finished")
+                if is_fin is True or (isinstance(is_fin, str) and is_fin.strip().lower() == "true"):
+                    continue
+                st = str(row.get("status") or "").strip().lower()
+                if st in {"finished", "cancelled", "canceled", "triggered", "expired", "failed"}:
+                    continue
+                raw_contract = row.get("contract")
+                if not raw_contract and isinstance(row.get("initial"), dict):
+                    raw_contract = row["initial"].get("contract")
+                raw_oid = (
+                    row.get("order_id")
+                    if row.get("order_id") not in (None, "")
+                    else (
+                        row.get("id_string")
+                        if row.get("id_string") not in (None, "")
+                        else row.get("id")
+                    )
+                )
+                if (
+                    not isinstance(raw_contract, str)
+                    or not raw_contract.strip()
+                    or raw_oid is None
+                    or isinstance(raw_oid, bool)
+                    or not str(raw_oid).strip()
+                ):
+                    raise StartupSnapshotError("GATE trail/list missing contract or order_id")
+                oid_str = f"trail:{str(raw_oid).strip()}"
+                if oid_str in seen_ord_ids:
+                    continue
+                seen_ord_ids.add(oid_str)
+                try:
+                    iid = gate_instrument_id(raw_contract)
+                except ValueError:
+                    raise StartupSnapshotError("GATE trail/list invalid contract") from None
+                key = ("GATE", iid)
+                open_orders[key] = open_orders.get(key, 0) + 1
+            if len(trail_rows) < 100:
+                break
+        else:
+            raise StartupSnapshotError("GATE trail/list pagination exceeded max pages")
 
         pos_after = _read_gate_positions()
         if pos_before != pos_after:
@@ -1892,11 +2028,25 @@ class CarryStartupAccountReader:
         available_margin_usd = _opt_decimal(acct.get("available"), "GATE available")
         if available_margin_usd is None:
             available_margin_usd = _opt_decimal(acct.get("cross_available"), "GATE cross_available")
+        cross_im = _opt_decimal(acct.get("cross_initial_margin"), "GATE cross_initial_margin")
+        cross_om = _opt_decimal(acct.get("cross_order_margin"), "GATE cross_order_margin")
         pos_margin = _opt_decimal(acct.get("position_margin"), "GATE position_margin")
         ord_margin = _opt_decimal(acct.get("order_margin"), "GATE order_margin")
+        cross_used: Decimal | None = None
+        if cross_im is not None and (cross_om is not None or ord_margin is not None):
+            cross_om_eff = cross_om if cross_om is not None else ord_margin
+            assert cross_om_eff is not None
+            cross_used = cross_im + cross_om_eff
+        legacy_used: Decimal | None = None
+        if pos_margin is not None and ord_margin is not None:
+            legacy_used = pos_margin + ord_margin
         used_margin: Decimal | None = None
-        if pos_margin is not None or ord_margin is not None:
-            used_margin = (pos_margin or Decimal("0")) + (ord_margin or Decimal("0"))
+        if cross_used is not None and legacy_used is not None:
+            used_margin = max(cross_used, legacy_used)
+        elif cross_used is not None:
+            used_margin = cross_used
+        elif legacy_used is not None:
+            used_margin = legacy_used
         if available_margin_usd is None:
             if used_margin is not None:
                 available_margin_usd = max(Decimal("0"), equity_usd - used_margin)

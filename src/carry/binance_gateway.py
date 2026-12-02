@@ -21,13 +21,14 @@ import websockets
 from .binance_public import (
     BINANCE_REST_BASE,
     BINANCE_TESTNET_REST_BASE,
-    BINANCE_WS_PUBLIC_MAINNET,
-    BINANCE_WS_PUBLIC_TESTNET,
     binance_instrument_id,
     binance_raw_symbol,
 )
 from .executor import OrderAck, TERMINAL_ORDER_STATUSES, VenueGateway
 
+BINANCE_WS_PRIVATE_MAINNET = "wss://fstream.binance.com/private/ws"
+BINANCE_WS_PRIVATE_TESTNET = "wss://fstream.binancefuture.com/private/ws"
+_BINANCE_SYSTEM_CLIENT_OID_PREFIXES = ("autoclose-", "adl_", "settlement_")
 _STABLECOIN_FEE_CCYS = frozenset({"USD", "USDT", "USDC"})
 _USER_AGENT = "Mozilla/5.0 (compatible; NautilusPerpsCarry/1.0)"
 _BINANCE_NOT_FOUND_CODES = frozenset({-2013})
@@ -160,13 +161,18 @@ def binance_rest_base_url(environment: str) -> str:
     raise ValueError(f"unsupported environment: {environment!r}")
 
 
-def binance_ws_base_url(environment: str) -> str:
-    """Return Binance USDT-M WebSocket base URL for the requested environment."""
+def binance_private_ws_base_url(environment: str) -> str:
+    """Return Binance USDT-M private User Data Stream WebSocket base URL."""
     if environment == "mainnet":
-        return BINANCE_WS_PUBLIC_MAINNET
+        return BINANCE_WS_PRIVATE_MAINNET
     if environment == "testnet":
-        return BINANCE_WS_PUBLIC_TESTNET
+        return BINANCE_WS_PRIVATE_TESTNET
     raise ValueError(f"unsupported environment: {environment!r}")
+
+
+def binance_ws_base_url(environment: str) -> str:
+    """Return Binance USDT-M private User Data Stream WebSocket base URL."""
+    return binance_private_ws_base_url(environment)
 
 
 def binance_rest_headers(*, api_key: str) -> dict[str, str]:
@@ -332,7 +338,7 @@ class _BinanceKeepAliveRestClient:
     def request_json(
         self,
         method: str,
-        path_and_query: str,
+        path_and_query: str | Callable[[], str],
         *,
         headers: Mapping[str, str],
         body_str: str = "",
@@ -340,7 +346,6 @@ class _BinanceKeepAliveRestClient:
         method_up = method.upper()
         req_headers = {"User-Agent": _USER_AGENT, "Accept": "application/json", "Connection": "keep-alive"}
         req_headers.update(headers)
-        req_path = f"{self._base_path}{path_and_query}"
         body_bytes = body_str.encode("utf-8") if body_str else None
         with self._lock:
             for attempt in (0, 1):
@@ -348,6 +353,8 @@ class _BinanceKeepAliveRestClient:
                 if self._conn is None:
                     self._conn = self._new_conn()
                 conn = self._conn
+                resolved_pq = path_and_query() if callable(path_and_query) else path_and_query
+                req_path = f"{self._base_path}{resolved_pq}"
                 try:
                     conn.request(method_up, req_path, body=body_bytes, headers=req_headers)
                     resp = conn.getresponse()
@@ -454,7 +461,7 @@ class BinanceVenueGateway:
         self.environment = environment
         self._environ = environ
         eff_rest_base = rest_base_url or binance_rest_base_url(environment)
-        self.ws_base_url = (ws_url or binance_ws_base_url(environment)).rstrip("/")
+        self.ws_base_url = (ws_url or binance_private_ws_base_url(environment)).rstrip("/")
         self._rest_request_override = rest_request
         self._rest_client = None if rest_request is not None else _BinanceKeepAliveRestClient(
             eff_rest_base, timeout_secs=http_timeout_secs
@@ -474,7 +481,7 @@ class BinanceVenueGateway:
         self._orders_lock = threading.Lock()
         self._orders: dict[str, _TrackedOrder] = {}
         self._active_coids: set[str] = set()
-        self._vid_to_coid: dict[str, str] = {}
+        self._vid_to_coid: dict[tuple[str, str], str] = {}
         self._pending_cancel_rejects: set[str] = set()
 
         self._cmd_queue: queue.Queue[tuple[str, str]] = queue.Queue()
@@ -652,9 +659,11 @@ class BinanceVenueGateway:
         creds = self._require_creds()
         k1, k2 = self._credential_keys()
         headers = binance_rest_headers(api_key=creds[k1])
+        path_and_query: str | Callable[[], str]
         if signed:
-            qs = binance_signed_query(params, api_secret=creds[k2])
-            path_and_query = f"{path}?{qs}"
+            api_secret = creds[k2]
+            params_snapshot = dict(params) if params is not None else None
+            path_and_query = lambda: f"{path}?{binance_signed_query(params_snapshot, api_secret=api_secret)}"
         elif params:
             items = sorted(
                 (str(k), _serialize_param_val(v))
@@ -1019,9 +1028,9 @@ class BinanceVenueGateway:
                 pruned.append(coid)
         if pruned:
             pruned_set = set(pruned)
-            stale_vids = [vid for vid, mapped in self._vid_to_coid.items() if mapped in pruned_set]
-            for vid in stale_vids:
-                self._vid_to_coid.pop(vid, None)
+            stale_keys = [vid_key for vid_key, mapped in self._vid_to_coid.items() if mapped in pruned_set]
+            for vid_key in stale_keys:
+                self._vid_to_coid.pop(vid_key, None)
         return pruned
 
     def _recompute_order_fee_locked(self, rec: _TrackedOrder) -> None:
@@ -1034,15 +1043,46 @@ class BinanceVenueGateway:
             return
         rec.fee_usd = None
 
-    def _resolve_coid_locked(self, client_oid: Any, venue_oid: Any) -> str | None:
-        coid = str(client_oid or "").strip()
-        if coid and coid in self._orders:
-            return coid
+    @staticmethod
+    def _is_binance_system_coid(coid: str) -> bool:
+        low = coid.lower()
+        return any(low.startswith(pfx) for pfx in _BINANCE_SYSTEM_CLIENT_OID_PREFIXES)
+
+    def _resolve_coid_locked(
+        self,
+        payload_client_oid: Any,
+        venue_oid: Any,
+        *,
+        raw_symbol: Any = None,
+        fallback_coid: str | None = None,
+    ) -> str | None:
+        sym_u = str(raw_symbol or "").strip().upper()
+        coid = str(payload_client_oid or "").strip()
+        if coid:
+            if coid in self._orders:
+                rec = self._orders[coid]
+                if sym_u and rec.raw_symbol != sym_u:
+                    return None
+                return coid
+            if not self._is_binance_system_coid(coid):
+                return None
+
         vid = str(venue_oid or "").strip()
-        if vid and vid in self._vid_to_coid:
-            mapped = self._vid_to_coid[vid]
-            if mapped in self._orders:
-                return mapped
+        if vid and sym_u:
+            mapped = self._vid_to_coid.get((sym_u, vid))
+            if mapped is not None:
+                rec = self._orders.get(mapped)
+                if rec is not None and rec.raw_symbol == sym_u:
+                    return mapped
+
+        fb = str(fallback_coid or "").strip()
+        if fb and fb in self._orders:
+            rec = self._orders[fb]
+            if sym_u and rec.raw_symbol != sym_u:
+                return None
+            if vid and rec.venue_order_id and rec.venue_order_id != vid:
+                return None
+            return fb
         return None
 
     def _apply_order_snapshot_dict(
@@ -1050,11 +1090,16 @@ class BinanceVenueGateway:
         data: Mapping[str, Any],
         *,
         fallback_coid: str | None = None,
+        fallback_symbol: str | None = None,
+        prior_fee_usd: Decimal | None = None,
         emit_event: bool = True,
     ) -> tuple[str | None, bool, bool]:
         """Update tracked order from Binance order REST response or WS ORDER_TRADE_UPDATE."""
-        raw_coid = data.get("clientOrderId") or data.get("c") or fallback_coid
+        payload_coid = data.get("clientOrderId") if data.get("clientOrderId") is not None else data.get("c")
         raw_vid = data.get("orderId") if data.get("orderId") is not None else data.get("i")
+        raw_sym = data.get("symbol") if data.get("symbol") is not None else data.get("s")
+        if raw_sym in (None, ""):
+            raw_sym = fallback_symbol
         raw_state = data.get("status") if data.get("status") is not None else data.get("X")
         filled_dec = _parse_optional_decimal(
             data.get("executedQty") if data.get("executedQty") is not None else data.get("z")
@@ -1073,20 +1118,26 @@ class BinanceVenueGateway:
         changed = False
         event_to_emit: BinanceGatewayEvent | None = None
         with self._orders_lock:
-            coid = self._resolve_coid_locked(raw_coid, raw_vid)
+            coid = self._resolve_coid_locked(
+                payload_coid,
+                raw_vid,
+                raw_symbol=raw_sym,
+                fallback_coid=fallback_coid,
+            )
             if coid is None:
                 return None, False, False
             rec = self._orders[coid]
-            prev_fee_usd = rec.fee_usd
+            prev_fee_usd = prior_fee_usd if prior_fee_usd is not None else rec.fee_usd
             rec.submit_uncertain = False
             rec.not_found_confirmations = 0
             rec.uncertain_error_checks = 0
             vid_str = str(raw_vid or "").strip()
+            vid_key = (rec.raw_symbol, vid_str)
             if vid_str and not rec.venue_order_id:
                 rec.venue_order_id = vid_str
-                self._vid_to_coid[vid_str] = coid
+                self._vid_to_coid[vid_key] = coid
             elif vid_str:
-                self._vid_to_coid.setdefault(vid_str, coid)
+                self._vid_to_coid.setdefault(vid_key, coid)
 
             snap_qty = filled_dec if (filled_dec is not None and filled_dec > 0) else Decimal("0")
             new_filled = max(rec.filled_base_qty, snap_qty)
@@ -1158,6 +1209,7 @@ class BinanceVenueGateway:
         rows: list[Any],
         *,
         fallback_coid: str | None = None,
+        fallback_symbol: str | None = None,
         emit_event: bool = True,
     ) -> set[str]:
         """Deduplicate per-trade fills by (coid, trade_id) and accumulate fees/fills."""
@@ -1168,9 +1220,17 @@ class BinanceVenueGateway:
             for row in rows:
                 if not isinstance(row, dict):
                     continue
-                raw_coid = row.get("clientOrderId") or row.get("c") or fallback_coid
+                payload_coid = row.get("clientOrderId") if row.get("clientOrderId") is not None else row.get("c")
                 raw_vid = row.get("orderId") if row.get("orderId") is not None else row.get("i")
-                coid = self._resolve_coid_locked(raw_coid, raw_vid)
+                raw_sym = row.get("symbol") if row.get("symbol") is not None else row.get("s")
+                if raw_sym in (None, ""):
+                    raw_sym = fallback_symbol
+                coid = self._resolve_coid_locked(
+                    payload_coid,
+                    raw_vid,
+                    raw_symbol=raw_sym,
+                    fallback_coid=fallback_coid,
+                )
                 if coid is None:
                     continue
                 rec = self._orders[coid]
@@ -1183,7 +1243,7 @@ class BinanceVenueGateway:
                 if vid_str:
                     if not rec.venue_order_id:
                         rec.venue_order_id = vid_str
-                    self._vid_to_coid.setdefault(vid_str, coid)
+                    self._vid_to_coid.setdefault((rec.raw_symbol, vid_str), coid)
 
                 raw_tid = row.get("id") if row.get("id") is not None else row.get("t")
                 trade_id = str(raw_tid).strip() if raw_tid not in (None, "") else ""
@@ -1302,7 +1362,12 @@ class BinanceVenueGateway:
             err_code, _ = self._extract_error_code_msg(status, resp)
             if err_code is not None or not isinstance(resp, list) or not resp:
                 break
-            touched = self._apply_fill_rows(resp, fallback_coid=coid, emit_event=False)
+            touched = self._apply_fill_rows(
+                resp,
+                fallback_coid=coid,
+                fallback_symbol=raw_symbol,
+                emit_event=False,
+            )
             if coid in touched:
                 any_touched = True
             with self._orders_lock:
@@ -1375,6 +1440,7 @@ class BinanceVenueGateway:
         _, needs_backfill, _ = self._apply_order_snapshot_dict(
             resp,
             fallback_coid=coid,
+            fallback_symbol=raw_symbol,
             emit_event=False,
         )
         if backfill_fills and needs_backfill:
@@ -1508,6 +1574,7 @@ class BinanceVenueGateway:
             _, needs_backfill, _ = self._apply_order_snapshot_dict(
                 resp,
                 fallback_coid=coid,
+                fallback_symbol=raw_sym,
                 emit_event=True,
             )
             if needs_backfill:
@@ -1596,6 +1663,7 @@ class BinanceVenueGateway:
             _, needs_backfill, _ = self._apply_order_snapshot_dict(
                 resp,
                 fallback_coid=coid,
+                fallback_symbol=raw_sym,
                 emit_event=True,
             )
             eff_vid = str(resp.get("orderId") or vid or "").strip()
@@ -1801,9 +1869,49 @@ class BinanceVenueGateway:
         exec_type = str(ord_row.get("x") or "").strip().upper()
         last_qty = _parse_optional_decimal(ord_row.get("l"))
         trade_id = _parse_int_code(ord_row.get("t"))
-        if (trade_id is not None and trade_id > 0) or (exec_type == "TRADE" and last_qty is not None and last_qty > 0):
-            self._apply_fill_rows([ord_row], emit_event=False)
-        coid, needs_backfill, _ = self._apply_order_snapshot_dict(ord_row, emit_event=True)
+        has_fill = (trade_id is not None and trade_id > 0) or (
+            exec_type == "TRADE" and last_qty is not None and last_qty > 0
+        )
+        prev_fees_by_coid: dict[str, Decimal | None] = {}
+        pre_resolved_coid: str | None = None
+        if has_fill:
+            raw_coid_ws = ord_row.get("clientOrderId") if ord_row.get("clientOrderId") is not None else ord_row.get("c")
+            raw_vid_ws = ord_row.get("orderId") if ord_row.get("orderId") is not None else ord_row.get("i")
+            raw_sym_ws = ord_row.get("symbol") if ord_row.get("symbol") is not None else ord_row.get("s")
+            with self._orders_lock:
+                pre_resolved_coid = self._resolve_coid_locked(raw_coid_ws, raw_vid_ws, raw_symbol=raw_sym_ws)
+                if pre_resolved_coid is not None and pre_resolved_coid in self._orders:
+                    prev_fees_by_coid[pre_resolved_coid] = self._orders[pre_resolved_coid].fee_usd
+
+        touched_fill_coids: set[str] = set()
+        if has_fill:
+            touched_fill_coids = self._apply_fill_rows([ord_row], emit_event=False)
+        prior_fee_for_snap = prev_fees_by_coid.get(pre_resolved_coid) if pre_resolved_coid is not None else None
+        coid, needs_backfill, snap_changed = self._apply_order_snapshot_dict(
+            ord_row,
+            emit_event=True,
+            prior_fee_usd=prior_fee_for_snap,
+        )
+        if touched_fill_coids:
+            fill_events: list[BinanceGatewayEvent] = []
+            with self._orders_lock:
+                for tcoid in sorted(touched_fill_coids):
+                    if snap_changed and tcoid == coid:
+                        continue
+                    rec = self._orders.get(tcoid)
+                    if rec is None:
+                        continue
+                    prev_fee = prev_fees_by_coid.get(tcoid)
+                    fill_events.append(
+                        BinanceGatewayEvent(
+                            client_order_id=tcoid,
+                            fee_usd=None if rec.fee_invalid else rec.fee_usd,
+                            fee_invalid=rec.fee_invalid,
+                            fee_cleared=(prev_fee is not None and rec.fee_usd is None and not rec.fee_invalid),
+                        )
+                    )
+            for evt in fill_events:
+                self._enqueue_event(evt)
         if needs_backfill and coid is not None:
             self._backfill_queue.put(coid)
             self._wake_resync_async()

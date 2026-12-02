@@ -228,6 +228,8 @@ def test_gate_gateway_preflight_multiplier_client_text_ws_and_fees() -> None:
 
     def fake_rest(method: str, path: str, body: dict[str, Any] | None) -> Any:
         rest_calls.append((method, path, body))
+        if method == "GET" and path.endswith("/futures/usdt/accounts"):
+            return {"user": 987654, "in_dual_mode": False, "position_mode": "single", "currency": "USDT"}
         if method == "GET" and path.endswith("/futures/usdt/contracts"):
             mode_state["contracts_fetched"] += 1
             return [
@@ -328,7 +330,7 @@ def test_gate_gateway_preflight_multiplier_client_text_ws_and_fees() -> None:
         _wait_until(lambda: gw._ws_subs_ready)
         sub_channels = {f["channel"] for f in ws_frames if f.get("event") == "subscribe"}
         assert sub_channels == {"futures.orders", "futures.usertrades"}
-        assert all(f.get("payload") == ["!all"] for f in ws_frames if f.get("event") == "subscribe")
+        assert all(f.get("payload") == ["987654", "!all"] for f in ws_frames if f.get("event") == "subscribe")
 
         # 32-char client_order_id -> deterministic t- encoding, SELL 8 contracts = -8, quanto_multiplier 0.0001
         long_coid = make_client_order_id("mkopen", "pos1234567890", rand_len=8)
@@ -606,6 +608,8 @@ def test_account_reader_gate_positions_quanto_orders_equity_funding_and_toctou()
             return [{"id": "ord-100", "contract": "BTC_USDT", "status": "open"}]
         if "/futures/usdt/price_orders" in url:
             return [{"id": 5001, "status": "open", "initial": {"contract": "ETH_USDT", "size": 5}}]
+        if "/futures/usdt/autoorder/v1/trail/list" in url:
+            return {"code": 0, "message": "SUCCESS", "data": {"orders": [], "total": 0}}
         if "/futures/usdt/account_book" in url:
             if "offset=0" in url:
                 return [
@@ -877,3 +881,146 @@ def test_seven_venue_readonly_and_live_routing_runtime_e2e(tmp_path: Path, monke
         gt_gw.stop(timeout=2.0)
         led_live.close()
     assert not bn_gw.alive() and not gt_gw.alive()
+
+
+def test_gate_private_ws_preflight_caches_uid_and_retry_uses_uid_all_payload() -> None:
+    env = {"GATE_API_KEY": "gt-key-1", "GATE_API_SECRET": "gt-sec-1"}
+    ws_frames: list[dict[str, Any]] = []
+    sub_counts: dict[str, int] = {}
+
+    def on_ws_msg(ws: Any, raw: str | bytes) -> Any:
+        obj = json.loads(raw)
+        ws_frames.append(obj)
+        ch = obj.get("channel")
+        if ch == "futures.ping":
+            return ws.send(json.dumps({"time": obj["time"], "channel": "futures.pong"}))
+        if obj.get("event") == "subscribe":
+            sub_counts[ch] = sub_counts.get(ch, 0) + 1
+            if ch == "futures.usertrades" and sub_counts[ch] == 1:
+                return ws.send(json.dumps({"time": obj["time"], "channel": ch, "event": "subscribe", "result": {"status": "fail"}}))
+            return ws.send(json.dumps({"time": obj["time"], "channel": ch, "event": "subscribe", "result": {"status": "success"}}))
+        return None
+
+    srv = _LoopbackWsServer(on_message=on_ws_msg)
+    srv.start()
+    acct_calls = [0]
+
+    def fake_rest(method: str, path: str, _body: dict[str, Any] | None) -> Any:
+        if method == "GET" and path.endswith("/futures/usdt/accounts"):
+            acct_calls[0] += 1
+            return {"user": 555123, "in_dual_mode": False, "position_mode": "single", "currency": "USDT"}
+        return {}
+
+    gw = GateVenueGateway(
+        environ=env,
+        ws_url=srv.url,
+        rest_request=fake_rest,
+        ping_interval_secs=0.15,
+        recv_timeout_secs=0.5,
+        resync_interval_secs=5.0,
+        reconnect_backoffs=(0.05,),
+    )
+    try:
+        gw.preflight_check()
+        assert acct_calls[0] == 1
+        gw.start()
+        _wait_until(lambda: gw._ws_subs_ready)
+        # Cached user ID from preflight_check avoids extra /accounts call on WS startup
+        assert acct_calls[0] == 1
+        assert sub_counts.get("futures.usertrades", 0) == 2
+        sub_frames = [f for f in ws_frames if f.get("event") == "subscribe"]
+        assert len(sub_frames) >= 3
+        assert all(f.get("payload") == ["555123", "!all"] for f in sub_frames)
+    finally:
+        gw.stop(timeout=2.0)
+        srv.stop()
+
+
+def test_account_reader_gate_trail_list_pagination_dedup_and_fail_closed() -> None:
+    env = {"GATE_API_KEY": "gt-key-1", "GATE_API_SECRET": "gt-sec-1"}
+    trail_urls: list[str] = []
+    mode = {"trail_err": False}
+
+    def ok_http(method: str, url: str, *, headers=None, body=None, timeout=10.0) -> Any:
+        if "/futures/usdt/accounts" in url:
+            return {"currency": "USDT", "in_dual_mode": False, "position_mode": "single"}
+        if "/futures/usdt/positions" in url:
+            return []
+        if "/futures/usdt/orders" in url or "/futures/usdt/price_orders" in url:
+            return []
+        if "/futures/usdt/autoorder/v1/trail/list" in url:
+            trail_urls.append(url)
+            if mode["trail_err"]:
+                return {"code": 1, "message": "ERR"}
+            if "page_num=1" in url:
+                return {
+                    "code": 0,
+                    "message": "SUCCESS",
+                    "data": {
+                        "orders": [
+                            {"order_id": f"tr-{i}", "contract": "BTC_USDT", "status": "open", "is_finished": False}
+                            for i in range(100)
+                        ],
+                        "total": 102,
+                    },
+                }
+            return {
+                "code": 0,
+                "message": "SUCCESS",
+                "data": {
+                    "orders": [
+                        {"order_id": "tr-99", "contract": "BTC_USDT", "status": "open", "is_finished": False},  # duplicate
+                        {"order_id": "tr-100", "contract": "ETH_USDT", "status": "open", "is_finished": False},
+                        {"order_id": "tr-101", "contract": "ETH_USDT", "status": "finished", "is_finished": True},
+                        {"order_id": "tr-102", "contract": "SOL_USDT", "status": "cancelled"},
+                    ],
+                    "total": 102,
+                },
+            }
+        raise AssertionError(f"unexpected {method} {url}")
+
+    reader = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=ok_http)
+    snap = reader.fetch_startup_snapshot(("GATE",))
+    assert len(trail_urls) == 2
+    assert "is_finished=false" in trail_urls[0] and "page_num=1" in trail_urls[0] and "page_size=100" in trail_urls[0]
+    assert "page_num=2" in trail_urls[1]
+    assert snap.open_orders == {
+        ("GATE", "BTC_USDT-PERP.GATE"): 100,
+        ("GATE", "ETH_USDT-PERP.GATE"): 1,
+    }
+
+    mode["trail_err"] = True
+    with pytest.raises(StartupSnapshotError, match="GATE trail/list API error"):
+        reader.fetch_startup_snapshot(("GATE",))
+
+
+def test_account_reader_gate_equity_margin_ratio_variants() -> None:
+    env = {"GATE_API_KEY": "gt-key-1", "GATE_API_SECRET": "gt-sec-1"}
+    payloads = [
+        # Variant 1: newer Gate payload omitting position_margin with cross_initial_margin + order_margin=0
+        {"currency": "USDT", "total": "100", "available": "60", "cross_initial_margin": "40", "order_margin": "0"},
+        # Variant 2: cross_initial_margin + cross_order_margin
+        {"currency": "USDT", "total": "100", "available": "60", "cross_initial_margin": "30", "cross_order_margin": "10"},
+        # Variant 3: incomplete components (only order_margin=0) -> derived from equity - available
+        {"currency": "USDT", "total": "100", "available": "60", "order_margin": "0"},
+        # Variant 4: legacy position_margin + order_margin
+        {
+            "currency": "USDT",
+            "total": "300",
+            "unrealised_pnl": "10",
+            "available": "248",
+            "position_margin": "50",
+            "order_margin": "12",
+            "cross_initial_margin": "0",
+            "cross_order_margin": "0",
+        },
+    ]
+    expected_ratios = [D("0.400000"), D("0.400000"), D("0.400000"), D("0.200000")]
+    for acct_payload, exp_ratio in zip(payloads, expected_ratios):
+        reader = CarryStartupAccountReader(
+            environment="mainnet",
+            environ=env,
+            http_request=lambda *_a, p=acct_payload, **_kw: p,
+        )
+        eq = reader.fetch_venue_equity("GATE", now_s=1_800_000_000)
+        assert eq.margin_ratio == exp_ratio

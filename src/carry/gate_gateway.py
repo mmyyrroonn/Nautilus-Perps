@@ -468,6 +468,7 @@ class GateVenueGateway:
         rest_request: Callable[[str, str, dict[str, Any] | None], Any] | None = None,
         enable_ws: bool | None = None,
         contract_multipliers: Mapping[str, Decimal] | None = None,
+        user_id: int | str | None = None,
         ping_interval_secs: float = 20.0,
         recv_timeout_secs: float = 10.0,
         resync_interval_secs: float = 5.0,
@@ -510,6 +511,12 @@ class GateVenueGateway:
         self._contract_multipliers: dict[str, Decimal] = {}
         if contract_multipliers:
             self.update_contract_multipliers(contract_multipliers)
+        self._user_id_lock = threading.Lock()
+        self._user_id: str = ""
+        if user_id is not None and not isinstance(user_id, bool):
+            uid_s = str(user_id).strip()
+            if uid_s:
+                self._user_id = uid_s
 
         self._orders_lock = threading.Lock()
         self._orders: dict[str, _TrackedOrder] = {}
@@ -802,6 +809,36 @@ class GateVenueGateway:
             return f"HTTP_{status}", msg
         return None, ""
 
+    @staticmethod
+    def _extract_account_user_id(resp: Any) -> str:
+        if not isinstance(resp, dict):
+            return ""
+        raw_uid = resp.get("user")
+        if raw_uid is None or isinstance(raw_uid, bool):
+            return ""
+        return str(raw_uid).strip()
+
+    def _cache_user_id(self, uid: str) -> None:
+        clean = str(uid or "").strip()
+        if not clean:
+            return
+        with self._user_id_lock:
+            self._user_id = clean
+
+    def _resolve_user_id_sync(self) -> str:
+        with self._user_id_lock:
+            if self._user_id:
+                return self._user_id
+        status, resp = self._signed_rest("GET", "/accounts")
+        label, _ = self._extract_error_label_msg(status, resp)
+        if label is not None:
+            raise GateTransportError(f"gate accounts uid lookup failed label={_sanitize_code(label)}")
+        uid = self._extract_account_user_id(resp)
+        if not uid:
+            raise GateTransportError("gate accounts response missing user uid")
+        self._cache_user_id(uid)
+        return uid
+
     def preflight_check(self) -> None:
         """Synchronously verify Gate.io USDT-M credentials, single-position mode, and USDT settle."""
         self._require_creds()
@@ -828,6 +865,9 @@ class GateVenueGateway:
         ccy = str(resp.get("currency") or "").strip().upper()
         if ccy != "USDT":
             raise GatePreflightError(f"Gate account currency must be USDT, got {ccy or 'missing'}")
+        uid = self._extract_account_user_id(resp)
+        if uid:
+            self._cache_user_id(uid)
 
     def submit_limit(
         self,
@@ -2057,6 +2097,7 @@ class GateVenueGateway:
                 continue
 
             try:
+                uid = await asyncio.to_thread(self._resolve_user_id_sync)
                 async with websockets.connect(
                     self.ws_url,
                     additional_headers=GATE_DECIMAL_HEADER,
@@ -2075,7 +2116,7 @@ class GateVenueGateway:
                             api_secret=api_secret,
                             channel=ch,
                             event="subscribe",
-                            payload=["!all"],
+                            payload=[uid, "!all"],
                         )
                         await ws.send(json.dumps(frame, separators=(",", ":")))
                     self._enqueue_log("INFO", f"[gate.ws.priv] subscribing private channels ({self.environment})")
@@ -2105,7 +2146,7 @@ class GateVenueGateway:
                                             api_secret=api_secret,
                                             channel=ch,
                                             event="subscribe",
-                                            payload=["!all"],
+                                            payload=[uid, "!all"],
                                         )
                                         await ws.send(json.dumps(frame, separators=(",", ":")))
                                     sub_confirm_deadline = time.monotonic() + self.recv_timeout_secs

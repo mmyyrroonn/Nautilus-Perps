@@ -23,6 +23,8 @@ from src.carry.account_reader import (
     VenueFundingBill,
 )
 from src.carry.binance_gateway import (
+    BINANCE_WS_PRIVATE_MAINNET,
+    BINANCE_WS_PRIVATE_TESTNET,
     BinanceGatewayEvent,
     BinancePreflightError,
     BinanceTransportError,
@@ -30,6 +32,7 @@ from src.carry.binance_gateway import (
     _BinanceKeepAliveRestClient,
     _is_binance_definite_place_reject,
     binance_credential_keys,
+    binance_private_ws_base_url,
     binance_rest_base_url,
     binance_rest_headers,
     binance_signed_query,
@@ -38,8 +41,6 @@ from src.carry.binance_gateway import (
 from src.carry.binance_public import (
     BINANCE_REST_BASE,
     BINANCE_TESTNET_REST_BASE,
-    BINANCE_WS_PUBLIC_MAINNET,
-    BINANCE_WS_PUBLIC_TESTNET,
 )
 from src.carry.config import load_carry_plan
 from src.carry.funding_feed import LegMarketInfo
@@ -58,8 +59,10 @@ def test_binance_env_isolation_signing_and_error_classification() -> None:
     assert binance_credential_keys("testnet") == ("BINANCE_TESTNET_API_KEY", "BINANCE_TESTNET_API_SECRET")
     assert binance_rest_base_url("mainnet") == BINANCE_REST_BASE
     assert binance_rest_base_url("testnet") == BINANCE_TESTNET_REST_BASE
-    assert binance_ws_base_url("mainnet") == BINANCE_WS_PUBLIC_MAINNET
-    assert binance_ws_base_url("testnet") == BINANCE_WS_PUBLIC_TESTNET
+    assert binance_private_ws_base_url("mainnet") == BINANCE_WS_PRIVATE_MAINNET
+    assert binance_private_ws_base_url("testnet") == BINANCE_WS_PRIVATE_TESTNET
+    assert binance_ws_base_url("mainnet") == BINANCE_WS_PRIVATE_MAINNET
+    assert binance_ws_base_url("testnet") == BINANCE_WS_PRIVATE_TESTNET
     with pytest.raises(ValueError):
         binance_credential_keys("staging")
 
@@ -576,6 +579,8 @@ def test_account_reader_binance_positions_orders_equity_funding_bills_and_toctou
                 {"symbol": "BTCUSDT", "orderId": 1002},
                 {"symbol": "SOLUSDT", "orderId": 1003},
             ]
+        if "/fapi/v1/openAlgoOrders" in url:
+            return []
         if "/fapi/v2/account" in url:
             return {
                 "totalWalletBalance": "1000.00",
@@ -668,3 +673,338 @@ def test_account_reader_binance_positions_orders_equity_funding_bills_and_toctou
         CarryStartupAccountReader(environment="mainnet", environ=env, http_request=leaky_http).fetch_venue_equity("BINANCE")
     assert "bn-secret-456" not in str(exc_san.value)
     assert "fapi.binance.com" not in str(exc_san.value)
+
+
+def test_binance_private_ws_connect_uses_private_ws_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.parse
+
+    import src.carry.binance_gateway as bg_mod
+
+    for env_name, env_map, expected_prefix in (
+        ("mainnet", {"BINANCE_API_KEY": "k-m", "BINANCE_API_SECRET": "s-m"}, "wss://fstream.binance.com/private/ws/"),
+        (
+            "testnet",
+            {"BINANCE_TESTNET_API_KEY": "k-t", "BINANCE_TESTNET_API_SECRET": "s-t"},
+            "wss://fstream.binancefuture.com/private/ws/",
+        ),
+    ):
+        connected_urls: list[str] = []
+
+        class _FakeWs:
+            async def __aenter__(self) -> "_FakeWs":
+                return self
+
+            async def __aexit__(self, *_a: Any) -> None:
+                return None
+
+            async def recv(self) -> str:
+                await __import__("asyncio").sleep(5.0)
+                return "{}"
+
+        def _fake_connect(url: str, **_kw: Any) -> _FakeWs:
+            connected_urls.append(url)
+            return _FakeWs()
+
+        monkeypatch.setattr(bg_mod.websockets, "connect", _fake_connect)
+        gw = BinanceVenueGateway(
+            environment=env_name,
+            environ=env_map,
+            rest_request=lambda m, p, _params: {"listenKey": "lk-priv-123"} if m == "POST" and p == "/fapi/v1/listenKey" else {},
+            enable_ws=True,
+            resync_interval_secs=5.0,
+            listen_key_keepalive_secs=60.0,
+        )
+        try:
+            gw.start()
+            _wait_until(lambda: len(connected_urls) >= 1)
+            parsed = urllib.parse.urlsplit(connected_urls[0])
+            assert parsed.path == "/private/ws/lk-priv-123"
+            assert connected_urls[0] == f"{expected_prefix}lk-priv-123"
+        finally:
+            gw.stop(timeout=2.0)
+
+
+def test_account_reader_binance_open_orders_per_symbol_and_open_algo_orders() -> None:
+    env = {"BINANCE_API_KEY": "bn-key-123", "BINANCE_API_SECRET": "bn-secret-456"}
+    algo_mode = {"shape": "list"}
+
+    def ok_http(method: str, url: str, *, headers=None, body=None, timeout=10.0) -> Any:
+        if "/fapi/v1/positionSide/dual" in url:
+            return {"dualSidePosition": False}
+        if "/fapi/v2/positionRisk" in url:
+            return []
+        if "/fapi/v1/openOrders" in url:
+            # Same numeric orderId across different symbols must not collide
+            return [
+                {"symbol": "BTCUSDT", "orderId": 1001},
+                {"symbol": "ETHUSDT", "orderId": 1001},
+                {"symbol": "ETHUSDT", "orderId": 1001},
+            ]
+        if "/fapi/v1/openAlgoOrders" in url:
+            if algo_mode["shape"] == "error":
+                return {"code": -2015, "msg": "Invalid key"}
+            rows = [
+                {"symbol": "BTCUSDT", "algoId": 7001, "algoStatus": "NEW"},
+                {"symbol": "BTCUSDT", "algoId": 7001, "algoStatus": "NEW"},
+                {"symbol": "ETHUSDT", "algoId": 7001, "algoStatus": "TRIGGERING"},
+                {"symbol": "SOLUSDT", "algoId": 7002, "algoStatus": "CANCELED"},
+                {"symbol": "SOLUSDT", "algoId": 7003, "algoStatus": "FILLED"},
+                {"symbol": "SOLUSDT", "algoId": 7004, "algoStatus": "EXPIRED"},
+                {"symbol": "SOLUSDT", "algoId": 7005, "algoStatus": "FINISHED"},
+                {"symbol": "SOLUSDT", "algoId": 7006, "algoStatus": "REJECTED"},
+                {"symbol": "SOLUSDT", "algoId": 7007, "algoStatus": "NEW"},
+            ]
+            return rows if algo_mode["shape"] == "list" else {"orders": rows}
+        raise AssertionError(f"unexpected {method} {url}")
+
+    reader = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=ok_http)
+    snap_list = reader.fetch_startup_snapshot(("BINANCE",))
+    assert snap_list.open_orders == {
+        ("BINANCE", "BTCUSDT-PERP.BINANCE"): 2,
+        ("BINANCE", "ETHUSDT-PERP.BINANCE"): 2,
+        ("BINANCE", "SOLUSDT-PERP.BINANCE"): 1,
+    }
+
+    algo_mode["shape"] = "dict"
+    snap_dict = reader.fetch_startup_snapshot(("BINANCE",))
+    assert snap_dict.open_orders == snap_list.open_orders
+
+    algo_mode["shape"] = "error"
+    with pytest.raises(StartupSnapshotError, match="BINANCE API error"):
+        reader.fetch_startup_snapshot(("BINANCE",))
+
+
+def test_binance_cross_symbol_order_id_and_external_coid_collision_isolation() -> None:
+    gw = BinanceVenueGateway(
+        environ={"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s"},
+        rest_request=lambda *_a: {"orderId": "123", "symbol": "BTCUSDT", "clientOrderId": "btc-coid-1", "status": "NEW", "executedQty": "0"},
+        enable_ws=False,
+    )
+    gw.submit_limit(
+        client_order_id="btc-coid-1",
+        venue="BINANCE",
+        instrument_id="BTCUSDT-PERP.BINANCE",
+        side="BUY",
+        qty_contracts=D("0.5"),
+        price=D("60000"),
+        post_only=True,
+        ioc=False,
+        reduce_only=False,
+    )
+    gw._exec_place_sync("btc-coid-1")
+    assert gw.poll_order(client_order_id="btc-coid-1", venue="BINANCE", instrument_id="BTCUSDT-PERP.BINANCE").venue_order_id == "123"
+
+    # Cross-symbol events with identical numeric orderId=123 must NEVER touch btc-coid-1
+    for cross_payload in (
+        {"s": "ETHUSDT", "c": "", "i": 123, "X": "FILLED", "x": "TRADE", "t": 11, "l": "1.0", "L": "3000", "z": "1.0", "ap": "3000"},
+        {"s": "ETHUSDT", "c": "ext-eth-1", "i": 123, "X": "FILLED", "x": "TRADE", "t": 12, "l": "1.0", "L": "3000", "z": "1.0", "ap": "3000"},
+        {"s": "ETHUSDT", "c": "autoclose-77", "i": 123, "X": "FILLED", "x": "TRADE", "t": 13, "l": "1.0", "L": "3000", "z": "1.0", "ap": "3000"},
+        {"s": "BTCUSDT", "c": "other-bot-coid", "i": 123, "X": "FILLED", "x": "TRADE", "t": 14, "l": "1.0", "L": "60000", "z": "1.0", "ap": "60000"},
+        {"s": "ETHUSDT", "c": "btc-coid-1", "i": 999, "X": "FILLED", "x": "TRADE", "t": 15, "l": "1.0", "L": "3000", "z": "1.0", "ap": "3000"},
+    ):
+        gw._handle_private_ws_message({"e": "ORDER_TRADE_UPDATE", "o": cross_payload} if isinstance(cross_payload, str) else json.dumps({"e": "ORDER_TRADE_UPDATE", "o": cross_payload}))
+        ack = gw.poll_order(client_order_id="btc-coid-1", venue="BINANCE", instrument_id="BTCUSDT-PERP.BINANCE")
+        assert ack.status == "OPEN"
+        assert ack.filled_base_qty == D("0")
+
+    # System autoclose prefix + matching (BTCUSDT, 123) or empty c + matching (BTCUSDT, 123) updates the tracked order
+    gw._handle_private_ws_message(
+        json.dumps(
+            {
+                "e": "ORDER_TRADE_UPDATE",
+                "o": {
+                    "s": "BTCUSDT",
+                    "c": "autoclose-88",
+                    "i": 123,
+                    "X": "PARTIALLY_FILLED",
+                    "x": "TRADE",
+                    "t": 21,
+                    "l": "0.2",
+                    "L": "60000",
+                    "z": "0.2",
+                    "ap": "60000",
+                    "n": "0.05",
+                    "N": "USDT",
+                },
+            }
+        )
+    )
+    gw._handle_private_ws_message(
+        json.dumps(
+            {
+                "e": "ORDER_TRADE_UPDATE",
+                "o": {
+                    "s": "BTCUSDT",
+                    "c": "",
+                    "i": 123,
+                    "X": "FILLED",
+                    "x": "TRADE",
+                    "t": 22,
+                    "l": "0.3",
+                    "L": "60000",
+                    "z": "0.5",
+                    "ap": "60000",
+                    "n": "0.07",
+                    "N": "USDT",
+                },
+            }
+        )
+    )
+    done_ack = gw.poll_order(client_order_id="btc-coid-1", venue="BINANCE", instrument_id="BTCUSDT-PERP.BINANCE")
+    assert done_ack.status == "FILLED"
+    assert done_ack.filled_base_qty == D("0.5")
+    assert done_ack.fee_usd == D("0.12")
+
+
+def test_binance_ws_fee_event_emitted_when_rest_already_filled() -> None:
+    def fake_rest(method: str, path: str, params: dict[str, Any] | None) -> Any:
+        if method == "POST" and path == "/fapi/v1/order":
+            coid = (params or {}).get("newClientOrderId", "")
+            return {
+                "orderId": "8801" if coid == "coid-rest-first" else "8802",
+                "clientOrderId": coid,
+                "symbol": "BTCUSDT",
+                "status": "FILLED",
+                "executedQty": "0.5",
+                "avgPrice": "60000",
+            }
+        if method == "GET" and path == "/fapi/v1/userTrades":
+            return []
+        return {}
+
+    gw = BinanceVenueGateway(
+        environ={"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s"},
+        rest_request=fake_rest,
+        enable_ws=False,
+    )
+    gw.submit_market(
+        client_order_id="coid-rest-first",
+        venue="BINANCE",
+        instrument_id="BTCUSDT-PERP.BINANCE",
+        side="BUY",
+        qty_contracts=D("0.5"),
+        reduce_only=False,
+    )
+    gw._exec_place_sync("coid-rest-first")
+    ack1 = gw.poll_order(client_order_id="coid-rest-first", venue="BINANCE", instrument_id="BTCUSDT-PERP.BINANCE")
+    assert ack1.status == "FILLED" and ack1.fee_usd is None
+    gw.drain_events()
+
+    # Subsequent WS ORDER_TRADE_UPDATE adds USDT trade fee with no snapshot status/qty/px diff
+    gw._handle_private_ws_message(
+        json.dumps(
+            {
+                "e": "ORDER_TRADE_UPDATE",
+                "o": {
+                    "s": "BTCUSDT",
+                    "c": "coid-rest-first",
+                    "i": 8801,
+                    "X": "FILLED",
+                    "x": "TRADE",
+                    "t": 9001,
+                    "l": "0.5",
+                    "L": "60000",
+                    "z": "0.5",
+                    "ap": "60000",
+                    "n": "0.15",
+                    "N": "USDT",
+                },
+            }
+        )
+    )
+    evts = gw.drain_events()
+    assert evts == [
+        BinanceGatewayEvent(client_order_id="coid-rest-first", fee_usd=D("0.15"), fee_invalid=False, fee_cleared=False)
+    ]
+
+    # Non-stablecoin BNB fee pushed after REST FILLED emits fee_invalid=True event
+    gw.submit_market(
+        client_order_id="coid-rest-first-bnb",
+        venue="BINANCE",
+        instrument_id="BTCUSDT-PERP.BINANCE",
+        side="SELL",
+        qty_contracts=D("0.5"),
+        reduce_only=True,
+    )
+    gw._exec_place_sync("coid-rest-first-bnb")
+    gw.drain_events()
+    gw._handle_private_ws_message(
+        json.dumps(
+            {
+                "e": "ORDER_TRADE_UPDATE",
+                "o": {
+                    "s": "BTCUSDT",
+                    "c": "coid-rest-first-bnb",
+                    "i": 8802,
+                    "X": "FILLED",
+                    "x": "TRADE",
+                    "t": 9002,
+                    "l": "0.5",
+                    "L": "60000",
+                    "z": "0.5",
+                    "ap": "60000",
+                    "n": "0.001",
+                    "N": "BNB",
+                },
+            }
+        )
+    )
+    bnb_evts = gw.drain_events()
+    assert bnb_evts == [
+        BinanceGatewayEvent(client_order_id="coid-rest-first-bnb", fee_usd=None, fee_invalid=True, fee_cleared=False)
+    ]
+
+
+def test_binance_rest_signing_deferred_until_inside_http_lock() -> None:
+    import urllib.parse
+
+    captured_urls: list[str] = []
+
+    class _FakeResp:
+        status = 200
+
+        def read(self) -> bytes:
+            return b'{"canTrade":true}'
+
+        def getheader(self, name: str, default: str | None = None) -> str | None:
+            return "keep-alive" if name.lower() == "connection" else default
+
+    class _FakeConn:
+        def request(self, _method: str, url: str, body: bytes | None = None, headers: dict[str, str] | None = None) -> None:
+            captured_urls.append(url)
+
+        def getresponse(self) -> _FakeResp:
+            return _FakeResp()
+
+        def close(self) -> None:
+            return None
+
+    gw = BinanceVenueGateway(
+        environ={"BINANCE_API_KEY": "k", "BINANCE_API_SECRET": "s"},
+        enable_ws=False,
+    )
+    assert gw._rest_client is not None
+    gw._rest_client._conn = _FakeConn()  # type: ignore[assignment]
+    err_box: list[BaseException] = []
+
+    def _worker() -> None:
+        try:
+            gw._signed_rest("GET", "/fapi/v2/account", {"foo": "bar"}, signed=True)
+        except BaseException as exc:
+            err_box.append(exc)
+
+    gw._rest_client._lock.acquire()
+    start_ms = int(time.time() * 1000)
+    t = threading.Thread(target=_worker)
+    t.start()
+    time.sleep(0.25)
+    release_ms = int(time.time() * 1000)
+    gw._rest_client._lock.release()
+    t.join(timeout=2.0)
+
+    assert not err_box
+    assert len(captured_urls) == 1
+    qs = urllib.parse.parse_qs(urllib.parse.urlsplit(captured_urls[0]).query)
+    signed_ts_ms = int(qs["timestamp"][0])
+    assert signed_ts_ms >= release_ms - 5
+    assert signed_ts_ms - start_ms >= 200
