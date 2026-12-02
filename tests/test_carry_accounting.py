@@ -49,6 +49,10 @@ def _placeholder_env() -> dict[str, str]:
         "BITGET_API_KEY": "placeholder-bitget-key-1",
         "BITGET_API_SECRET": "placeholder-bitget-sec-1",
         "BITGET_API_PASSPHRASE": "placeholder-bitget-pass-1",
+        "BINANCE_API_KEY": "placeholder-binance-key-1",
+        "BINANCE_API_SECRET": "placeholder-binance-sec-1",
+        "GATE_API_KEY": "placeholder-gate-key-1",
+        "GATE_API_SECRET": "placeholder-gate-sec-1",
     }
 
 
@@ -94,15 +98,19 @@ def test_account_reader_five_venue_equity_paper_skip_and_sanitization() -> None:
     env = _placeholder_env()
     now_s = 1_800_000_500
 
-    # Ensure zero I/O or credential checks on instantiation
+    # Ensure zero I/O or credential checks on instantiation; missing creds fail closed without network I/O
     reader_no_env = CarryStartupAccountReader(
         environment="mainnet",
         environ={},
         http_request=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("unexpected network call")),
     )
-    assert reader_no_env.fetch_venue_equity("GATE", now_s=now_s) is None
-    assert reader_no_env.fetch_venue_equity("BINANCE", now_s=now_s) is None
-    assert reader_no_env.fetch_equity_snapshots(("GATE", "BINANCE"), now_s=now_s) == []
+    with pytest.raises(StartupSnapshotError, match="GATE_API_KEY"):
+        reader_no_env.fetch_venue_equity("GATE", now_s=now_s)
+    with pytest.raises(StartupSnapshotError, match="BINANCE_API_KEY"):
+        reader_no_env.fetch_venue_equity("BINANCE", now_s=now_s)
+    eq_errs_missing: dict[str, str] = {}
+    assert reader_no_env.fetch_equity_snapshots(("GATE", "BINANCE"), now_s=now_s, errors_out=eq_errs_missing) == []
+    assert set(eq_errs_missing.keys()) == {"GATE", "BINANCE"}
 
     def ok_http(method: str, url: str, *, headers=None, body=None, timeout=10.0) -> Any:
         if "hyperliquid.xyz" in url:
@@ -177,6 +185,24 @@ def test_account_reader_five_venue_equity_paper_skip_and_sanitization() -> None:
                     }
                 ],
             }
+        if "fapi.binance.com/fapi/v2/account" in url:
+            return {
+                "totalWalletBalance": "400.00",
+                "totalUnrealizedProfit": "25.00",
+                "totalMarginBalance": "425.00",
+                "totalInitialMargin": "85.00",
+                "availableBalance": "340.00",
+            }
+        if "api.gateio.ws/api/v4/futures/usdt/accounts" in url:
+            return {
+                "currency": "USDT",
+                "total": "300.00",
+                "unrealised_pnl": "10.00",
+                "available": "248.00",
+                "position_margin": "50.00",
+                "order_margin": "12.00",
+                "in_dual_mode": False,
+            }
         raise AssertionError(f"unexpected {method} {url}")
 
     reader = CarryStartupAccountReader(environment="mainnet", environ=env, http_request=ok_http)
@@ -185,12 +211,14 @@ def test_account_reader_five_venue_equity_paper_skip_and_sanitization() -> None:
         now_s=now_s,
     )
     by_v = {s.venue: s for s in snaps}
-    assert list(by_v.keys()) == ["HL", "LIGHTER", "OKX", "BYBIT", "BITGET"]
+    assert list(by_v.keys()) == ["HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "GATE", "BINANCE"]
     assert by_v["HL"] == VenueEquitySnapshot("HL", D("500.00"), D("512.50"), D("410.00"), D("0.200000"), now_s)
     assert by_v["LIGHTER"] == VenueEquitySnapshot("LIGHTER", D("500.00"), D("508.00"), D("406.40"), D("0.200000"), now_s)
     assert by_v["OKX"] == VenueEquitySnapshot("OKX", D("595.00"), D("600.00"), D("450.00"), D("0.250000"), now_s)
     assert by_v["BYBIT"] == VenueEquitySnapshot("BYBIT", D("490.00"), D("500.00"), D("375.00"), D("0.250000"), now_s)
     assert by_v["BITGET"] == VenueEquitySnapshot("BITGET", D("500.00"), D("520.00"), D("416.00"), D("0.200000"), now_s)
+    assert by_v["GATE"] == VenueEquitySnapshot("GATE", D("300.00"), D("310.00"), D("248.00"), D("0.200000"), now_s)
+    assert by_v["BINANCE"] == VenueEquitySnapshot("BINANCE", D("400.00"), D("425.00"), D("340.00"), D("0.200000"), now_s)
 
     # Error isolation + strict sanitization (no credentials, URLs, or payloads leak)
     def leaky_error_http(method: str, url: str, *, headers=None, body=None, timeout=10.0) -> Any:
@@ -309,6 +337,27 @@ def test_account_reader_five_venue_funding_bills_filtering_and_sanitization() ->
                     "endId": "",
                 },
             }
+        if "fapi.binance.com/fapi/v1/income" in url:
+            return [
+                {
+                    "symbol": "SOLUSDT",
+                    "incomeType": "FUNDING_FEE",
+                    "income": "0.2200",
+                    "asset": "USDT",
+                    "time": (t0 + 3600) * 1000,
+                    "tranId": 99001,
+                }
+            ]
+        if "api.gateio.ws/api/v4/futures/usdt/account_book" in url:
+            return [
+                {
+                    "id": "gt-1",
+                    "time": t0 + 3600,
+                    "change": "-0.1400",
+                    "type": "fund",
+                    "text": "SOL_USDT:8821",
+                }
+            ]
         raise AssertionError(f"unexpected {method} {url}")
 
     reader = CarryStartupAccountReader(
@@ -332,6 +381,8 @@ def test_account_reader_five_venue_funding_bills_filtering_and_sanitization() ->
         ("OKX", "SOL"),
         ("BYBIT", "SOL"),
         ("BITGET", "NVDA"),
+        ("BINANCE", "SOL"),
+        ("GATE", "SOL"),
     }
     assert by_key[("HL", "NVDA")].instrument_id == "xyz:NVDA-USD-PERP.HYPERLIQUID"
     assert by_key[("HL", "NVDA")].funding_usd == D("-0.1200")
@@ -339,6 +390,8 @@ def test_account_reader_five_venue_funding_bills_filtering_and_sanitization() ->
     assert by_key[("OKX", "SOL")].funding_usd == D("0.1800")
     assert by_key[("BYBIT", "SOL")].funding_usd == D("-0.0900")
     assert by_key[("BITGET", "NVDA")].funding_usd == D("0.3100")
+    assert by_key[("BINANCE", "SOL")].funding_usd == D("0.2200")
+    assert by_key[("GATE", "SOL")].funding_usd == D("-0.1400")
 
     # Provider token sanitization on error
     def fail_lighter(_m, _u, **_kw):

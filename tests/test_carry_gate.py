@@ -59,7 +59,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 def test_gate_config_registry_fingerprints_and_paper_template(tmp_path: Path) -> None:
     assert "GATE" in SUPPORTED_VENUES
     assert "GATE" in CEX_VENUES
-    assert "GATE" in PAPER_ONLY_VENUES
+    assert "GATE" not in PAPER_ONLY_VENUES
+    assert PAPER_ONLY_VENUES == frozenset()
 
     # Existing 4-venue & 5-venue configs preserve identical fingerprints & omit GATE
     live_plan = load_carry_plan(REPO_ROOT / "config" / "carry-live.toml")
@@ -838,45 +839,43 @@ def test_gate_strategy_paper_full_cycle_quanto_pnl_and_recorder(tmp_path: Path, 
 def test_gate_safety_boundary_refuses_live_and_readonly(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     gate_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-gate.toml")
 
-    # build_data_clients skips GATE cleanly (same as BITGET)
+    # build_data_clients & build_execution_clients skip GATE cleanly (same as BITGET)
     assert build_data_clients(replace(gate_plan, venues=("GATE",))) == []
+    assert build_execution_clients(replace(gate_plan, venues=("GATE",)), environ={}) == []
 
-    # Account reader refuses GATE
-    with pytest.raises(StartupSnapshotError, match="GATE"):
+    # Account reader fails closed on missing GATE credentials (no paper-only block)
+    with pytest.raises(StartupSnapshotError, match="GATE_API_KEY"):
         CarryStartupAccountReader(environment="mainnet", environ={}).fetch_startup_snapshot(("GATE",))
 
-    # Execution clients / runtime / strategy refuse live & readonly when GATE is configured
-    with pytest.raises(CarryConfigError, match="GATE"):
-        build_execution_clients(gate_plan, environ={})
-    for bad_mode in ("live", "readonly"):
-        bad_plan = replace(gate_plan, mode=bad_mode, state_path=tmp_path / f"{bad_mode}.sqlite3")
-        with pytest.raises(CarryConfigError, match="GATE"):
-            build_live_node(bad_plan, mode=bad_mode)
-        with pytest.raises(CarryConfigError, match="GATE"):
-            run_node(bad_plan, mode=bad_mode, execute_live=(bad_mode == "live"), duration_secs=1)
-        led = CarryLedger(tmp_path / f"led_{bad_mode}.sqlite3", bad_plan.fingerprint(), ledger_domain="live")
+    # Live strategy constructs GateVenueGateway + RoutingVenueGateway cleanly; readonly keeps GateVenueGateway None
+    for m in ("live", "readonly"):
+        m_plan = replace(gate_plan, mode=m, state_path=tmp_path / f"{m}.sqlite3")
+        led = CarryLedger(tmp_path / f"led_{m}.sqlite3", m_plan.fingerprint(), ledger_domain="live")
         try:
-            with pytest.raises(CarryConfigError, match="GATE"):
-                _create_carry_strategy(bad_plan, led, mode=bad_mode)
+            strat = _create_carry_strategy(m_plan, led, mode=m)
+            if m == "live":
+                assert strat.gate_gateway is not None
+                assert strat.gateway is not strat.gate_gateway
+                assert strat.gateway.venue_gateways.get("GATE") is strat.gate_gateway
+            else:
+                assert strat.gate_gateway is None
         finally:
             led.close()
 
-    # CLI refuses live & readonly across --dry-run, --run, and --execute-live
-    for bad_mode, extra_flags in (
-        ("readonly", ["--dry-run"]),
-        ("readonly", ["--run"]),
-        ("live", ["--dry-run"]),
-        ("live", ["--run", "--execute-live"]),
+    # CLI allows --dry-run on readonly/live with GATE, and still requires --execute-live for --mode live --run
+    for m, extra_flags, exp_rc in (
+        ("readonly", ["--dry-run"], 0),
+        ("live", ["--dry-run"], 0),
+        ("live", ["--run"], 2),
     ):
-        cfg = tmp_path / f"gate_{bad_mode}.toml"
+        cfg = tmp_path / f"gate_{m}_{extra_flags[0].lstrip('-')}.toml"
         cfg.write_text(
-            f'schema_version = 1\nmode = "{bad_mode}"\nstate_path = "s.sqlite3"\nvenues = ["HL", "GATE"]\n',
+            f'schema_version = 1\nmode = "{m}"\nstate_path = "s.sqlite3"\nvenues = ["HL", "GATE"]\n',
             encoding="utf-8",
         )
         rc = carry_cli_main(["--config", str(cfg), *extra_flags])
-        assert rc == 2
-        err_txt = capsys.readouterr().err
-        assert "GATE" in err_txt and "paper" in err_txt
+        capsys.readouterr()
+        assert rc == exp_rc
 
 
 def test_gate_empty_book_side_invalidates_strategy_and_blocks_paper_ioc_until_bbo_returns(

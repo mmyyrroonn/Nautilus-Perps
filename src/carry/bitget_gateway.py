@@ -2524,15 +2524,35 @@ class BitgetVenueGateway:
 
 
 class RoutingVenueGateway:
-    """Routes BITGET orders to BitgetVenueGateway and all other venues to the native gateway."""
+    """Routes external venue orders (BITGET/BINANCE/GATE) and delegates remaining venues to native_gateway."""
 
-    def __init__(self, *, native_gateway: VenueGateway, bitget_gateway: VenueGateway) -> None:
+    def __init__(
+        self,
+        *,
+        native_gateway: VenueGateway,
+        bitget_gateway: VenueGateway | None = None,
+        venue_gateways: Mapping[str, VenueGateway] | None = None,
+    ) -> None:
         self.native_gateway = native_gateway
-        self.bitget_gateway = bitget_gateway
+        routes: dict[str, VenueGateway] = {}
+        if venue_gateways:
+            for k, gw in venue_gateways.items():
+                key_u = str(k or "").strip().upper()
+                if key_u and gw is not None:
+                    routes[key_u] = gw
+        if bitget_gateway is not None:
+            routes["BITGET"] = bitget_gateway
+        self.bitget_gateway = routes.get("BITGET")
+        self.venue_gateways = routes
 
     def _target(self, venue: str, instrument_id: str) -> VenueGateway:
-        if venue.upper() == "BITGET" or instrument_id.upper().endswith(".BITGET"):
-            return self.bitget_gateway
+        v_up = str(venue or "").strip().upper()
+        if v_up in self.venue_gateways:
+            return self.venue_gateways[v_up]
+        iid_up = str(instrument_id or "").strip().upper()
+        for v_key, gw in self.venue_gateways.items():
+            if iid_up.endswith(f".{v_key}"):
+                return gw
         return self.native_gateway
 
     def submit_limit(

@@ -898,39 +898,42 @@ def test_binance_rejected_in_live_and_readonly_boundaries(tmp_path: Path, capsys
         encoding="utf-8",
     )
 
-    # CLI refuses live (both --execute-live and --dry-run) and readonly (--run and --mode readonly override)
-    for argv in (
-        ["--config", str(live_cfg), "--execute-live"],
-        ["--config", str(live_cfg), "--dry-run"],
-        ["--config", str(ro_cfg), "--run"],
-        ["--config", str(live_cfg), "--mode", "readonly", "--run"],
-    ):
-        rc = carry_cli_main(argv)
-        err_out = capsys.readouterr().err
-        assert rc == 2
-        assert "BINANCE" in err_out
-
     live_plan = load_carry_plan(live_cfg)
     ro_plan = load_carry_plan(ro_cfg)
 
-    for bad_plan, bad_mode in ((live_plan, "live"), (ro_plan, "readonly")):
-        with pytest.raises(ValueError, match="BINANCE"):
-            run_node(bad_plan, mode=bad_mode, execute_live=(bad_mode == "live"))
-        with pytest.raises(ValueError, match="BINANCE"):
-            build_live_node(bad_plan, mode=bad_mode)
-        with pytest.raises(ValueError, match="BINANCE"):
-            build_execution_clients(bad_plan, environ={})
-        tmp_led = CarryLedger(tmp_path / f"led_{bad_mode}.sqlite3", bad_plan.fingerprint(), ledger_domain="live")
+    # build_data_clients & build_execution_clients skip BINANCE cleanly
+    assert build_data_clients(replace(live_plan, venues=("BINANCE",))) == []
+    assert build_execution_clients(replace(live_plan, venues=("BINANCE",)), environ={}) == []
+
+    # CLI permits --dry-run for live/readonly with BINANCE while still requiring --execute-live for --mode live --run
+    for argv, exp_rc in (
+        (["--config", str(live_cfg), "--dry-run"], 0),
+        (["--config", str(ro_cfg), "--dry-run"], 0),
+        (["--config", str(live_cfg), "--run"], 2),
+        (["--config", str(live_cfg), "--mode", "readonly", "--dry-run"], 0),
+    ):
+        rc = carry_cli_main(argv)
+        capsys.readouterr()
+        assert rc == exp_rc
+
+    # Strategy builds BinanceVenueGateway + RoutingVenueGateway in live mode, and skips gateway in readonly mode
+    for plan_cur, mode_cur in ((live_plan, "live"), (ro_plan, "readonly")):
+        tmp_led = CarryLedger(tmp_path / f"led_{mode_cur}.sqlite3", plan_cur.fingerprint(), ledger_domain="live")
         try:
-            with pytest.raises(ValueError, match="BINANCE"):
-                _create_carry_strategy(bad_plan, tmp_led, mode=bad_mode)
+            strat = _create_carry_strategy(plan_cur, tmp_led, mode=mode_cur)
+            if mode_cur == "live":
+                assert strat.binance_gateway is not None
+                assert strat.gateway.venue_gateways.get("BINANCE") is strat.binance_gateway
+            else:
+                assert strat.binance_gateway is None
         finally:
             tmp_led.close()
 
     assert not live_db.exists()
 
-    with pytest.raises(StartupSnapshotError, match="BINANCE"):
-        CarryStartupAccountReader().fetch_startup_snapshot(["HL", "BINANCE"])
+    # Account reader fails closed on missing BINANCE credentials
+    with pytest.raises(StartupSnapshotError, match="BINANCE_API_KEY"):
+        CarryStartupAccountReader(environment="mainnet", environ={}).fetch_startup_snapshot(["BINANCE"])
 
 
 def test_binance_withdrawn_book_side_invalidation_and_rest_missing_side(

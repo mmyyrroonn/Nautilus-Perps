@@ -21,6 +21,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from .binance_gateway import (
+    binance_credential_keys,
+    binance_rest_base_url,
+    binance_rest_headers,
+    binance_signed_query,
+)
+from .binance_public import binance_instrument_id
 from .bitget_gateway import (
     BITGET_MARGIN_COIN,
     BITGET_MARGIN_MODE,
@@ -31,9 +38,19 @@ from .bitget_gateway import (
     bitget_signed_get_path,
     is_bitget_uta_error,
 )
+from .gate_feed import (
+    GATE_DECIMAL_HEADER,
+    gate_instrument_id,
+    parse_gate_contracts,
+)
+from .gate_gateway import (
+    gate_credential_keys,
+    gate_rest_base_url,
+    gate_rest_headers,
+)
 
-ACCOUNT_READABLE_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET"})
-PAPER_ONLY_ACCOUNT_VENUES = frozenset({"GATE", "BINANCE"})
+ACCOUNT_READABLE_VENUES = frozenset({"HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "BINANCE", "GATE"})
+PAPER_ONLY_ACCOUNT_VENUES = frozenset()
 
 _MAX_PAGES = 20
 _HL_USER_FUNDING_PAGE_LIMIT = 500
@@ -279,6 +296,7 @@ class CarryStartupAccountReader:
         venues: Sequence[str],
         *,
         okx_multipliers: Mapping[str, Decimal] | None = None,
+        gate_multipliers: Mapping[str, Decimal] | None = None,
     ) -> VenueAccountSnapshot:
         from .config import PAPER_ONLY_VENUES
 
@@ -300,6 +318,10 @@ class CarryStartupAccountReader:
                 self._read_bybit(positions, open_orders)
             elif venue == "BITGET":
                 self._read_bitget(positions, open_orders)
+            elif venue == "BINANCE":
+                self._read_binance(positions, open_orders)
+            elif venue == "GATE":
+                self._read_gate(positions, open_orders, gate_multipliers=gate_multipliers)
             elif venue in PAPER_ONLY_VENUES:
                 raise StartupSnapshotError(f"{venue} private account reader is not implemented (paper mode only)")
             else:
@@ -322,6 +344,10 @@ class CarryStartupAccountReader:
                 return self._read_bybit_equity(fetched_ts)
             if v == "BITGET":
                 return self._read_bitget_equity(fetched_ts)
+            if v == "BINANCE":
+                return self._read_binance_equity(fetched_ts)
+            if v == "GATE":
+                return self._read_gate_equity(fetched_ts)
             raise StartupSnapshotError(f"unsupported venue {v}")
         except StartupSnapshotError as exc:
             raise StartupSnapshotError(self._sanitize_error_message(str(exc))) from None
@@ -385,6 +411,10 @@ class CarryStartupAccountReader:
                 bills = self._read_bybit_funding_bills(lo_ts, hi_ts)
             elif v == "BITGET":
                 bills = self._read_bitget_funding_bills(lo_ts, hi_ts)
+            elif v == "BINANCE":
+                bills = self._read_binance_funding_bills(lo_ts, hi_ts)
+            elif v == "GATE":
+                bills = self._read_gate_funding_bills(lo_ts, hi_ts)
             else:
                 raise StartupSnapshotError(f"unsupported venue {v}")
         except StartupSnapshotError as exc:
@@ -527,6 +557,47 @@ class CarryStartupAccountReader:
         if "data" not in resp:
             raise StartupSnapshotError("BITGET response missing data")
         return resp["data"]
+
+    def _binance_signed_get(self, path: str, params: Mapping[str, Any] | None = None) -> Any:
+        keys = binance_credential_keys(self.environment)
+        creds = self._require_env(keys, "BINANCE")
+        base = binance_rest_base_url(self.environment)
+        headers = binance_rest_headers(api_key=creds[keys[0]])
+        qs = binance_signed_query(params, api_secret=creds[keys[1]])
+        resp = self._request_json("GET", f"{base}{path}?{qs}", headers=headers)
+        if isinstance(resp, dict) and resp.get("code") is not None:
+            raw_code = resp.get("code")
+            try:
+                code_int = int(str(raw_code).strip())
+            except (TypeError, ValueError):
+                code_int = -1
+            if code_int < 0:
+                raise StartupSnapshotError(f"BINANCE API error code={_sanitize_provider_code(raw_code)}")
+        return resp
+
+    def _gate_signed_get(self, suffix: str, params: Mapping[str, Any] | None = None) -> Any:
+        keys = gate_credential_keys(self.environment)
+        creds = self._require_env(keys, "GATE")
+        base = gate_rest_base_url(self.environment)
+        base_path = urllib.parse.urlsplit(base).path.rstrip("/")
+        full_path = f"{base_path}{suffix}"
+        qs = ""
+        if params:
+            items = sorted((str(k), str(v)) for k, v in params.items() if v is not None and str(v) != "")
+            qs = urllib.parse.urlencode(items)
+        headers = gate_rest_headers(
+            api_key=creds[keys[0]],
+            api_secret=creds[keys[1]],
+            method="GET",
+            request_path=full_path,
+            query_string=qs,
+            body_str="",
+        )
+        url = f"{base}{suffix}?{qs}" if qs else f"{base}{suffix}"
+        resp = self._request_json("GET", url, headers=headers)
+        if isinstance(resp, dict) and resp.get("label"):
+            raise StartupSnapshotError(f"GATE API error label={_sanitize_provider_code(resp.get('label'))}")
+        return resp
 
     def _read_hl(
         self,
@@ -1211,6 +1282,210 @@ class CarryStartupAccountReader:
             raise StartupSnapshotError("BITGET positions changed during startup snapshot read")
         positions.update(pos_after)
 
+    def _read_binance(
+        self,
+        positions: dict[tuple[str, str], Decimal],
+        open_orders: dict[tuple[str, str], int],
+    ) -> None:
+        dual_resp = self._binance_signed_get("/fapi/v1/positionSide/dual")
+        if not isinstance(dual_resp, dict) or not isinstance(dual_resp.get("dualSidePosition"), bool):
+            raise StartupSnapshotError("BINANCE invalid positionSide/dual payload")
+        if dual_resp["dualSidePosition"] is not False:
+            raise StartupSnapshotError("BINANCE position mode must be one-way (dualSidePosition=false)")
+
+        def _read_binance_positions() -> dict[tuple[str, str], Decimal]:
+            rows = self._binance_signed_get("/fapi/v2/positionRisk")
+            if not isinstance(rows, list):
+                raise StartupSnapshotError("BINANCE positionRisk missing list")
+            out: dict[tuple[str, str], Decimal] = {}
+            seen_syms: set[str] = set()
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise StartupSnapshotError("BINANCE invalid positionRisk row")
+                symbol = row.get("symbol")
+                if not isinstance(symbol, str) or not symbol.strip():
+                    raise StartupSnapshotError("BINANCE positionRisk missing symbol")
+                sym_u = symbol.strip().upper()
+                amt = _exact_decimal(row.get("positionAmt"), "BINANCE positionAmt")
+                pos_side = str(row.get("positionSide") or "BOTH").strip().upper()
+                if amt == 0:
+                    continue
+                if pos_side != "BOTH":
+                    raise StartupSnapshotError(f"BINANCE non-one-way positionSide {pos_side!r}")
+                if sym_u in seen_syms:
+                    raise StartupSnapshotError(f"BINANCE duplicate position row for {sym_u}")
+                seen_syms.add(sym_u)
+                try:
+                    iid = binance_instrument_id(sym_u)
+                except ValueError:
+                    raise StartupSnapshotError("BINANCE invalid position symbol") from None
+                out[("BINANCE", iid)] = amt
+            return out
+
+        pos_before = _read_binance_positions()
+        ord_rows = self._binance_signed_get("/fapi/v1/openOrders")
+        if not isinstance(ord_rows, list):
+            raise StartupSnapshotError("BINANCE openOrders missing list")
+        seen_ord_ids: set[str] = set()
+        for row in ord_rows:
+            if not isinstance(row, dict):
+                raise StartupSnapshotError("BINANCE invalid openOrders row")
+            symbol = row.get("symbol")
+            raw_oid = row.get("orderId")
+            if not isinstance(symbol, str) or not symbol.strip() or raw_oid is None or isinstance(raw_oid, bool):
+                raise StartupSnapshotError("BINANCE openOrders missing symbol or orderId")
+            oid_str = str(raw_oid).strip()
+            if not oid_str:
+                raise StartupSnapshotError("BINANCE openOrders empty orderId")
+            if oid_str in seen_ord_ids:
+                continue
+            seen_ord_ids.add(oid_str)
+            try:
+                iid = binance_instrument_id(symbol)
+            except ValueError:
+                raise StartupSnapshotError("BINANCE openOrders invalid symbol") from None
+            key = ("BINANCE", iid)
+            open_orders[key] = open_orders.get(key, 0) + 1
+
+        pos_after = _read_binance_positions()
+        if pos_before != pos_after:
+            raise StartupSnapshotError("BINANCE positions changed during startup snapshot read")
+        positions.update(pos_after)
+
+    def _read_gate(
+        self,
+        positions: dict[tuple[str, str], Decimal],
+        open_orders: dict[tuple[str, str], int],
+        *,
+        gate_multipliers: Mapping[str, Decimal] | None = None,
+    ) -> None:
+        acct = self._gate_signed_get("/accounts")
+        if not isinstance(acct, dict):
+            raise StartupSnapshotError("GATE accounts invalid payload")
+        if acct.get("in_dual_mode") is not False:
+            raise StartupSnapshotError("GATE account must be in single mode (in_dual_mode=false)")
+        pos_mode = acct.get("position_mode")
+        if pos_mode is not None and str(pos_mode).strip() != "" and str(pos_mode).strip().lower() != "single":
+            raise StartupSnapshotError(f"GATE position_mode must be single, got {pos_mode!r}")
+        ccy = str(acct.get("currency") or "").strip().upper()
+        if ccy != "USDT":
+            raise StartupSnapshotError(f"GATE account currency must be USDT, got {ccy or 'missing'}")
+
+        base = gate_rest_base_url(self.environment)
+        mult_map: dict[str, Decimal] = {}
+        if gate_multipliers:
+            for k, v in gate_multipliers.items():
+                key_u = str(k or "").strip().upper()
+                if key_u and isinstance(v, Decimal) and v > 0:
+                    mult_map[key_u] = v
+
+        def _read_gate_positions() -> dict[tuple[str, str], Decimal]:
+            rows = self._gate_signed_get("/positions")
+            if not isinstance(rows, list):
+                raise StartupSnapshotError("GATE positions missing list")
+            nonzero_rows: list[tuple[str, Decimal]] = []
+            seen_modes: dict[str, set[str]] = {}
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise StartupSnapshotError("GATE invalid position row")
+                contract = row.get("contract")
+                if not isinstance(contract, str) or not contract.strip():
+                    raise StartupSnapshotError("GATE position missing contract")
+                raw_sym = contract.strip().upper()
+                mode_raw = str(row.get("mode") or "single").strip().lower()
+                if mode_raw in ("dual_long", "dual_short"):
+                    raise StartupSnapshotError(f"GATE position mode must be single, got {mode_raw!r}")
+                size_dec = _exact_decimal(row.get("size"), "GATE position size")
+                if size_dec == 0:
+                    continue
+                seen_modes.setdefault(raw_sym, set()).add(mode_raw)
+                nonzero_rows.append((raw_sym, size_dec))
+
+            missing_mult = [
+                raw_sym
+                for raw_sym, _ in nonzero_rows
+                if f"{raw_sym}-PERP.GATE" not in mult_map and raw_sym not in mult_map
+            ]
+            if missing_mult:
+                contracts_resp = self._request_json("GET", f"{base}/contracts", headers=GATE_DECIMAL_HEADER)
+                if not isinstance(contracts_resp, list):
+                    raise StartupSnapshotError("GATE public contracts fetch failed")
+                parsed_contracts = parse_gate_contracts(contracts_resp)
+                for r_sym, (spec, _meta) in parsed_contracts.items():
+                    if spec.contract_multiplier > 0:
+                        mult_map[r_sym] = spec.contract_multiplier
+                        mult_map[spec.instrument_id] = spec.contract_multiplier
+
+            out: dict[tuple[str, str], Decimal] = {}
+            for raw_sym, size_dec in nonzero_rows:
+                try:
+                    iid = gate_instrument_id(raw_sym)
+                except ValueError:
+                    raise StartupSnapshotError("GATE invalid position contract") from None
+                mult = mult_map.get(iid) or mult_map.get(raw_sym)
+                if mult is None or mult <= 0:
+                    raise StartupSnapshotError(f"GATE missing positive quanto_multiplier for {raw_sym}")
+                key = ("GATE", iid)
+                out[key] = out.get(key, Decimal("0")) + (size_dec * mult)
+                if out[key] == 0:
+                    out.pop(key, None)
+            return out
+
+        pos_before = _read_gate_positions()
+
+        seen_ord_ids: set[str] = set()
+        for endpoint in ("/orders", "/price_orders"):
+            offset = 0
+            seen_first_ids: set[str] = set()
+            for _ in range(_MAX_PAGES):
+                page = self._gate_signed_get(
+                    endpoint,
+                    {"status": "open", "limit": "100", "offset": str(offset)},
+                )
+                if not isinstance(page, list):
+                    raise StartupSnapshotError(f"GATE {endpoint.lstrip('/')} missing list")
+                if not page:
+                    break
+                first_id = str(page[0].get("id_string") or page[0].get("id") or "") if isinstance(page[0], dict) else ""
+                if first_id and first_id in seen_first_ids:
+                    raise StartupSnapshotError(f"GATE {endpoint.lstrip('/')} pagination loop")
+                if first_id:
+                    seen_first_ids.add(first_id)
+                for row in page:
+                    if not isinstance(row, dict):
+                        raise StartupSnapshotError(f"GATE invalid {endpoint.lstrip('/')} row")
+                    raw_contract = row.get("contract")
+                    if not raw_contract and isinstance(row.get("initial"), dict):
+                        raw_contract = row["initial"].get("contract")
+                    raw_oid = row.get("id_string") if row.get("id_string") not in (None, "") else row.get("id")
+                    if (
+                        not isinstance(raw_contract, str)
+                        or not raw_contract.strip()
+                        or raw_oid is None
+                        or isinstance(raw_oid, bool)
+                    ):
+                        raise StartupSnapshotError(f"GATE {endpoint.lstrip('/')} missing contract or id")
+                    oid_str = f"{endpoint}:{str(raw_oid).strip()}"
+                    if oid_str in seen_ord_ids:
+                        continue
+                    seen_ord_ids.add(oid_str)
+                    try:
+                        iid = gate_instrument_id(raw_contract)
+                    except ValueError:
+                        raise StartupSnapshotError(f"GATE {endpoint.lstrip('/')} invalid contract") from None
+                    key = ("GATE", iid)
+                    open_orders[key] = open_orders.get(key, 0) + 1
+                if len(page) < 100:
+                    break
+                offset += len(page)
+            else:
+                raise StartupSnapshotError(f"GATE {endpoint.lstrip('/')} pagination exceeded max pages")
+
+        pos_after = _read_gate_positions()
+        if pos_before != pos_after:
+            raise StartupSnapshotError("GATE positions changed during startup snapshot read")
+        positions.update(pos_after)
+
     def _hl_abstraction_mode(self, addr: str, url: str) -> str:
         try:
             resp = self._request_json("POST", url, body={"type": "userAbstraction", "user": addr})
@@ -1550,6 +1825,90 @@ class CarryStartupAccountReader:
         )
         return VenueEquitySnapshot(
             venue="BITGET",
+            wallet_balance_usd=wallet_balance_usd,
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            margin_ratio=margin_ratio,
+            fetched_ts=fetched_ts,
+        )
+
+    def _read_binance_equity(self, fetched_ts: int) -> VenueEquitySnapshot:
+        acct = self._binance_signed_get("/fapi/v2/account")
+        if not isinstance(acct, dict):
+            raise StartupSnapshotError("BINANCE account invalid payload")
+        total_wallet = _opt_decimal(acct.get("totalWalletBalance"), "BINANCE totalWalletBalance")
+        total_upl = _opt_decimal(acct.get("totalUnrealizedProfit"), "BINANCE totalUnrealizedProfit")
+        equity_usd = _opt_decimal(acct.get("totalMarginBalance"), "BINANCE totalMarginBalance")
+        if equity_usd is None:
+            if total_wallet is None:
+                raise StartupSnapshotError("BINANCE account missing totalMarginBalance")
+            equity_usd = total_wallet + (total_upl if total_upl is not None else Decimal("0"))
+        wallet_balance_usd = (
+            total_wallet
+            if total_wallet is not None
+            else equity_usd - (total_upl if total_upl is not None else Decimal("0"))
+        )
+        total_im = _opt_decimal(acct.get("totalInitialMargin"), "BINANCE totalInitialMargin")
+        avail = _opt_decimal(acct.get("availableBalance"), "BINANCE availableBalance")
+        if avail is not None:
+            available_margin_usd = avail
+        elif total_im is not None:
+            available_margin_usd = max(Decimal("0"), equity_usd - total_im)
+        else:
+            available_margin_usd = equity_usd
+        margin_ratio = _calc_margin_ratio(
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            used_margin_usd=total_im,
+        )
+        return VenueEquitySnapshot(
+            venue="BINANCE",
+            wallet_balance_usd=wallet_balance_usd,
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            margin_ratio=margin_ratio,
+            fetched_ts=fetched_ts,
+        )
+
+    def _read_gate_equity(self, fetched_ts: int) -> VenueEquitySnapshot:
+        acct = self._gate_signed_get("/accounts")
+        if not isinstance(acct, dict):
+            raise StartupSnapshotError("GATE accounts invalid payload")
+        ccy = str(acct.get("currency") or "").strip().upper()
+        if ccy and ccy != "USDT":
+            raise StartupSnapshotError(f"GATE account currency must be USDT, got {ccy}")
+        total_wallet = _opt_decimal(acct.get("total"), "GATE total")
+        upl = _opt_decimal(acct.get("unrealised_pnl"), "GATE unrealised_pnl")
+        cross_margin_bal = _opt_decimal(acct.get("cross_margin_balance"), "GATE cross_margin_balance")
+        if total_wallet is not None:
+            equity_usd = total_wallet + (upl if upl is not None else Decimal("0"))
+            wallet_balance_usd = total_wallet
+        elif cross_margin_bal is not None:
+            equity_usd = cross_margin_bal
+            wallet_balance_usd = cross_margin_bal - (upl if upl is not None else Decimal("0"))
+        else:
+            raise StartupSnapshotError("GATE account missing total equity fields")
+
+        available_margin_usd = _opt_decimal(acct.get("available"), "GATE available")
+        if available_margin_usd is None:
+            available_margin_usd = _opt_decimal(acct.get("cross_available"), "GATE cross_available")
+        pos_margin = _opt_decimal(acct.get("position_margin"), "GATE position_margin")
+        ord_margin = _opt_decimal(acct.get("order_margin"), "GATE order_margin")
+        used_margin: Decimal | None = None
+        if pos_margin is not None or ord_margin is not None:
+            used_margin = (pos_margin or Decimal("0")) + (ord_margin or Decimal("0"))
+        if available_margin_usd is None:
+            if used_margin is not None:
+                available_margin_usd = max(Decimal("0"), equity_usd - used_margin)
+            else:
+                raise StartupSnapshotError("GATE account missing available margin")
+        margin_ratio = _calc_margin_ratio(
+            equity_usd=equity_usd,
+            available_margin_usd=available_margin_usd,
+            used_margin_usd=used_margin,
+        )
+        return VenueEquitySnapshot(
+            venue="GATE",
             wallet_balance_usd=wallet_balance_usd,
             equity_usd=equity_usd,
             available_margin_usd=available_margin_usd,
@@ -1947,4 +2306,155 @@ class CarryStartupAccountReader:
             id_less_than = end_id
         else:
             raise StartupSnapshotError("BITGET account bill pagination exceeded max pages")
+        return out
+
+    def _read_binance_funding_bills(self, start_ts: int, end_ts: int) -> list[VenueFundingBill]:
+        out: list[VenueFundingBill] = []
+        seen_bill_ids: set[str] = set()
+        cur_start_ms = int(start_ts) * 1000
+        end_ms = int(end_ts) * 1000
+        page_limit = 1000
+        for _ in range(_MAX_PAGES):
+            rows = self._binance_signed_get(
+                "/fapi/v1/income",
+                {
+                    "incomeType": "FUNDING_FEE",
+                    "startTime": str(cur_start_ms),
+                    "endTime": str(end_ms),
+                    "limit": str(page_limit),
+                },
+            )
+            if not isinstance(rows, list):
+                raise StartupSnapshotError("BINANCE income invalid payload")
+            max_row_ms: int | None = None
+            new_bills = 0
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise StartupSnapshotError("BINANCE invalid income row")
+                inc_type = str(row.get("incomeType") or "").strip().upper()
+                if inc_type and inc_type != "FUNDING_FEE":
+                    continue
+                ccy = str(row.get("asset") or "USDT").strip().upper()
+                if ccy and ccy not in _STABLECOIN_CCYS:
+                    continue
+                raw_sym = str(row.get("symbol") or "").strip().upper()
+                if not raw_sym:
+                    continue
+                if raw_sym.endswith("USDT") and len(raw_sym) > 4:
+                    sym = raw_sym[:-4]
+                elif raw_sym.endswith("USDC") and len(raw_sym) > 4:
+                    sym = raw_sym[:-4]
+                else:
+                    sym = raw_sym
+                try:
+                    iid = binance_instrument_id(raw_sym)
+                except ValueError:
+                    raise StartupSnapshotError("BINANCE funding bill invalid symbol") from None
+                funding_usd = _exact_decimal(row.get("income"), "BINANCE income amount")
+                ts_s = _parse_ts_secs(row.get("time"), "BINANCE income time")
+                raw_time_int = int(Decimal(str(row.get("time")).strip()))
+                row_ms = raw_time_int if raw_time_int > 10_000_000_000 else ts_s * 1000
+                if max_row_ms is None or row_ms > max_row_ms:
+                    max_row_ms = row_ms
+                tran_id = row.get("tranId")
+                bill_id = str(tran_id).strip() if tran_id not in (None, "") else f"binance:{raw_sym}:{row_ms}"
+                if bill_id in seen_bill_ids:
+                    continue
+                seen_bill_ids.add(bill_id)
+                new_bills += 1
+                out.append(
+                    VenueFundingBill(
+                        venue="BINANCE",
+                        symbol=sym,
+                        instrument_id=iid,
+                        bill_id=bill_id,
+                        settle_ts=ts_s,
+                        funding_usd=funding_usd,
+                        asset=ccy or "USDT",
+                    )
+                )
+            if len(rows) < page_limit or max_row_ms is None or max_row_ms >= end_ms:
+                break
+            if new_bills == 0 and max_row_ms <= cur_start_ms:
+                break
+            next_start_ms = max_row_ms if max_row_ms > cur_start_ms else (max_row_ms + 1)
+            if next_start_ms > end_ms:
+                break
+            cur_start_ms = next_start_ms
+        else:
+            raise StartupSnapshotError("BINANCE income pagination exceeded max pages")
+        return out
+
+    @staticmethod
+    def _extract_gate_contract_from_book_row(row: Mapping[str, Any]) -> str | None:
+        raw_contract = row.get("contract")
+        if isinstance(raw_contract, str) and raw_contract.strip():
+            return raw_contract.strip().upper()
+        text = str(row.get("text") or "").strip()
+        if not text:
+            return None
+        for token in re.split(r"[\s:,;]+", text):
+            cand = token.strip().upper()
+            if cand.endswith("_USDT") and len(cand) > 5:
+                return cand
+        return None
+
+    def _read_gate_funding_bills(self, start_ts: int, end_ts: int) -> list[VenueFundingBill]:
+        out: list[VenueFundingBill] = []
+        offset = 0
+        seen_first_ids: set[str] = set()
+        for _ in range(_MAX_PAGES):
+            rows = self._gate_signed_get(
+                "/account_book",
+                {
+                    "type": "fund",
+                    "from": str(int(start_ts)),
+                    "to": str(int(end_ts)),
+                    "limit": "100",
+                    "offset": str(offset),
+                },
+            )
+            if not isinstance(rows, list):
+                raise StartupSnapshotError("GATE account_book invalid payload")
+            if not rows:
+                break
+            first_id = str(rows[0].get("id") or "") if isinstance(rows[0], dict) else ""
+            if first_id and first_id in seen_first_ids:
+                raise StartupSnapshotError("GATE account_book pagination loop")
+            if first_id:
+                seen_first_ids.add(first_id)
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise StartupSnapshotError("GATE invalid account_book row")
+                btype = str(row.get("type") or "").strip().lower()
+                if btype and btype != "fund":
+                    continue
+                raw_sym = self._extract_gate_contract_from_book_row(row)
+                if not raw_sym:
+                    continue
+                sym = raw_sym[:-5] if raw_sym.endswith("_USDT") and len(raw_sym) > 5 else raw_sym
+                try:
+                    iid = gate_instrument_id(raw_sym)
+                except ValueError:
+                    raise StartupSnapshotError("GATE funding bill invalid contract") from None
+                funding_usd = _exact_decimal(row.get("change"), "GATE account_book change")
+                ts_s = _parse_ts_secs(row.get("time"), "GATE account_book time")
+                raw_id = row.get("id")
+                bill_id = str(raw_id).strip() if raw_id not in (None, "") else f"gate:{raw_sym}:{ts_s}"
+                out.append(
+                    VenueFundingBill(
+                        venue="GATE",
+                        symbol=sym,
+                        instrument_id=iid,
+                        bill_id=bill_id,
+                        settle_ts=ts_s,
+                        funding_usd=funding_usd,
+                        asset="USDT",
+                    )
+                )
+            if len(rows) < 100:
+                break
+            offset += len(rows)
+        else:
+            raise StartupSnapshotError("GATE account_book pagination exceeded max pages")
         return out
