@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 __all__ = [
-    "binance_gateway",
     "binance_public",
     "bitget_gateway",
     "config",

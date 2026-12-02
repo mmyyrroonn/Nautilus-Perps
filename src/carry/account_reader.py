@@ -21,13 +21,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .binance_gateway import (
-    binance_credential_keys,
-    binance_rest_base_url,
-    binance_rest_headers,
-    binance_signed_query,
+from .binance_public import (
+    BINANCE_REST_BASE,
+    BINANCE_TESTNET_REST_BASE,
+    binance_instrument_id,
 )
-from .binance_public import binance_instrument_id
 from .bitget_gateway import (
     BITGET_MARGIN_COIN,
     BITGET_MARGIN_MODE,
@@ -168,6 +166,77 @@ def _calc_margin_ratio(
         return Decimal("0")
     used = used_margin_usd if used_margin_usd is not None else (equity_usd - available_margin_usd)
     return max(Decimal("0"), used / equity_usd).quantize(_RATIO_QUANT)
+
+
+def binance_credential_keys(environment: str) -> tuple[str, str]:
+    """Return environment-isolated Binance Futures API credential env var names."""
+    if environment == "mainnet":
+        return ("BINANCE_API_KEY", "BINANCE_API_SECRET")
+    if environment == "testnet":
+        return ("BINANCE_TESTNET_API_KEY", "BINANCE_TESTNET_API_SECRET")
+    raise ValueError(f"unsupported environment: {environment!r}")
+
+
+def binance_rest_base_url(environment: str) -> str:
+    """Return Binance USDT-M REST base URL for the requested environment."""
+    if environment == "mainnet":
+        return BINANCE_REST_BASE
+    if environment == "testnet":
+        return BINANCE_TESTNET_REST_BASE
+    raise ValueError(f"unsupported environment: {environment!r}")
+
+
+def binance_rest_headers(*, api_key: str) -> dict[str, str]:
+    """Generate Binance Futures REST auth header."""
+    return {"X-MBX-APIKEY": api_key}
+
+
+def _format_decimal_plain(value: Decimal) -> str:
+    dec = value if isinstance(value, Decimal) else Decimal(str(value))
+    if dec == 0:
+        return "0"
+    text = format(dec.normalize(), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _serialize_param_val(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, Decimal):
+        return _format_decimal_plain(val)
+    return str(val)
+
+
+def binance_signed_query(
+    params: Mapping[str, Any] | None,
+    *,
+    api_secret: str,
+    ts_ms: int | None = None,
+    recv_window: int = 5000,
+) -> str:
+    """Build HMAC-SHA256 signed query string for Binance Futures REST requests."""
+    items: list[tuple[str, str]] = []
+    if params:
+        for k in sorted(params.keys(), key=str):
+            ks = str(k)
+            if ks in ("signature", "timestamp", "recvWindow"):
+                continue
+            v = params[k]
+            if v is None:
+                continue
+            vs = _serialize_param_val(v)
+            if vs == "":
+                continue
+            items.append((ks, vs))
+    if recv_window > 0:
+        items.append(("recvWindow", str(int(recv_window))))
+    ts = int(time.time() * 1000) if ts_ms is None else int(ts_ms)
+    items.append(("timestamp", str(ts)))
+    qs = urllib.parse.urlencode(items)
+    sig = hmac.new(api_secret.encode("utf-8"), qs.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{qs}&signature={sig}"
 
 
 def default_signed_http_json(
@@ -1281,6 +1350,14 @@ class CarryStartupAccountReader:
         if pos_before != pos_after:
             raise StartupSnapshotError("BITGET positions changed during startup snapshot read")
         positions.update(pos_after)
+
+    def verify_binance_can_trade(self) -> None:
+        """Verify Binance USDT-M Futures account has trading enabled (canTrade=true)."""
+        acct = self._binance_signed_get("/fapi/v2/account")
+        if not isinstance(acct, dict):
+            raise StartupSnapshotError("BINANCE invalid account payload")
+        if acct.get("canTrade") is not True:
+            raise StartupSnapshotError("BINANCE account trading disabled (canTrade=false)")
 
     def _read_binance(
         self,
