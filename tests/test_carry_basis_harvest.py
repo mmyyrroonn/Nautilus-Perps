@@ -91,6 +91,8 @@ def test_basis_harvest_config_validation_and_fingerprint_invariance(tmp_path: Pa
     seven_v_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
     assert seven_v_plan.policy.basis_harvest_min_net_bps == D("25")
     assert seven_v_plan.policy.basis_harvest_horizon_h == D("4")
+    assert live_plan.policy.basis_harvest_min_net_bps == D("25")
+    assert live_plan.policy.basis_harvest_horizon_h == D("4")
 
     assert (
         replace(paper_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper.sqlite3")).fingerprint()
@@ -98,12 +100,11 @@ def test_basis_harvest_config_validation_and_fingerprint_invariance(tmp_path: Pa
     )
     assert (
         replace(live_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/live.sqlite3")).fingerprint()
-        == "d90851835399132a5d8631b0957970704301853e4c3b146ff5d4497eb274571c"
+        == "293a9533d390c6bd481e913e433ad0aad2fb6be44f8731b4fc611619551ed522"
     )
 
     for name, base_plan in (
         ("carry-paper.toml", paper_plan),
-        ("carry-live.toml", live_plan),
         ("carry-paper-bitget.toml", bitget_plan),
         ("carry-paper-gate.toml", gate_plan),
     ):
@@ -2043,15 +2044,15 @@ def test_issue204_config_validation_and_fingerprint_invariance(tmp_path: Path) -
     assert default_pol.basis_harvest_reentry_cooldown_mins == 0
     assert default_pol.entry_min_edge_cost_ratio == D("0")
 
-    seven_v_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml")
-    assert seven_v_plan.policy.basis_harvest_confirm_secs == 10
-    assert seven_v_plan.policy.basis_harvest_bounce_cooldown_secs == 60
-    assert seven_v_plan.policy.basis_harvest_reentry_cooldown_mins == 30
-    assert seven_v_plan.policy.entry_min_edge_cost_ratio == D("0.9")
+    for cfg_7v_name in ("carry-paper-7v.toml", "carry-live.toml"):
+        p_7v = load_carry_plan(REPO_ROOT / "config" / cfg_7v_name)
+        assert p_7v.policy.basis_harvest_confirm_secs == 10
+        assert p_7v.policy.basis_harvest_bounce_cooldown_secs == 60
+        assert p_7v.policy.basis_harvest_reentry_cooldown_mins == 30
+        assert p_7v.policy.entry_min_edge_cost_ratio == D("0.9")
 
     for name in (
         "carry-paper.toml",
-        "carry-live.toml",
         "carry-paper-bitget.toml",
         "carry-paper-gate.toml",
     ):

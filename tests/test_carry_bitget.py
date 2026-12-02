@@ -173,9 +173,9 @@ def test_four_venue_fingerprint_invariance_and_bitget_config(tmp_path: Path) -> 
     p_loaded = load_carry_plan(p_copy)
     l_loaded = load_carry_plan(l_copy)
     assert dict(p_loaded.policy.maker_fee_bps_by_venue).keys() == {"BYBIT", "HL", "LIGHTER", "OKX"}
-    assert dict(l_loaded.policy.taker_fee_bps_by_venue).keys() == {"BYBIT", "HL", "LIGHTER", "OKX"}
+    assert dict(l_loaded.policy.taker_fee_bps_by_venue).keys() == {"BINANCE", "BITGET", "BYBIT", "GATE", "HL", "LIGHTER", "OKX"}
     assert paper_plan.venues == p_loaded.venues == ("HL", "LIGHTER", "OKX", "BYBIT")
-    assert live_plan.venues == l_loaded.venues == ("HL", "LIGHTER", "OKX", "BYBIT")
+    assert live_plan.venues == l_loaded.venues == ("HL", "LIGHTER", "OKX", "BYBIT", "BITGET", "BINANCE", "GATE")
     # Fingerprint on identical relative/platform paths matches a plan loaded independently
     norm_paper = replace(paper_plan, state_path=Path("reports/carry/paper.sqlite3"))
     norm_paper_copy = replace(p_loaded, state_path=Path("reports/carry/paper.sqlite3"))
@@ -187,11 +187,12 @@ def test_four_venue_fingerprint_invariance_and_bitget_config(tmp_path: Path) -> 
         )
         assert (
             replace(live_plan, state_path=Path("/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/live.sqlite3")).fingerprint()
-            == "d90851835399132a5d8631b0957970704301853e4c3b146ff5d4497eb274571c"
+            == "293a9533d390c6bd481e913e433ad0aad2fb6be44f8731b4fc611619551ed522"
         )
-    for p in (paper_plan, live_plan):
-        assert "BITGET" not in dict(p.policy.maker_fee_bps_by_venue)
-        assert "BITGET" not in dict(p.policy.taker_fee_bps_by_venue)
+    assert "BITGET" not in dict(paper_plan.policy.maker_fee_bps_by_venue)
+    assert "BITGET" not in dict(paper_plan.policy.taker_fee_bps_by_venue)
+    assert dict(live_plan.policy.maker_fee_bps_by_venue)["BITGET"] == D("2.0")
+    assert dict(live_plan.policy.taker_fee_bps_by_venue)["BITGET"] == D("6.0")
 
     bg_plan = load_carry_plan(REPO_ROOT / "config" / "carry-paper-bitget.toml")
     assert bg_plan.venues == ("HL", "LIGHTER", "OKX", "BYBIT", "BITGET")

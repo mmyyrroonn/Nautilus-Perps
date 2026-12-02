@@ -772,7 +772,7 @@ def test_baseline_config_fingerprints_unchanged_with_smtp_env(monkeypatch: pytes
     expected = {
         "carry-live.toml": (
             "/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/live.sqlite3",
-            "d90851835399132a5d8631b0957970704301853e4c3b146ff5d4497eb274571c",
+            "293a9533d390c6bd481e913e433ad0aad2fb6be44f8731b4fc611619551ed522",
         ),
         "carry-paper.toml": (
             "/Volumes/Expansion/perpsarb/Nautilus-Perps/reports/carry/paper.sqlite3",
