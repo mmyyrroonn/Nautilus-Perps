@@ -1,0 +1,53 @@
+# Cross-HIP3 ($500 Micro-Live) — para/io <-> xyz two-leg basis + funding arbitrage
+# Refuses execution without explicit `--execute-live`. Subject to hard ceilings in src/hip3_arb/limits.py.
+schema_version = 1
+mode = "live"
+environment = "mainnet"
+state_path = "reports/hip3_arb/live_500.sqlite3"
+log_dir = "reports/hip3_arb"
+
+[universe]
+# Blacklisted pairs (UNITREE, SOXL, SKHX, NVDA) and io:ANTH are forbidden by src/hip3_arb/limits.py
+para_pairs = ["ANTH_SHARE", "NET", "IREN", "TTWO", "AVGO", "RDDT", "LRCX", "AAOI", "CRWD"]
+io_pairs = ["SNDK", "NBIS", "DRAM", "MU", "AAPL"]
+pair_clip_overrides_usd = { TTWO = "20", LRCX = "20", CRWD = "20" }
+
+[policy]
+min_entry_edge_bps = "12.0"
+offhours_entry_edge_bps = "16.0"
+weekend_entry_edge_bps = "15.0"
+io_min_entry_edge_bps = "12.0"
+lead_lag_boost_bps = "2.0"
+lead_lag_xyz_1s_bps = "1.5"
+close_cost_bps = "4.0"
+max_oracle_divergence_bps = "15.0"
+min_net_funding_bps_h = "-0.5"
+neg_funding_exit_hold_h = "4.0"
+neg_funding_exit_persist_h = "2.0"
+neg_funding_exit_close_cost_bps = "6.0"
+max_hold_hours = 24
+max_hold_exit_close_cost_bps = "12.0"
+thin_ioc_slippage_bps = "15.0"
+xyz_ioc_slippage_bps = "25.0"
+recover_min_edge_bps = "6.0"
+max_l1_fraction = "0.8"
+pair_cooldown_secs = 10
+taker_fee_bps_per_leg = "0.90"
+
+[risk]
+clip_notional_usd = "25"
+max_pair_notional_usd = "50"
+max_gross_notional_usd = "300"
+max_concurrent_pairs = 4
+max_unhedged_usd = "40"
+max_daily_loss_usd = "10"
+max_consecutive_unhedged = 2
+target_isolated_leverage = 3
+min_start_usdc = "200"
+
+[runtime]
+reconcile_interval_secs = 30
+ctx_refresh_secs = 15
+quote_stale_secs = "15.0"
+heartbeat_secs = "20.0"
+duration_secs = 0
