@@ -69,6 +69,10 @@ def clamp_limits(
     if type(max_unhedged_secs) is not int or max_unhedged_secs < 1:
         raise LimitValidationError(f"max_unhedged_secs must be positive int, got {max_unhedged_secs!r}")
 
+    # Allow entry_carry_bps_h to be omitted (None) – default to the hard minimum.
+    if entry_carry_bps_h is None:
+        entry_carry_bps_h = HARD_MIN_ENTRY_CARRY_BPS_H
+
     leg = min(exact_decimal(leg_notional_usd, "leg_notional_usd", positive=True), HARD_LEG_NOTIONAL_USD)
     slc = min(exact_decimal(slice_usd, "slice_usd", positive=True), HARD_SLICE_USD, leg)
     venue_cap = min(exact_decimal(max_venue_notional_usd, "max_venue_notional_usd", positive=True), HARD_MAX_VENUE_NOTIONAL_USD)
