@@ -1,0 +1,632 @@
+"""Offline unit tests for src/hip3_arb (wire, limits, config, engine, recovery, ledger, CLI)."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+from pathlib import Path
+import time
+from types import SimpleNamespace
+from typing import Any
+
+from eth_account import Account
+from eth_utils import keccak
+import pytest
+
+from src.hip3_arb import cli
+from src.hip3_arb.config import Hip3ArbConfigError, load_hip3_arb_plan
+from src.hip3_arb.engine import (
+    AssetCtx,
+    BboQuote,
+    EntryDecision,
+    Hip3ArbRuntime,
+    PairMeta,
+    build_pair_order_wires,
+    compute_net_funding_bps_h,
+    evaluate_entry,
+    evaluate_exit,
+    reconcile_positions,
+    session_entry_threshold,
+)
+from src.hip3_arb.hl_wire import (
+    BulkOrderOutcome,
+    LegFillResult,
+    build_order_action,
+    build_order_wire,
+    build_update_leverage_action,
+    compute_common_qty,
+    format_hl_px,
+    format_hl_sz,
+    mp_pack,
+    parse_leg_status,
+    sign_l1_action,
+)
+from src.hip3_arb.ledger import Hip3ArbLedger, LedgerOwnershipError
+from src.hip3_arb.limits import LimitValidationError, clamp_limits
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TEST_PK = "0x" + "11" * 32
+
+
+def _make_pair(pair: str = "ANTH_SHARE", group: str = "para") -> PairMeta:
+    tc = "para:ANTH" if pair == "ANTH_SHARE" else f"{group}:{pair}"
+    xc = "xyz:ANT" if pair == "ANTH_SHARE" else f"xyz:{pair}"
+    return PairMeta(
+        pair=pair,
+        group=group,
+        thin_coin=tc,
+        xyz_coin=xc,
+        thin_asset=180031,
+        xyz_asset=110138,
+        thin_sz_dec=2,
+        xyz_sz_dec=2,
+        thin_only_isolated=True,
+        xyz_only_isolated=False,
+    )
+
+
+def _live_plan(tmp_path: Path):
+    cfg = REPO_ROOT / "config" / "hip3-arb-500-live.toml"
+    plan = load_hip3_arb_plan(cfg)
+    # Redirect state/log paths to pytest tmp_path via modified config copy
+    raw = cfg.read_text(encoding="utf-8")
+    raw = raw.replace('state_path = "reports/hip3_arb/live_500.sqlite3"', f'state_path = "{tmp_path / "live.sqlite3"}"')
+    raw = raw.replace('log_dir = "reports/hip3_arb"', f'log_dir = "{tmp_path / "logs"}"')
+    p = tmp_path / "cfg.toml"
+    p.write_text(raw, encoding="utf-8")
+    return load_hip3_arb_plan(p)
+
+
+def test_mp_pack_and_sign_order_and_update_leverage():
+    # Bool must not serialize as int; dict insertion order preserved
+    packed = mp_pack({"a": True, "b": 1, "c": None, "d": ["x", 256]})
+    assert packed.startswith(b"\x84\xa1a\xc3\xa1b\x01\xa1c\xc0\xa1d\x92\xa1x\xcd\x01\x00")
+
+    acct = Account.from_key(TEST_PK)
+    w = build_order_wire(180031, True, "120.5", "0.2", False, "Ioc")
+    act = build_order_action([w])
+    sig = sign_l1_action(acct, act, 1796310000000)
+    assert list(act.keys()) == ["type", "orders", "grouping"]
+    assert list(w.keys()) == ["a", "b", "p", "s", "r", "t"]
+    assert sig["r"].startswith("0x") and len(sig["r"]) == 66
+    assert sig["s"].startswith("0x") and len(sig["s"]) == 66
+    assert sig["v"] in (27, 28)
+
+    lev_act = build_update_leverage_action(180031, is_cross=False, leverage=3)
+    assert list(lev_act.keys()) == ["type", "asset", "isCross", "leverage"]
+    lev_sig = sign_l1_action(acct, lev_act, 1796310000001)
+    assert len(keccak(mp_pack(lev_act))) == 32
+    assert lev_sig["v"] in (27, 28)
+
+
+def test_hl_price_and_qty_formatting():
+    # Significant figures <= 5 and max(0, 6 - szDecimals)
+    assert format_hl_px(Decimal("122.6512"), sz_decimals=2, round_up=True) == "122.66"
+    assert format_hl_px(Decimal("122.6599"), sz_decimals=2, round_up=False) == "122.65"
+    # Never strip integer zeros of '1000' -> must remain '1000'
+    assert format_hl_px(Decimal("1000.04"), sz_decimals=2, round_up=False) == "1000"
+    assert format_hl_px(Decimal("12345.67"), sz_decimals=2, round_up=True) == "12346"
+    assert format_hl_px(Decimal("16.7719"), sz_decimals=2, round_up=False) == "16.771"
+    # Fractional limit with szDecimals=4 -> max 2 decimals
+    assert format_hl_px(Decimal("9.12345"), sz_decimals=4, round_up=True) == "9.13"
+
+    assert format_hl_sz(Decimal("0.2000"), 3) == "0.2"
+    assert format_hl_sz(Decimal("12.349"), 2) == "12.34"
+
+    # Common qty uses min(thin_sz_dec, xyz_sz_dec) and caps by thin L1 depth
+    q = compute_common_qty(
+        clip_usd=Decimal("25"),
+        thin_px=Decimal("100"),
+        xyz_px=Decimal("100"),
+        thin_sz_dec=3,
+        xyz_sz_dec=2,
+        thin_l1_sz=Decimal("0.21"),
+        max_l1_fraction=Decimal("0.8"),  # 0.168 -> quantized to 0.01 = 0.16 ($16 >= $11)
+    )
+    assert q == Decimal("0.16")
+
+    # Depth too shallow (< $11 notional) -> None
+    assert (
+        compute_common_qty(
+            clip_usd=Decimal("25"),
+            thin_px=Decimal("100"),
+            xyz_px=Decimal("100"),
+            thin_sz_dec=2,
+            xyz_sz_dec=2,
+            thin_l1_sz=Decimal("0.10"),
+            max_l1_fraction=Decimal("0.8"),  # $8 < $11
+        )
+        is None
+    )
+
+
+def test_limits_clamping_and_config_blacklist(tmp_path: Path):
+    plan = load_hip3_arb_plan(REPO_ROOT / "config" / "hip3-arb-500-live.toml")
+    paper_plan = load_hip3_arb_plan(REPO_ROOT / "config" / "hip3-arb-paper.toml")
+    assert plan.mode == "live"
+    assert paper_plan.mode == "paper"
+    assert plan.limits.clip_notional_usd == Decimal("25")
+    assert plan.clip_for_pair("TTWO") == Decimal("20")
+    assert plan.clip_for_pair("ANTH_SHARE") == Decimal("25")
+
+    # Attempt to loosen every limit above hard bounds -> strictly clamped
+    clamped = clamp_limits(
+        clip_notional_usd="999",
+        max_pair_notional_usd="999",
+        max_gross_notional_usd="99999",
+        max_concurrent_pairs=50,
+        max_unhedged_usd="500",
+        max_daily_loss_usd="500",
+        max_consecutive_unhedged=20,
+        min_entry_edge_bps="2.0",
+        max_oracle_divergence_bps="100.0",
+        min_net_funding_bps_h="-5.0",
+        thin_ioc_slippage_bps="99.0",
+        xyz_ioc_slippage_bps="99.0",
+        max_hold_hours=200,
+        target_isolated_leverage=20,
+        min_start_usdc="10",
+    )
+    assert clamped.clip_notional_usd == Decimal("50")
+    assert clamped.max_pair_notional_usd == Decimal("100")
+    assert clamped.max_gross_notional_usd == Decimal("600")
+    assert clamped.max_concurrent_pairs == 6
+    assert clamped.max_daily_loss_usd == Decimal("25")
+    assert clamped.min_entry_edge_bps == Decimal("8.0")
+    assert clamped.min_net_funding_bps_h == Decimal("-1.0")
+    assert clamped.target_isolated_leverage == 5
+    assert clamped.min_start_usdc == Decimal("100")
+
+    # Blacklisted pair or io:ANTH must be rejected
+    base_txt = (REPO_ROOT / "config" / "hip3-arb-500-live.toml").read_text(encoding="utf-8")
+    for bad_replacement in ('"SKHX"', '"UNITREE"', '"SOXL"', '"NVDA"'):
+        p = tmp_path / "bad_pair.toml"
+        p.write_text(base_txt.replace('"TTWO"', bad_replacement), encoding="utf-8")
+        with pytest.raises(LimitValidationError):
+            load_hip3_arb_plan(p)
+
+    p_anth = tmp_path / "bad_io_anth.toml"
+    p_anth.write_text(base_txt.replace('"MU"', '"ANTH"'), encoding="utf-8")
+    with pytest.raises(LimitValidationError, match="io:ANTH"):
+        load_hip3_arb_plan(p_anth)
+
+    p_unknown = tmp_path / "unknown_key.toml"
+    p_unknown.write_text(base_txt + "\nunknown_extra = 1\n", encoding="utf-8")
+    with pytest.raises(Hip3ArbConfigError):
+        load_hip3_arb_plan(p_unknown)
+
+
+def test_session_funding_oracle_entry_and_exit_rules(tmp_path: Path):
+    plan = _live_plan(tmp_path)
+    pm_para = _make_pair("ANTH_SHARE", "para")
+    pm_io = _make_pair("SNDK", "io")
+
+    # CST 22:30 weekday = 14:30 UTC (Dec 3 2026 is Thursday) -> 12 bps
+    req, is_wk = session_entry_threshold(datetime(2026, 12, 3, 14, 30, tzinfo=timezone.utc), plan, "para")
+    assert (req, is_wk) == (Decimal("12.0"), False)
+    # CST 16:00 weekday = 08:00 UTC -> offhours 16 bps
+    req, is_wk = session_entry_threshold(datetime(2026, 12, 3, 8, 0, tzinfo=timezone.utc), plan, "para")
+    assert (req, is_wk) == (Decimal("16.0"), False)
+    # CST Sunday 12:00 = 04:00 UTC (Dec 6 2026 is Sunday) -> weekend 15 bps
+    req, is_wk = session_entry_threshold(datetime(2026, 12, 6, 4, 0, tzinfo=timezone.utc), plan, "io")
+    assert (req, is_wk) == (Decimal("15.0"), True)
+
+    # Funding sign: buy_thin (long thin, short xyz) earns xyz - thin
+    assert compute_net_funding_bps_h("buy_thin", Decimal("-0.0001"), Decimal("0.0001")) == Decimal("2.0000")
+    assert compute_net_funding_bps_h("sell_thin", Decimal("0.0001"), Decimal("-0.0001")) == Decimal("2.0000")
+
+    now_ms = 1796310000000
+    now_utc = datetime(2026, 12, 3, 14, 30, tzinfo=timezone.utc)  # 22:30 CST (threshold 12 bps)
+    ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
+    try:
+        daily = ledger.get_or_init_daily("2026-12-03")
+        # Construct +13 bps buy_thin quote: thin ask=100.00, xyz bid=100.13
+        tq = BboQuote("para:ANTH", now_ms, now_ms, Decimal("99.90"), Decimal("2"), Decimal("100.00"), Decimal("2"))
+        xq = BboQuote("xyz:ANT", now_ms, now_ms, Decimal("100.13"), Decimal("5"), Decimal("100.14"), Decimal("5"))
+        tc = AssetCtx("para:ANTH", Decimal("100.0"), Decimal("100.0"), Decimal("0.00001"), now_ms)
+        xc = AssetCtx("xyz:ANT", Decimal("100.0"), Decimal("100.0"), Decimal("0.00002"), now_ms)
+
+        dec = evaluate_entry(
+            pair_meta=pm_para,
+            thin_quote=tq,
+            xyz_quote=xq,
+            thin_ctx=tc,
+            xyz_ctx=xc,
+            xyz_prev_mid_1s=None,
+            now_ms=now_ms,
+            now_utc=now_utc,
+            plan=plan,
+            daily_state=daily,
+            open_positions=[],
+            last_pair_action_ms=None,
+        )
+        assert dec.approved and dec.direction == "buy_thin" and dec.qty == Decimal("0.24")
+
+        # Oracle divergence > 15 bps blocks entry
+        tc_bad = AssetCtx("para:ANTH", Decimal("100.20"), Decimal("100.20"), Decimal("0"), now_ms)
+        assert (
+            evaluate_entry(
+                pair_meta=pm_para,
+                thin_quote=tq,
+                xyz_quote=xq,
+                thin_ctx=tc_bad,
+                xyz_ctx=xc,
+                xyz_prev_mid_1s=None,
+                now_ms=now_ms,
+                now_utc=now_utc,
+                plan=plan,
+                daily_state=daily,
+                open_positions=[],
+                last_pair_action_ms=None,
+            ).reason
+            == "oracle_divergence"
+        )
+
+        # Negative funding < -0.5 bps/h blocks entry
+        tc_neg = AssetCtx("para:ANTH", Decimal("100.0"), Decimal("100.0"), Decimal("0.00010"), now_ms)
+        xc_neg = AssetCtx("xyz:ANT", Decimal("100.0"), Decimal("100.0"), Decimal("0.0"), now_ms)
+        assert (
+            evaluate_entry(
+                pair_meta=pm_para,
+                thin_quote=tq,
+                xyz_quote=xq,
+                thin_ctx=tc_neg,
+                xyz_ctx=xc_neg,
+                xyz_prev_mid_1s=None,
+                now_ms=now_ms,
+                now_utc=now_utc,
+                plan=plan,
+                daily_state=daily,
+                open_positions=[],
+                last_pair_action_ms=None,
+            ).reason
+            == "neg_funding_gate"
+        )
+
+        # 3A lead-lag boost: xyz jumped +2 bps over 1s lowers 12bp threshold to 10bp
+        xq_105 = BboQuote("xyz:ANT", now_ms, now_ms, Decimal("100.105"), Decimal("5"), Decimal("100.115"), Decimal("5"))
+        dec_boost = evaluate_entry(
+            pair_meta=pm_para,
+            thin_quote=tq,
+            xyz_quote=xq_105,
+            thin_ctx=tc,
+            xyz_ctx=xc,
+            xyz_prev_mid_1s=Decimal("100.00"),
+            now_ms=now_ms,
+            now_utc=now_utc,
+            plan=plan,
+            daily_state=daily,
+            open_positions=[],
+            last_pair_action_ms=None,
+        )
+        assert dec_boost.approved and dec_boost.lead_lag_boosted and dec_boost.req_edge_bps == Decimal("10.0")
+
+        # Weekend blocks slightly negative funding (-0.1 bps/h) even though > -0.5 bps/h
+        sunday_utc = datetime(2026, 12, 6, 4, 0, tzinfo=timezone.utc)
+        xq_wk = BboQuote("xyz:SNDK", now_ms, now_ms, Decimal("100.16"), Decimal("5"), Decimal("100.17"), Decimal("5"))
+        tc_sl_neg = AssetCtx("io:SNDK", Decimal("100.0"), Decimal("100.0"), Decimal("0.00001"), now_ms)
+        xc_sl_neg = AssetCtx("xyz:SNDK", Decimal("100.0"), Decimal("100.0"), Decimal("0.0"), now_ms)
+        assert (
+            evaluate_entry(
+                pair_meta=pm_io,
+                thin_quote=tq,
+                xyz_quote=xq_wk,
+                thin_ctx=tc_sl_neg,
+                xyz_ctx=xc_sl_neg,
+                xyz_prev_mid_1s=None,
+                now_ms=now_ms,
+                now_utc=sunday_utc,
+                plan=plan,
+                daily_state=daily,
+                open_positions=[],
+                last_pair_action_ms=None,
+            ).reason
+            == "weekend_neg_funding"
+        )
+
+        # Exit rules: convergence (-3bp >= -4bp close_cost) and negative funding exit after 4h+2h
+        pid = ledger.add_open_position(
+            pair="ANTH_SHARE",
+            group_name="para",
+            thin_coin="para:ANTH",
+            xyz_coin="xyz:ANT",
+            direction="buy_thin",
+            qty=Decimal("0.24"),
+            thin_qty=Decimal("0.24"),
+            xyz_qty=Decimal("0.24"),
+            thin_entry_px=Decimal("100.00"),
+            xyz_entry_px=Decimal("100.13"),
+            entry_edge_bps=Decimal("13.0"),
+            opened_ms=now_ms - 5 * 3600 * 1000,
+        )
+        pos = ledger.open_positions()[0]
+        assert pos.id == pid
+
+        # Convergence check (sell thin @ 100.00, buy xyz @ 100.03 => close_bps = -3.0 >= -4.0)
+        tq_conv = BboQuote("para:ANTH", now_ms, now_ms, Decimal("100.00"), Decimal("2"), Decimal("100.05"), Decimal("2"))
+        xq_conv = BboQuote("xyz:ANT", now_ms, now_ms, Decimal("100.02"), Decimal("5"), Decimal("100.03"), Decimal("5"))
+        ex, _ = evaluate_exit(pos=pos, thin_quote=tq_conv, xyz_quote=xq_conv, thin_ctx=tc, xyz_ctx=xc, now_ms=now_ms, plan=plan)
+        assert ex.should_exit and ex.reason == "converged"
+
+        # Negative funding exit: wide -5.5 bps close cost, held 5h, neg_funding persisted > 2h
+        ledger.update_neg_funding_since(pid, now_ms - 3 * 3600 * 1000)
+        pos_neg = ledger.open_positions()[0]
+        tq_wide = BboQuote("para:ANTH", now_ms, now_ms, Decimal("100.00"), Decimal("2"), Decimal("100.08"), Decimal("2"))
+        xq_wide = BboQuote("xyz:ANT", now_ms, now_ms, Decimal("100.04"), Decimal("5"), Decimal("100.055"), Decimal("5"))
+        ex_nf, _ = evaluate_exit(
+            pos=pos_neg, thin_quote=tq_wide, xyz_quote=xq_wide, thin_ctx=tc_neg, xyz_ctx=xc_neg, now_ms=now_ms, plan=plan
+        )
+        assert ex_nf.should_exit and ex_nf.reason == "neg_funding_exit"
+
+        # Order wires check: Entry buy_thin uses +thin -xyz non-reduceOnly; Exit uses -thin +xyz reduceOnly=True
+        entry_wires = build_pair_order_wires(
+            pair_meta=pm_para,
+            direction="buy_thin",
+            is_exit=False,
+            qty=Decimal("0.24"),
+            thin_quote=tq,
+            xyz_quote=xq,
+            thin_slippage_bps=Decimal("15"),
+            xyz_slippage_bps=Decimal("25"),
+        )
+        assert entry_wires[0]["b"] is True and entry_wires[0]["r"] is False
+        assert entry_wires[1]["b"] is False and entry_wires[1]["r"] is False
+
+        exit_wires = build_pair_order_wires(
+            pair_meta=pm_para,
+            direction="buy_thin",
+            is_exit=True,
+            qty=Decimal("0.24"),
+            thin_quote=tq_conv,
+            xyz_quote=xq_conv,
+            thin_slippage_bps=Decimal("15"),
+            xyz_slippage_bps=Decimal("25"),
+        )
+        assert exit_wires[0]["b"] is False and exit_wires[0]["r"] is True
+        assert exit_wires[1]["b"] is True and exit_wires[1]["r"] is True
+    finally:
+        ledger.close()
+
+
+class _FakeInfo:
+    def __init__(self, *, abstraction: str = "unifiedAccount", usdc: str = "500.08", iso_lev: int = 10):
+        self.abstraction = abstraction
+        self.usdc = usdc
+        self.iso_lev = iso_lev
+        self.exchange_sizes: dict[str, str] = {}
+        self.open_orders_list: list[dict[str, Any]] = []
+
+    def perp_dexs(self):
+        return [None, {"name": "xyz"}, *([{"name": f"d{i}"} for i in range(6)]), {"name": "para"}, {"name": "d9"}, {"name": "io"}]
+
+    def meta(self, dex: str | None = None):
+        if dex == "xyz":
+            return {"universe": [{"name": "xyz:ANT", "szDecimals": 2, "onlyIsolated": False}]}
+        if dex == "para":
+            return {"universe": [{"name": "para:ANTH", "szDecimals": 2, "onlyIsolated": True}]}
+        if dex == "io":
+            return {"universe": [{"name": "io:SNDK", "szDecimals": 2, "onlyIsolated": False}]}
+        return {"universe": []}
+
+    def meta_and_asset_ctxs(self, dex: str | None = None):
+        m = self.meta(dex)
+        ctxs = [{"oraclePx": "100.0", "markPx": "100.0", "funding": "0.00001"} for _ in m["universe"]]
+        return m, ctxs
+
+    def user_abstraction(self, user: str) -> str:
+        return self.abstraction
+
+    def spot_clearinghouse_state(self, user: str):
+        return {"balances": [{"coin": "USDC", "total": self.usdc}]}
+
+    def clearinghouse_state(self, user: str, dex: str | None = None):
+        positions = []
+        for c, sz in self.exchange_sizes.items():
+            if c.startswith(f"{dex}:"):
+                positions.append({"position": {"coin": c, "szi": sz}})
+        return {"marginSummary": {"accountValue": "0.0"}, "assetPositions": positions}
+
+    def open_orders(self, user: str, dex: str | None = None):
+        return [o for o in self.open_orders_list if str(o.get("coin", "")).startswith(f"{dex}:")]
+
+    def active_asset_data(self, user: str, coin: str):
+        if coin == "para:ANTH":
+            return {"leverage": {"type": "isolated", "value": self.iso_lev}}
+        return {"leverage": {"type": "cross", "value": 10}}
+
+    def l2_book(self, coin: str):
+        if coin == "para:ANTH":
+            return {"time": int(time.time() * 1000), "levels": [[{"px": "100.0", "sz": "2"}], [{"px": "100.02", "sz": "2"}]]}
+        return {"time": int(time.time() * 1000), "levels": [[{"px": "100.14", "sz": "5"}], [{"px": "100.15", "sz": "5"}]]}
+
+
+class _FakeExec:
+    def __init__(self, responses: list[BulkOrderOutcome]):
+        self.responses = list(responses)
+        self.sent_batches: list[list[dict[str, Any]]] = []
+        self.leverage_updates: list[tuple[int, bool, int]] = []
+        self.connected = False
+        self.pong_count = 3
+
+    async def connect(self) -> None:
+        self.connected = True
+
+    async def close(self) -> None:
+        self.connected = False
+
+    async def update_leverage(self, asset: int, *, is_cross: bool, leverage: int) -> tuple[bool, str]:
+        self.leverage_updates.append((asset, is_cross, leverage))
+        return True, "ok"
+
+    async def send_bulk_orders(self, wires: list[dict[str, Any]]) -> BulkOrderOutcome:
+        self.sent_batches.append(wires)
+        if not self.responses:
+            return BulkOrderOutcome(True, "ok", 700.0, tuple(LegFillResult(Decimal("0"), Decimal("0"), None, "error", "empty") for _ in wires), ())
+        return self.responses.pop(0)
+
+
+def test_runtime_preflight_execution_recovery_and_flatten(tmp_path: Path):
+    plan = _live_plan(tmp_path)
+    # Trim universe to ANTH_SHARE only for crisp runtime tests
+    raw = (REPO_ROOT / "config" / "hip3-arb-500-live.toml").read_text(encoding="utf-8")
+    raw = raw.replace('state_path = "reports/hip3_arb/live_500.sqlite3"', f'state_path = "{tmp_path / "rt.sqlite3"}"')
+    raw = raw.replace('log_dir = "reports/hip3_arb"', f'log_dir = "{tmp_path / "logs"}"')
+    raw = raw.replace(
+        'para_pairs = ["ANTH_SHARE", "NET", "IREN", "TTWO", "AVGO", "RDDT", "LRCX", "AAOI", "CRWD"]',
+        'para_pairs = ["ANTH_SHARE"]',
+    )
+    raw = raw.replace('io_pairs = ["SNDK", "NBIS", "DRAM", "MU", "AAPL"]', "io_pairs = []")
+    raw = raw.replace('pair_clip_overrides_usd = { TTWO = "20", LRCX = "20", CRWD = "20" }', "pair_clip_overrides_usd = {}")
+    cfg_p = tmp_path / "rt.toml"
+    cfg_p.write_text(raw, encoding="utf-8")
+    plan = load_hip3_arb_plan(cfg_p)
+
+    # 1. Ledger exclusive flock rejects second writer
+    ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
+    with pytest.raises(LedgerOwnershipError):
+        Hip3ArbLedger(plan.state_path, plan.log_dir)
+
+    try:
+        info = _FakeInfo()
+        exec_cli = _FakeExec(
+            responses=[
+                # Test 1: Normal bilateral fill on bulk_orders
+                BulkOrderOutcome(
+                    True,
+                    "ok",
+                    705.0,
+                    (
+                        LegFillResult(Decimal("0.24"), Decimal("100.02"), 101, "filled"),
+                        LegFillResult(Decimal("0.24"), Decimal("100.14"), 102, "filled"),
+                    ),
+                    ({"filled": {}}, {"filled": {}}),
+                ),
+                # Test 2: Opening thin rejected, xyz filled -> chase fails -> unwind xyz cleanly!
+                BulkOrderOutcome(
+                    True,
+                    "ok",
+                    710.0,
+                    (
+                        LegFillResult(Decimal("0"), Decimal("0"), None, "error", "iocCancelRejected"),
+                        LegFillResult(Decimal("0.24"), Decimal("100.14"), 202, "filled"),
+                    ),
+                    ({"error": "ioc"}, {"filled": {}}),
+                ),
+                BulkOrderOutcome(
+                    True,
+                    "ok",
+                    700.0,
+                    (LegFillResult(Decimal("0"), Decimal("0"), None, "error", "chase missed"),),
+                    ({"error": "chase"},),
+                ),
+                BulkOrderOutcome(
+                    True,
+                    "ok",
+                    690.0,
+                    (LegFillResult(Decimal("0.24"), Decimal("100.15"), 203, "filled"),),
+                    ({"filled": {}},),
+                ),
+            ]
+        )
+
+        rt = Hip3ArbRuntime(
+            plan=plan,
+            info_client=info,
+            ledger=ledger,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_cli,
+            execute_live=True,
+        )
+
+        async def _run_cases():
+            await rt.preflight(live_mode=True)
+            # Preflight must have lowered para:ANTH isolated leverage 10x -> 3x
+            assert exec_cli.leverage_updates == [(180000, False, 3)]
+
+            now_ms = int(time.time() * 1000)
+            pm = rt.pairs[0]
+            rt.quotes["para:ANTH"] = BboQuote("para:ANTH", now_ms, now_ms, Decimal("99.90"), Decimal("2"), Decimal("100.02"), Decimal("2"))
+            rt.quotes["xyz:ANT"] = BboQuote("xyz:ANT", now_ms, now_ms, Decimal("100.16"), Decimal("5"), Decimal("100.17"), Decimal("5"))
+
+            # Entry #1: bilateral fill -> 1 OPEN lot
+            dec1 = EntryDecision(True, "ok", "buy_thin", Decimal("0.24"), Decimal("14.0"), Decimal("12.0"), Decimal("0"), Decimal("100.02"), Decimal("100.16"))
+            await rt.execute_entry(pm, dec1)
+            assert len(ledger.open_positions()) == 1
+            assert ledger.expected_net_coin_sizes() == {"para:ANTH": Decimal("0.24"), "xyz:ANT": Decimal("-0.24")}
+
+            # Entry #2: thin rejected + xyz filled -> chase fail -> xyz reduceOnly BUY unwind!
+            await rt.execute_entry(pm, dec1)
+            # Check unwind wire had is_buy=True (to close short xyz) and reduce_only=True
+            unwind_wire = exec_cli.sent_batches[-1][0]
+            assert unwind_wire["a"] == pm.xyz_asset and unwind_wire["b"] is True and unwind_wire["r"] is True
+            assert len(ledger.open_positions()) == 1  # No orphan row added!
+
+            # Reconcile verification & --flatten
+            assert reconcile_positions({"para:ANTH": Decimal("0.24"), "xyz:ANT": Decimal("-0.24")}, ledger.expected_net_coin_sizes(), rt.sz_decimals_by_coin, []) == []
+            assert reconcile_positions({"para:ANTH": Decimal("0.50")}, ledger.expected_net_coin_sizes(), rt.sz_decimals_by_coin, []) != []
+
+            info.exchange_sizes = {"para:ANTH": "0.24", "xyz:ANT": "-0.24"}
+            exec_cli.responses = [
+                BulkOrderOutcome(True, "ok", 680.0, (LegFillResult(Decimal("0.24"), Decimal("100.0"), 301, "filled"),), ()),
+                BulkOrderOutcome(True, "ok", 680.0, (LegFillResult(Decimal("0.24"), Decimal("100.05"), 302, "filled"),), ()),
+            ]
+            # Simulate exchange becoming flat after flatten orders
+            orig_fetch = rt.fetch_exchange_snapshot
+            calls = 0
+
+            def _fetch_flatten():
+                nonlocal calls
+                calls += 1
+                if calls >= 2:
+                    info.exchange_sizes = {}
+                return orig_fetch()
+
+            rt.fetch_exchange_snapshot = _fetch_flatten  # type: ignore[method-assign]
+            rc = await rt.flatten_all()
+            assert rc == 0
+            assert len(ledger.open_positions()) == 0
+
+        asyncio.run(_run_cases())
+
+        # Preflight must fail if mismatch or wrong abstraction
+        info.abstraction = "disabled"
+        with pytest.raises(RuntimeError, match="unifiedAccount"):
+            asyncio.run(rt.preflight(live_mode=True))
+    finally:
+        ledger.close()
+
+
+def test_parse_leg_status_and_cli_safety_gates(tmp_path: Path, monkeypatch, capsys):
+    assert parse_leg_status({"filled": {"totalSz": "0.1", "avgPx": "120.5", "oid": 99}}).status == "filled"
+    assert parse_leg_status({"resting": {"oid": 100}}).status == "resting"
+    assert parse_leg_status({"error": "bad"}).status == "error"
+
+    cfg = REPO_ROOT / "config" / "hip3-arb-500-live.toml"
+    # Refuses --run on live config without --execute-live
+    assert cli.main(["--config", str(cfg), "--run"]) == 2
+    assert cli.main(["--config", str(cfg), "--flatten"]) == 2
+
+    # Dry-run defaults cleanly using mocked KeepAliveInfoClient (0 network calls)
+    class _DryFakeInfo(_FakeInfo):
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "KeepAliveInfoClient", _DryFakeInfo)
+    monkeypatch.setenv("HYPERLIQUID_ACCOUNT_ADDRESS", "0x" + "22" * 20)
+    rc = cli.main(["--config", str(cfg)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert '"action": "dry_run"' in out
+    assert '"userAbstraction": "unifiedAccount"' in out
+
+    # --status works on fresh DB
+    p = _live_plan(tmp_path)
+    raw = (REPO_ROOT / "config" / "hip3-arb-500-live.toml").read_text(encoding="utf-8")
+    raw = raw.replace('state_path = "reports/hip3_arb/live_500.sqlite3"', f'state_path = "{p.state_path}"')
+    raw = raw.replace('log_dir = "reports/hip3_arb"', f'log_dir = "{p.log_dir}"')
+    cfg_st = tmp_path / "status.toml"
+    cfg_st.write_text(raw, encoding="utf-8")
+    assert cli.main(["--config", str(cfg_st), "--status"]) == 0
+    assert json.loads(capsys.readouterr().out)["open_positions"] == []

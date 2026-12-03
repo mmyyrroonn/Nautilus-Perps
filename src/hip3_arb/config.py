@@ -1,0 +1,316 @@
+"""Strict TOML configuration loader for cross-HIP3 arbitrage."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from decimal import Decimal
+import hashlib
+import json
+from pathlib import Path
+import tomllib
+from typing import Any
+
+from .limits import (
+    ClampedLimits,
+    HARD_BLACKLIST_COINS,
+    HARD_BLACKLIST_PAIRS,
+    HARD_MIN_ENTRY_EDGE_BPS,
+    LimitValidationError,
+    clamp_limits,
+    exact_decimal,
+)
+
+SUPPORTED_MODES = frozenset({"paper", "live"})
+
+_TOP_KEYS = {"schema_version", "mode", "environment", "state_path", "log_dir", "universe", "policy", "risk", "runtime"}
+_UNIVERSE_KEYS = {"para_pairs", "io_pairs", "pair_clip_overrides_usd"}
+_POLICY_KEYS = {
+    "min_entry_edge_bps",
+    "offhours_entry_edge_bps",
+    "weekend_entry_edge_bps",
+    "io_min_entry_edge_bps",
+    "lead_lag_boost_bps",
+    "lead_lag_xyz_1s_bps",
+    "close_cost_bps",
+    "max_oracle_divergence_bps",
+    "min_net_funding_bps_h",
+    "neg_funding_exit_hold_h",
+    "neg_funding_exit_persist_h",
+    "neg_funding_exit_close_cost_bps",
+    "max_hold_hours",
+    "max_hold_exit_close_cost_bps",
+    "thin_ioc_slippage_bps",
+    "xyz_ioc_slippage_bps",
+    "recover_min_edge_bps",
+    "max_l1_fraction",
+    "pair_cooldown_secs",
+    "taker_fee_bps_per_leg",
+}
+_RISK_KEYS = {
+    "clip_notional_usd",
+    "max_pair_notional_usd",
+    "max_gross_notional_usd",
+    "max_concurrent_pairs",
+    "max_unhedged_usd",
+    "max_daily_loss_usd",
+    "max_consecutive_unhedged",
+    "target_isolated_leverage",
+    "min_start_usdc",
+}
+_RUNTIME_KEYS = {
+    "reconcile_interval_secs",
+    "ctx_refresh_secs",
+    "quote_stale_secs",
+    "heartbeat_secs",
+    "duration_secs",
+}
+
+
+class Hip3ArbConfigError(ValueError):
+    """Raised when configuration TOML is invalid or unsafe."""
+
+
+def _check_keys(tbl: Any, allowed: set[str], scope: str) -> dict[str, Any]:
+    if not isinstance(tbl, dict):
+        raise Hip3ArbConfigError(f"{scope} must be a TOML table")
+    unknown = set(tbl.keys()) - allowed
+    if unknown:
+        raise Hip3ArbConfigError(f"Unknown keys in {scope}: {sorted(unknown)}")
+    return tbl
+
+
+def _resolve_repo_relative(config_path: Path, raw_rel: str) -> Path:
+    p = Path(raw_rel)
+    if p.is_absolute():
+        return p
+    cfg_dir = config_path.resolve().parent
+    if raw_rel.startswith("../"):
+        return (cfg_dir / p).resolve()
+    base = cfg_dir.parent if cfg_dir.name == "config" else cfg_dir
+    return (base / p).resolve()
+
+
+def _parse_pair_list(raw: Any, group: str) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        raise Hip3ArbConfigError(f"universe.{group}_pairs must be a list")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise Hip3ArbConfigError(f"Invalid pair entry in {group}_pairs: {item!r}")
+        name = item.strip().upper()
+        if name in HARD_BLACKLIST_PAIRS:
+            raise LimitValidationError(f"Blacklisted pair cannot be configured: {name}")
+        thin_coin = ("para:ANTH" if name == "ANTH_SHARE" else f"{group}:{name}")
+        if thin_coin in HARD_BLACKLIST_COINS:
+            raise LimitValidationError(f"Blacklisted coin cannot be configured: {thin_coin}")
+        if name not in out:
+            out.append(name)
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class Hip3ArbPolicy:
+    offhours_entry_edge_bps: Decimal
+    weekend_entry_edge_bps: Decimal
+    io_min_entry_edge_bps: Decimal
+    lead_lag_boost_bps: Decimal
+    lead_lag_xyz_1s_bps: Decimal
+    close_cost_bps: Decimal
+    neg_funding_exit_hold_h: Decimal
+    neg_funding_exit_persist_h: Decimal
+    neg_funding_exit_close_cost_bps: Decimal
+    max_hold_exit_close_cost_bps: Decimal
+    recover_min_edge_bps: Decimal
+    max_l1_fraction: Decimal
+    pair_cooldown_secs: int
+    taker_fee_bps_per_leg: Decimal
+
+
+@dataclass(frozen=True)
+class Hip3ArbRuntimeSettings:
+    reconcile_interval_secs: int
+    ctx_refresh_secs: int
+    quote_stale_secs: Decimal
+    heartbeat_secs: Decimal
+    duration_secs: int
+
+
+@dataclass(frozen=True)
+class Hip3ArbPlan:
+    schema_version: int
+    mode: str
+    environment: str
+    state_path: Path
+    log_dir: Path
+    para_pairs: tuple[str, ...]
+    io_pairs: tuple[str, ...]
+    pair_clip_overrides_usd: tuple[tuple[str, Decimal], ...]
+    limits: ClampedLimits
+    policy: Hip3ArbPolicy
+    runtime: Hip3ArbRuntimeSettings
+
+    def clip_for_pair(self, pair: str) -> Decimal:
+        ov = dict(self.pair_clip_overrides_usd)
+        if pair in ov:
+            return min(ov[pair], self.limits.clip_notional_usd)
+        return self.limits.clip_notional_usd
+
+    def fingerprint(self) -> str:
+        def _conv(obj: Any) -> Any:
+            if isinstance(obj, (Decimal, Path)):
+                return str(obj)
+            if isinstance(obj, tuple):
+                return [_conv(x) for x in obj]
+            if isinstance(obj, dict):
+                return {k: _conv(v) for k, v in obj.items()}
+            if hasattr(obj, "__dataclass_fields__"):
+                return {k: _conv(getattr(obj, k)) for k in obj.__dataclass_fields__}
+            return obj
+
+        canon = json.dumps(_conv(asdict(self)), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+
+
+def load_hip3_arb_plan(config_path: Path) -> Hip3ArbPlan:
+    if not config_path.exists():
+        raise Hip3ArbConfigError(f"Config file not found: {config_path}")
+    with config_path.open("rb") as f:
+        raw = tomllib.load(f)
+    _check_keys(raw, _TOP_KEYS, "root")
+
+    schema_version = raw.get("schema_version")
+    if type(schema_version) is not int or schema_version != 1:
+        raise Hip3ArbConfigError(f"Unsupported schema_version: {schema_version!r}")
+
+    mode = raw.get("mode")
+    if mode not in SUPPORTED_MODES:
+        raise Hip3ArbConfigError(f"mode must be one of {sorted(SUPPORTED_MODES)}, got {mode!r}")
+
+    env_name = raw.get("environment")
+    if env_name != "mainnet":
+        raise Hip3ArbConfigError(f"environment must be 'mainnet', got {env_name!r}")
+
+    state_raw = raw.get("state_path")
+    log_raw = raw.get("log_dir")
+    if not isinstance(state_raw, str) or not state_raw.strip():
+        raise Hip3ArbConfigError("state_path must be a non-empty string")
+    if not isinstance(log_raw, str) or not log_raw.strip():
+        raise Hip3ArbConfigError("log_dir must be a non-empty string")
+
+    uni = _check_keys(raw.get("universe"), _UNIVERSE_KEYS, "universe")
+    pol = _check_keys(raw.get("policy"), _POLICY_KEYS, "policy")
+    risk = _check_keys(raw.get("risk"), _RISK_KEYS, "risk")
+    rt = _check_keys(raw.get("runtime"), _RUNTIME_KEYS, "runtime")
+
+    para_pairs = _parse_pair_list(uni.get("para_pairs", []), "para")
+    io_pairs = _parse_pair_list(uni.get("io_pairs", []), "io")
+    if not para_pairs and not io_pairs:
+        raise Hip3ArbConfigError("At least one pair must be enabled in universe")
+    overlap = set(para_pairs) & set(io_pairs)
+    if overlap:
+        raise Hip3ArbConfigError(f"Duplicate pair across para_pairs and io_pairs: {sorted(overlap)}")
+    all_pairs = set(para_pairs) | set(io_pairs)
+
+    try:
+        limits = clamp_limits(
+            clip_notional_usd=risk["clip_notional_usd"],
+            max_pair_notional_usd=risk["max_pair_notional_usd"],
+            max_gross_notional_usd=risk["max_gross_notional_usd"],
+            max_concurrent_pairs=risk["max_concurrent_pairs"],
+            max_unhedged_usd=risk["max_unhedged_usd"],
+            max_daily_loss_usd=risk["max_daily_loss_usd"],
+            max_consecutive_unhedged=risk["max_consecutive_unhedged"],
+            min_entry_edge_bps=pol["min_entry_edge_bps"],
+            max_oracle_divergence_bps=pol["max_oracle_divergence_bps"],
+            min_net_funding_bps_h=pol["min_net_funding_bps_h"],
+            thin_ioc_slippage_bps=pol["thin_ioc_slippage_bps"],
+            xyz_ioc_slippage_bps=pol["xyz_ioc_slippage_bps"],
+            max_hold_hours=pol["max_hold_hours"],
+            target_isolated_leverage=risk["target_isolated_leverage"],
+            min_start_usdc=risk["min_start_usdc"],
+        )
+    except KeyError as exc:
+        raise Hip3ArbConfigError(f"Missing required limit/policy key: {exc}") from exc
+
+    ov_raw = uni.get("pair_clip_overrides_usd", {})
+    if not isinstance(ov_raw, dict):
+        raise Hip3ArbConfigError("universe.pair_clip_overrides_usd must be a TOML table")
+    overrides: list[tuple[str, Decimal]] = []
+    for k, v in sorted(ov_raw.items()):
+        pk = k.strip().upper()
+        if pk in HARD_BLACKLIST_PAIRS:
+            raise LimitValidationError(f"Blacklisted pair in pair_clip_overrides_usd: {pk}")
+        if pk not in all_pairs:
+            raise Hip3ArbConfigError(f"pair_clip_overrides_usd references unconfigured pair: {pk}")
+        clamped_ov = min(exact_decimal(v, f"pair_clip_overrides_usd.{pk}", positive=True), limits.clip_notional_usd)
+        overrides.append((pk, clamped_ov))
+
+    max_l1_fraction = exact_decimal(pol["max_l1_fraction"], "policy.max_l1_fraction", positive=True)
+    if max_l1_fraction > Decimal("1"):
+        raise Hip3ArbConfigError(f"policy.max_l1_fraction must be <= 1, got {max_l1_fraction}")
+
+    cooldown = pol["pair_cooldown_secs"]
+    if type(cooldown) is not int or cooldown < 0:
+        raise Hip3ArbConfigError(f"policy.pair_cooldown_secs must be non-negative int, got {cooldown!r}")
+
+    policy_obj = Hip3ArbPolicy(
+        offhours_entry_edge_bps=max(
+            exact_decimal(pol["offhours_entry_edge_bps"], "policy.offhours_entry_edge_bps", positive=True),
+            HARD_MIN_ENTRY_EDGE_BPS,
+        ),
+        weekend_entry_edge_bps=max(
+            exact_decimal(pol["weekend_entry_edge_bps"], "policy.weekend_entry_edge_bps", positive=True),
+            HARD_MIN_ENTRY_EDGE_BPS,
+        ),
+        io_min_entry_edge_bps=max(
+            exact_decimal(pol["io_min_entry_edge_bps"], "policy.io_min_entry_edge_bps", positive=True),
+            HARD_MIN_ENTRY_EDGE_BPS,
+        ),
+        lead_lag_boost_bps=exact_decimal(pol["lead_lag_boost_bps"], "policy.lead_lag_boost_bps", nonnegative=True),
+        lead_lag_xyz_1s_bps=exact_decimal(pol["lead_lag_xyz_1s_bps"], "policy.lead_lag_xyz_1s_bps", positive=True),
+        close_cost_bps=exact_decimal(pol["close_cost_bps"], "policy.close_cost_bps", nonnegative=True),
+        neg_funding_exit_hold_h=exact_decimal(pol["neg_funding_exit_hold_h"], "policy.neg_funding_exit_hold_h", positive=True),
+        neg_funding_exit_persist_h=exact_decimal(pol["neg_funding_exit_persist_h"], "policy.neg_funding_exit_persist_h", positive=True),
+        neg_funding_exit_close_cost_bps=exact_decimal(pol["neg_funding_exit_close_cost_bps"], "policy.neg_funding_exit_close_cost_bps", nonnegative=True),
+        max_hold_exit_close_cost_bps=exact_decimal(pol["max_hold_exit_close_cost_bps"], "policy.max_hold_exit_close_cost_bps", nonnegative=True),
+        recover_min_edge_bps=exact_decimal(pol["recover_min_edge_bps"], "policy.recover_min_edge_bps"),
+        max_l1_fraction=max_l1_fraction,
+        pair_cooldown_secs=cooldown,
+        taker_fee_bps_per_leg=exact_decimal(pol["taker_fee_bps_per_leg"], "policy.taker_fee_bps_per_leg", nonnegative=True),
+    )
+
+    rec_int = rt["reconcile_interval_secs"]
+    ctx_ref = rt["ctx_refresh_secs"]
+    dur = rt["duration_secs"]
+    if type(rec_int) is not int or rec_int < 5:
+        raise Hip3ArbConfigError("runtime.reconcile_interval_secs must be int >= 5")
+    if type(ctx_ref) is not int or ctx_ref < 2:
+        raise Hip3ArbConfigError("runtime.ctx_refresh_secs must be int >= 2")
+    if type(dur) is not int or dur < 0:
+        raise Hip3ArbConfigError("runtime.duration_secs must be int >= 0")
+
+    hb = exact_decimal(rt["heartbeat_secs"], "runtime.heartbeat_secs", positive=True)
+    if hb < Decimal("5") or hb > Decimal("45"):
+        raise Hip3ArbConfigError(f"runtime.heartbeat_secs must be in [5, 45], got {hb}")
+
+    runtime_obj = Hip3ArbRuntimeSettings(
+        reconcile_interval_secs=rec_int,
+        ctx_refresh_secs=ctx_ref,
+        quote_stale_secs=exact_decimal(rt["quote_stale_secs"], "runtime.quote_stale_secs", positive=True),
+        heartbeat_secs=hb,
+        duration_secs=dur,
+    )
+
+    return Hip3ArbPlan(
+        schema_version=schema_version,
+        mode=mode,
+        environment=env_name,
+        state_path=_resolve_repo_relative(config_path, state_raw),
+        log_dir=_resolve_repo_relative(config_path, log_raw),
+        para_pairs=para_pairs,
+        io_pairs=io_pairs,
+        pair_clip_overrides_usd=tuple(overrides),
+        limits=limits,
+        policy=policy_obj,
+        runtime=runtime_obj,
+    )
