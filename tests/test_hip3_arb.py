@@ -43,7 +43,7 @@ from src.hip3_arb.hl_wire import (
     parse_leg_status,
     sign_l1_action,
 )
-from src.hip3_arb.ledger import Hip3ArbLedger, LedgerOwnershipError
+from src.hip3_arb.ledger import Hip3ArbLedger, LedgerOwnershipError, utc_day_from_ms
 from src.hip3_arb.limits import LimitValidationError, clamp_limits
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -630,3 +630,200 @@ def test_parse_leg_status_and_cli_safety_gates(tmp_path: Path, monkeypatch, caps
     cfg_st.write_text(raw, encoding="utf-8")
     assert cli.main(["--config", str(cfg_st), "--status"]) == 0
     assert json.loads(capsys.readouterr().out)["open_positions"] == []
+
+
+def _single_pair_runtime_cfg(tmp_path: Path, name: str = "rt") -> Path:
+    raw = (REPO_ROOT / "config" / "hip3-arb-500-live.toml").read_text(encoding="utf-8")
+    raw = raw.replace('state_path = "reports/hip3_arb/live_500.sqlite3"', f'state_path = "{tmp_path / f"{name}.sqlite3"}"')
+    raw = raw.replace('log_dir = "reports/hip3_arb"', f'log_dir = "{tmp_path / f"{name}_logs"}"')
+    raw = raw.replace(
+        'para_pairs = ["ANTH_SHARE", "NET", "IREN", "TTWO", "AVGO", "RDDT", "LRCX", "AAOI", "CRWD"]',
+        'para_pairs = ["ANTH_SHARE"]',
+    )
+    raw = raw.replace('io_pairs = ["SNDK", "NBIS", "DRAM", "MU", "AAPL"]', "io_pairs = []")
+    raw = raw.replace('pair_clip_overrides_usd = { TTWO = "20", LRCX = "20", CRWD = "20" }', "pair_clip_overrides_usd = {}")
+    cfg_p = tmp_path / f"{name}.toml"
+    cfg_p.write_text(raw, encoding="utf-8")
+    return cfg_p
+
+
+def test_unresolved_unhedged_and_consecutive_mismatch_halts(tmp_path: Path):
+    plan = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "unhedged"))
+    ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
+    try:
+        info = _FakeInfo()
+        err_leg = LegFillResult(Decimal("0"), Decimal("0"), None, "error", "iocRejected")
+        fill_leg = LegFillResult(Decimal("0.24"), Decimal("100.0"), 10, "filled")
+
+        # Part A: unresolved unhedged leg (thin filled, xyz missed, all recovery orders fail) -> immediate halt
+        exec_unresolved = _FakeExec(
+            responses=[
+                BulkOrderOutcome(True, "ok", 700.0, (fill_leg, err_leg), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (err_leg,), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (err_leg,), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (err_leg,), ()),
+            ]
+        )
+        rt = Hip3ArbRuntime(
+            plan=plan,
+            info_client=info,
+            ledger=ledger,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_unresolved,
+            execute_live=True,
+        )
+
+        async def _case_unresolved():
+            await rt.preflight(live_mode=True)
+            now_ms = int(time.time() * 1000)
+            pm = rt.pairs[0]
+            rt.quotes["para:ANTH"] = BboQuote("para:ANTH", now_ms, now_ms, Decimal("99.90"), Decimal("2"), Decimal("100.02"), Decimal("2"))
+            rt.quotes["xyz:ANT"] = BboQuote("xyz:ANT", now_ms, now_ms, Decimal("100.16"), Decimal("5"), Decimal("100.17"), Decimal("5"))
+            dec = EntryDecision(True, "ok", "buy_thin", Decimal("0.24"), Decimal("14.0"), Decimal("12.0"), Decimal("0"), Decimal("100.02"), Decimal("100.16"))
+            await rt.execute_entry(pm, dec)
+
+            today = utc_day_from_ms(now_ms)
+            daily = ledger.get_or_init_daily(today)
+            assert daily.halted is True
+            assert (daily.halt_reason or "").startswith("unresolved_unhedged:ANTH_SHARE:")
+            actions = [r["action"] for r in ledger.recent_executions(10)]
+            assert "RECOVER_UNWIND_THIN" in actions
+
+        asyncio.run(_case_unresolved())
+    finally:
+        ledger.close()
+
+    # Part B: recovered mismatch increments consecutive_unhedged, clean bilateral fill resets it,
+    # 2 consecutive recovered mismatches halt with consecutive_unhedged:2, and exit recovery logs all orders
+    plan2 = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "consec"))
+    ledger2 = Hip3ArbLedger(plan2.state_path, plan2.log_dir)
+    try:
+        info2 = _FakeInfo()
+        err_leg = LegFillResult(Decimal("0"), Decimal("0"), None, "error", "iocRejected")
+        fill_t = LegFillResult(Decimal("0.24"), Decimal("100.0"), 11, "filled")
+        fill_x = LegFillResult(Decimal("0.24"), Decimal("100.15"), 12, "filled")
+        fill_partial = LegFillResult(Decimal("0.10"), Decimal("100.10"), 13, "filled")
+        exec2 = _FakeExec(
+            responses=[
+                # 1) Mismatch #1 recovered cleanly via unwind thin
+                BulkOrderOutcome(True, "ok", 700.0, (fill_t, err_leg), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (err_leg,), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (err_leg,), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (fill_t,), ()),
+                # 2) Clean bilateral fill resets consecutive_unhedged to 0
+                BulkOrderOutcome(True, "ok", 700.0, (fill_t, fill_x), ()),
+                # 3) Mismatch #1 again -> consec = 1 (not halted)
+                BulkOrderOutcome(True, "ok", 700.0, (fill_t, err_leg), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (err_leg,), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (err_leg,), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (fill_t,), ()),
+                # 4) Mismatch #2 -> consec = 2 -> HALT
+                BulkOrderOutcome(True, "ok", 700.0, (err_leg, fill_x), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (err_leg,), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (fill_x,), ()),
+                # 5) Partial exit: thin fills 0, xyz closes 0.24, RECOVER_EXIT_THIN_1 fills 0.10, RECOVER_EXIT_THIN_2 fails
+                BulkOrderOutcome(True, "ok", 700.0, (err_leg, fill_x), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (fill_partial,), ()),
+                BulkOrderOutcome(True, "ok", 700.0, (err_leg,), ()),
+            ]
+        )
+        rt2 = Hip3ArbRuntime(
+            plan=plan2,
+            info_client=info2,
+            ledger=ledger2,
+            account_address="0x" + "22" * 20,
+            exec_client=exec2,
+            execute_live=True,
+        )
+
+        async def _case_consec():
+            await rt2.preflight(live_mode=True)
+            now_ms = int(time.time() * 1000)
+            today = utc_day_from_ms(now_ms)
+            pm = rt2.pairs[0]
+            rt2.quotes["para:ANTH"] = BboQuote("para:ANTH", now_ms, now_ms, Decimal("99.90"), Decimal("2"), Decimal("100.02"), Decimal("2"))
+            rt2.quotes["xyz:ANT"] = BboQuote("xyz:ANT", now_ms, now_ms, Decimal("100.16"), Decimal("5"), Decimal("100.17"), Decimal("5"))
+            dec = EntryDecision(True, "ok", "buy_thin", Decimal("0.24"), Decimal("14.0"), Decimal("12.0"), Decimal("0"), Decimal("100.02"), Decimal("100.16"))
+
+            await rt2.execute_entry(pm, dec)
+            assert ledger2.get_or_init_daily(today).consecutive_unhedged == 1
+            assert ledger2.get_or_init_daily(today).halted is False
+
+            await rt2.execute_entry(pm, dec)
+            assert ledger2.get_or_init_daily(today).consecutive_unhedged == 0
+            assert len(ledger2.open_positions()) == 1
+
+            await rt2.execute_entry(pm, dec)
+            assert ledger2.get_or_init_daily(today).consecutive_unhedged == 1
+            assert ledger2.get_or_init_daily(today).halted is False
+
+            await rt2.execute_entry(pm, dec)
+            daily_end = ledger2.get_or_init_daily(today)
+            assert daily_end.consecutive_unhedged == 2
+            assert daily_end.halted is True
+            assert daily_end.halt_reason == "consecutive_unhedged:2"
+
+            # Check exit recovery logs RECOVER_EXIT_THIN_1/2 and tracks partial reduction
+            pos = ledger2.open_positions()[0]
+            from src.hip3_arb.engine import ExitDecision
+
+            await rt2.execute_exit(pm, pos, ExitDecision(True, "converged", Decimal("0"), Decimal("0")))
+            rem_pos = ledger2.open_positions()[0]
+            assert rem_pos.thin_qty == Decimal("0.14")
+            assert rem_pos.xyz_qty == Decimal("0")
+            actions = [r["action"] for r in ledger2.recent_executions(10)]
+            assert "RECOVER_EXIT_THIN_1" in actions and "RECOVER_EXIT_THIN_2" in actions
+
+        asyncio.run(_case_consec())
+    finally:
+        ledger2.close()
+
+
+def test_periodic_reconcile_skips_during_in_flight_execution(tmp_path: Path):
+    plan = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "rec_race"))
+    ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
+    try:
+        info = _FakeInfo()
+        exec_cli = _FakeExec(responses=[])
+        rt = Hip3ArbRuntime(
+            plan=plan,
+            info_client=info,
+            ledger=ledger,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_cli,
+            execute_live=True,
+        )
+
+        async def _case_race():
+            await rt.preflight(live_mode=True)
+            today = utc_day_from_ms(int(time.time() * 1000))
+            # Exchange reports an open fill while SQLite has not yet committed it
+            info.exchange_sizes = {"para:ANTH": "0.24", "xyz:ANT": "-0.24"}
+
+            # 1. Execution currently in flight -> reconcile skipped, no halt
+            rt._exec_in_flight = 1
+            await rt._run_periodic_reconcile()
+            assert ledger.get_or_init_daily(today).halted is False
+
+            # 2. Execution finishes during fetch_exchange_snapshot (epoch advances mid-fetch) -> skipped, no halt
+            rt._exec_in_flight = 0
+            orig_fetch = rt.fetch_exchange_snapshot
+
+            def _fetch_epoch_bump():
+                rt._exec_epoch += 1
+                return orig_fetch()
+
+            rt.fetch_exchange_snapshot = _fetch_epoch_bump  # type: ignore[method-assign]
+            await rt._run_periodic_reconcile()
+            assert ledger.get_or_init_daily(today).halted is False
+
+            # 3. Clean quiescent mismatch -> must halt
+            rt.fetch_exchange_snapshot = orig_fetch  # type: ignore[method-assign]
+            await rt._run_periodic_reconcile()
+            daily = ledger.get_or_init_daily(today)
+            assert daily.halted is True
+            assert (daily.halt_reason or "").startswith("reconcile_mismatch:")
+
+        asyncio.run(_case_race())
+    finally:
+        ledger.close()
