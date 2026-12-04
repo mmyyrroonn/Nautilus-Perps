@@ -13,6 +13,7 @@ import json
 import sys
 import time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from eth_account import Account
 
@@ -33,6 +34,8 @@ from .ledger import DailyStateRecord, Hip3ArbLedger, PositionRecord, utc_day_fro
 from .limits import HARD_MIN_ENTRY_EDGE_BPS
 
 CST_TZ = timezone(timedelta(hours=8))
+NY_TZ = ZoneInfo("America/New_York")
+MIN_EXIT_ORDER_USD = Decimal("10.5")
 
 
 @dataclass(frozen=True)
@@ -101,7 +104,7 @@ def session_entry_threshold(
     plan: Hip3ArbPlan,
     pair_group: str,
 ) -> tuple[Decimal, bool]:
-    """Compute required entry edge (bps) and weekend flag for current CST clock."""
+    """Compute required entry edge (bps) and weekend flag (NY RTH vs offhours, CST weekend)."""
     if now_utc.tzinfo is None:
         now_utc = now_utc.replace(tzinfo=timezone.utc)
     cst = now_utc.astimezone(CST_TZ)
@@ -115,10 +118,10 @@ def session_entry_threshold(
     )
     if is_weekend:
         req = plan.policy.weekend_entry_edge_bps
-    elif dt_time(14, 30) <= t < dt_time(21, 0):
-        req = plan.policy.offhours_entry_edge_bps
     else:
-        req = plan.limits.min_entry_edge_bps
+        ny = now_utc.astimezone(NY_TZ)
+        is_us_rth = ny.weekday() < 5 and dt_time(9, 30) <= ny.time() < dt_time(16, 0)
+        req = plan.limits.min_entry_edge_bps if is_us_rth else plan.policy.offhours_entry_edge_bps
 
     if pair_group == "io":
         req = max(req, plan.policy.io_min_entry_edge_bps)
@@ -306,6 +309,7 @@ def evaluate_exit(
     xyz_ctx: AssetCtx,
     now_ms: int,
     plan: Hip3ArbPlan,
+    xyz_prev_mid_1s: Decimal | None = None,
 ) -> tuple[ExitDecision, int | None]:
     """Evaluate convergence, persistent negative funding, and max-hold exit rules."""
     exec_close_bps = compute_close_edge_bps(pos.direction, thin_quote, xyz_quote)
@@ -323,11 +327,32 @@ def evaluate_exit(
     hold_secs = Decimal(now_ms - pos.opened_ms) / Decimal("1000")
     hold_h = hold_secs / Decimal("3600")
 
-    if exec_close_bps >= plan.policy.fast_profit_exit_bps:
-        return ExitDecision(True, "fast_profit", exec_close_bps, net_fund, Decimal("1")), neg_since
+    adverse_exit = False
+    if xyz_prev_mid_1s is not None and xyz_prev_mid_1s > 0:
+        xyz_mid = xyz_quote.mid_px
+        # buy_thin closes by buying xyz (hurt by xyz rising); sell_thin closes by selling xyz (hurt by xyz falling)
+        adv_exit_bps = (
+            ((xyz_mid - xyz_prev_mid_1s) / xyz_prev_mid_1s * Decimal("10000"))
+            if pos.direction == "buy_thin"
+            else ((xyz_prev_mid_1s - xyz_mid) / xyz_prev_mid_1s * Decimal("10000"))
+        )
+        adverse_exit = adv_exit_bps >= plan.policy.adverse_xyz_1s_block_bps
 
-    if hold_secs >= Decimal(plan.policy.min_hold_secs) and exec_close_bps >= -plan.policy.close_cost_bps:
-        return ExitDecision(True, "converged", exec_close_bps, net_fund, Decimal("1")), neg_since
+    blocked_by_adverse = False
+    if hold_secs >= Decimal(plan.policy.min_hold_secs):
+        eff_close_cost = (
+            max(plan.policy.close_cost_bps, plan.policy.high_edge_close_cost_bps)
+            if pos.entry_edge_bps >= plan.policy.high_edge_entry_bps
+            else plan.policy.close_cost_bps
+        )
+        if exec_close_bps >= plan.policy.fast_profit_exit_bps:
+            if not adverse_exit:
+                return ExitDecision(True, "fast_profit", exec_close_bps, net_fund, Decimal("1")), neg_since
+            blocked_by_adverse = True
+        elif exec_close_bps >= -eff_close_cost:
+            if not adverse_exit:
+                return ExitDecision(True, "converged", exec_close_bps, net_fund, Decimal("1")), neg_since
+            blocked_by_adverse = True
 
     if (
         hold_h >= plan.policy.neg_funding_exit_hold_h
@@ -343,7 +368,7 @@ def evaluate_exit(
     if hold_h >= Decimal(plan.limits.max_hold_hours) and exec_close_bps >= -plan.policy.max_hold_exit_close_cost_bps:
         return ExitDecision(True, "max_hold", exec_close_bps, net_fund, Decimal("1.2")), neg_since
 
-    return ExitDecision(False, "hold", exec_close_bps, net_fund), neg_since
+    return ExitDecision(False, "adverse_xyz_momentum" if blocked_by_adverse else "hold", exec_close_bps, net_fund), neg_since
 
 
 def build_single_leg_wire(
@@ -758,6 +783,20 @@ class Hip3ArbRuntime:
             self.quotes[coin] = q
         return q
 
+    def _check_rolling_loss_halt(self, utc_day: str, now_ms: int) -> bool:
+        window_mins = self.plan.policy.rolling_loss_window_mins
+        if window_mins <= 0:
+            return False
+        since_ms = now_ms - window_mins * 60_000
+        roll_pnl = self.ledger.rolling_realized_pnl(since_ms)
+        if roll_pnl <= -self.plan.limits.max_rolling_loss_usd:
+            ds = self.ledger.get_or_init_daily(utc_day)
+            if not ds.halted:
+                self.ledger.set_halted(utc_day, f"rolling_loss:{roll_pnl:.4f}")
+                self._log(f"[KILL] rolling {window_mins}m realized loss {roll_pnl:.4f} triggered halt")
+            return True
+        return False
+
     async def _recover_mismatch(
         self,
         *,
@@ -772,6 +811,7 @@ class Hip3ArbRuntime:
         pos_id: int | None = None,
         entry_edge_bps: Decimal = Decimal("0"),
         on_exit_fill: Callable[[Decimal, Decimal, Decimal, Decimal], None] | None = None,
+        reduce_fn: Callable[[Decimal, Decimal], None] | None = None,
     ) -> tuple[Decimal, Decimal, Decimal, Decimal]:
         """Recover partial/single-leg mismatch immediately; returns updated (thin_qty, thin_px, xyz_qty, xyz_px)."""
         assert self.exec_client is not None
@@ -791,13 +831,19 @@ class Hip3ArbRuntime:
                 return
             gross = ((exit_px - entry_px) if was_long else (entry_px - exit_px)) * closed_q
             fee = (entry_px + exit_px) * closed_q * fee_bps_leg / Decimal("10000")
-            self.ledger.record_daily_trade(utc_day, closed=0, pnl_usd=gross - fee, fee_usd=fee)
+            net_p = gross - fee
+            ts_now = int(time.time() * 1000)
+            book_day = utc_day_from_ms(ts_now)
+            self.ledger.record_daily_trade(book_day, closed=0, pnl_usd=net_p, fee_usd=fee, ts_ms=ts_now)
+            if net_p < 0:
+                self._check_rolling_loss_halt(book_day, ts_now)
 
         def _sync_pos() -> None:
             nonlocal persisted_t, persisted_x
-            if pos_id is None:
+            if pos_id is None and reduce_fn is None:
                 return
             if not is_exit:
+                assert pos_id is not None
                 if t_qty == 0 and x_qty == 0:
                     self.ledger.delete_open_position(pos_id)
                 else:
@@ -814,7 +860,11 @@ class Hip3ArbRuntime:
                 dt = t_qty - persisted_t
                 dx = x_qty - persisted_x
                 if dt > 0 or dx > 0:
-                    self.ledger.partial_reduce_position(pos_id, reduced_thin_qty=dt, reduced_xyz_qty=dx)
+                    if reduce_fn is not None:
+                        reduce_fn(dt, dx)
+                    else:
+                        assert pos_id is not None
+                        self.ledger.partial_reduce_position(pos_id, reduced_thin_qty=dt, reduced_xyz_qty=dx)
                     persisted_t = t_qty
                     persisted_x = x_qty
 
@@ -1577,6 +1627,10 @@ class Hip3ArbRuntime:
 
             if t_qty == 0 and x_qty == 0:
                 self.ledger.delete_open_position(provisional_pos_id)
+                self._log(
+                    f"[LIVE ENTRY UNWOUND_{mode_tag}] {pair_meta.pair} {decision.direction} "
+                    f"sig={decision.edge_bps:.2f}bp initial=({thin_fill.filled_sz},{xyz_fill.filled_sz}) ack={total_ack}ms"
+                )
                 return
 
             common_q = min(t_qty, x_qty)
@@ -1623,17 +1677,53 @@ class Hip3ArbRuntime:
             self._exec_in_flight -= 1
             self._exec_epoch += 1
 
-    async def execute_exit(self, pair_meta: PairMeta, pos: PositionRecord, exit_dec: ExitDecision) -> None:
+    async def execute_exit(
+        self,
+        pair_meta: PairMeta,
+        pos: PositionRecord,
+        exit_dec: ExitDecision,
+        *,
+        extra_lots: list[PositionRecord] | None = None,
+        full_close: bool = False,
+    ) -> None:
         now_ms = int(time.time() * 1000)
         self.last_pair_action_ms[pair_meta.pair] = now_ms
-        self.last_exit_attempt_ms[pos.id] = now_ms
         utc_day = utc_day_from_ms(now_ms)
-        if pos.thin_qty <= 0 or pos.xyz_qty <= 0:
+        seen_ids: set[int] = set()
+        lots: list[PositionRecord] = []
+        for candidate in (pos, *(extra_lots or ())):
+            if candidate.id in seen_ids:
+                continue
+            seen_ids.add(candidate.id)
+            if candidate.direction == pos.direction and candidate.thin_qty > 0 and candidate.xyz_qty > 0:
+                lots.append(candidate)
+        if not lots:
             return
+        if len(lots) > 1:
+            q_t = self.quotes.get(pair_meta.thin_coin)
+            q_x = self.quotes.get(pair_meta.xyz_coin)
+            t_ref_sort = (q_t.ask_px if pos.direction == "sell_thin" else q_t.bid_px) if q_t is not None else Decimal("0")
+            x_ref_sort = (q_x.ask_px if pos.direction == "buy_thin" else q_x.bid_px) if q_x is not None else Decimal("0")
+
+            def _is_dust_sort(lot: PositionRecord) -> bool:
+                if t_ref_sort <= 0 or x_ref_sort <= 0:
+                    return False
+                return min(lot.thin_qty * t_ref_sort, lot.xyz_qty * x_ref_sort) < MIN_EXIT_ORDER_USD
+
+            lots.sort(key=lambda lot: (0 if _is_dust_sort(lot) else 1, lot.opened_ms, lot.id))
+        for lot in lots:
+            self.last_exit_attempt_ms[lot.id] = now_ms
+
+        orig_thin = sum((lot.thin_qty for lot in lots), Decimal("0"))
+        orig_xyz = sum((lot.xyz_qty for lot in lots), Decimal("0"))
         thin_step = Decimal(10) ** (-pair_meta.thin_sz_dec)
-        min_leg = min(pos.thin_qty, pos.xyz_qty)
-        q_min = (min_leg // thin_step) * thin_step
-        target_thin = min(pos.thin_qty, max(thin_step, q_min))
+        all_lots_thin_hedged = all((lot.thin_qty - lot.xyz_qty) < thin_step for lot in lots)
+        if full_close or all_lots_thin_hedged:
+            target_thin = orig_thin
+        else:
+            min_leg = min(orig_thin, orig_xyz)
+            q_min = (min_leg // thin_step) * thin_step
+            target_thin = min(orig_thin, max(thin_step, q_min))
         close_qty = (target_thin // thin_step) * thin_step
         if close_qty <= 0:
             return
@@ -1641,7 +1731,17 @@ class Hip3ArbRuntime:
         fee_bps_leg = self.plan.policy.taker_fee_bps_per_leg
         thin_exit_buy = pos.direction == "sell_thin"
 
-        def _compute_realized(
+        rem_t_by_id: dict[int, Decimal] = {lot.id: lot.thin_qty for lot in lots}
+        rem_x_by_id: dict[int, Decimal] = {lot.id: lot.xyz_qty for lot in lots}
+        pnl_rem_t: dict[int, Decimal] = {lot.id: lot.thin_qty for lot in lots}
+        pnl_rem_x: dict[int, Decimal] = {lot.id: lot.xyz_qty for lot in lots}
+        booked_pnl_by_id: dict[int, Decimal] = {lot.id: Decimal("0") for lot in lots}
+        booked_fee_by_id: dict[int, Decimal] = {lot.id: Decimal("0") for lot in lots}
+        booked_pnl = Decimal("0")
+        booked_fee = Decimal("0")
+
+        def _compute_lot_realized(
+            lot: PositionRecord,
             t_exit: Decimal,
             x_exit: Decimal,
             t_closed: Decimal,
@@ -1651,32 +1751,75 @@ class Hip3ArbRuntime:
             ntl = Decimal("0")
             if t_closed > 0 and t_exit > 0:
                 pnl += (
-                    (t_exit - pos.thin_entry_px)
-                    if pos.direction == "buy_thin"
-                    else (pos.thin_entry_px - t_exit)
+                    (t_exit - lot.thin_entry_px)
+                    if lot.direction == "buy_thin"
+                    else (lot.thin_entry_px - t_exit)
                 ) * t_closed
-                ntl += (pos.thin_entry_px + t_exit) * t_closed
+                ntl += (lot.thin_entry_px + t_exit) * t_closed
             if x_closed > 0 and x_exit > 0:
                 pnl += (
-                    (pos.xyz_entry_px - x_exit)
-                    if pos.direction == "buy_thin"
-                    else (x_exit - pos.xyz_entry_px)
+                    (lot.xyz_entry_px - x_exit)
+                    if lot.direction == "buy_thin"
+                    else (x_exit - lot.xyz_entry_px)
                 ) * x_closed
-                ntl += (pos.xyz_entry_px + x_exit) * x_closed
+                ntl += (lot.xyz_entry_px + x_exit) * x_closed
             fee = ntl * fee_bps_leg / Decimal("10000")
             return pnl - fee, fee
 
-        booked_pnl = Decimal("0")
-        booked_fee = Decimal("0")
+        def _reduce_lots_fifo(dt: Decimal, dx: Decimal) -> None:
+            left_t = dt
+            left_x = dx
+            for lot in lots:
+                take_t = min(left_t, rem_t_by_id[lot.id]) if left_t > 0 else Decimal("0")
+                take_x = min(left_x, rem_x_by_id[lot.id]) if left_x > 0 else Decimal("0")
+                if take_t > 0 or take_x > 0:
+                    self.ledger.partial_reduce_position(
+                        lot.id,
+                        reduced_thin_qty=take_t,
+                        reduced_xyz_qty=take_x,
+                    )
+                    rem_t_by_id[lot.id] = max(Decimal("0"), rem_t_by_id[lot.id] - take_t)
+                    rem_x_by_id[lot.id] = max(Decimal("0"), rem_x_by_id[lot.id] - take_x)
+                    left_t -= take_t
+                    left_x -= take_x
+                if left_t <= 0 and left_x <= 0:
+                    break
 
         def _book_exit_fill(dt: Decimal, t_px_leg: Decimal, dx: Decimal, x_px_leg: Decimal) -> None:
             nonlocal booked_pnl, booked_fee
             if not ((dt > 0 and t_px_leg > 0) or (dx > 0 and x_px_leg > 0)):
                 return
-            net_p, fee_p = _compute_realized(t_px_leg, x_px_leg, dt, dx)
-            booked_pnl += net_p
-            booked_fee += fee_p
-            self.ledger.record_daily_trade(utc_day, closed=0, pnl_usd=net_p, fee_usd=fee_p)
+            left_t = dt if (dt > 0 and t_px_leg > 0) else Decimal("0")
+            left_x = dx if (dx > 0 and x_px_leg > 0) else Decimal("0")
+            step_pnl = Decimal("0")
+            step_fee = Decimal("0")
+            for lot in lots:
+                take_t = min(left_t, pnl_rem_t[lot.id]) if left_t > 0 else Decimal("0")
+                take_x = min(left_x, pnl_rem_x[lot.id]) if left_x > 0 else Decimal("0")
+                if take_t > 0 or take_x > 0:
+                    net_p, fee_p = _compute_lot_realized(lot, t_px_leg, x_px_leg, take_t, take_x)
+                    booked_pnl_by_id[lot.id] += net_p
+                    booked_fee_by_id[lot.id] += fee_p
+                    step_pnl += net_p
+                    step_fee += fee_p
+                    pnl_rem_t[lot.id] = max(Decimal("0"), pnl_rem_t[lot.id] - take_t)
+                    pnl_rem_x[lot.id] = max(Decimal("0"), pnl_rem_x[lot.id] - take_x)
+                    left_t -= take_t
+                    left_x -= take_x
+                if left_t <= 0 and left_x <= 0:
+                    break
+            booked_pnl += step_pnl
+            booked_fee += step_fee
+            fill_ts = int(time.time() * 1000)
+            fill_day = utc_day_from_ms(fill_ts)
+            self.ledger.record_daily_trade(
+                fill_day,
+                closed=0,
+                pnl_usd=step_pnl,
+                fee_usd=step_fee,
+                ts_ms=fill_ts,
+                record_rolling=False,
+            )
 
         if not self.execute_live:
             sig_tq = self.quotes.get(pair_meta.thin_coin)
@@ -1712,22 +1855,32 @@ class Hip3ArbRuntime:
                 return
             close_l1 = compute_close_edge_bps(pos.direction, tq, xq)
             x_ex = xq.ask_px if pos.direction == "buy_thin" else xq.bid_px
-            net_pnl, est_fee = _compute_realized(t_ex, x_ex, close_qty, close_qty)
-            self.ledger.close_position(
-                pos.id,
-                thin_exit_px=t_ex,
-                xyz_exit_px=x_ex,
-                exit_edge_bps=close_l1,
-                closed_ms=int(time.time() * 1000),
-                realized_pnl_usd=net_pnl,
-                est_fee_usd=est_fee,
-                close_reason=exit_dec.reason,
-            )
-            self.last_exit_attempt_ms.pop(pos.id, None)
-            self.ledger.record_daily_trade(utc_day, closed=1, pnl_usd=net_pnl, fee_usd=est_fee)
+            paper_x_qty = orig_xyz if close_qty >= orig_thin else close_qty
+            _reduce_lots_fifo(close_qty, paper_x_qty)
+            _book_exit_fill(close_qty, t_ex, paper_x_qty, x_ex)
+            closed_ms_now = int(time.time() * 1000)
+            exit_day = utc_day_from_ms(closed_ms_now)
+            for lot in lots:
+                if rem_t_by_id[lot.id] == 0 and rem_x_by_id[lot.id] == 0:
+                    self.ledger.close_position(
+                        lot.id,
+                        thin_exit_px=t_ex,
+                        xyz_exit_px=x_ex,
+                        exit_edge_bps=close_l1,
+                        closed_ms=closed_ms_now,
+                        realized_pnl_usd=booked_pnl_by_id[lot.id],
+                        est_fee_usd=booked_fee_by_id[lot.id],
+                        close_reason=exit_dec.reason,
+                    )
+                    self.last_exit_attempt_ms.pop(lot.id, None)
+                    self.ledger.record_daily_trade(exit_day, closed=1)
+            if booked_pnl != 0:
+                self.ledger.record_pnl_event(exit_day, booked_pnl, ts_ms=closed_ms_now)
+            if booked_pnl < 0:
+                self._check_rolling_loss_halt(exit_day, closed_ms_now)
             self._log(
                 f"[PAPER CLOSE] {pair_meta.pair} ({exit_dec.reason}) qty={close_qty} "
-                f"sig={exit_dec.exec_close_bps:.2f}bp -> close_edge={close_l1:.2f}bp net_pnl=${net_pnl:+.4f}"
+                f"sig={exit_dec.exec_close_bps:.2f}bp -> close_edge={close_l1:.2f}bp net_pnl=${booked_pnl:+.4f}"
             )
             return
 
@@ -1737,8 +1890,6 @@ class Hip3ArbRuntime:
         try:
             tq = self.quotes[pair_meta.thin_coin]
             xyz_exit_buy = not thin_exit_buy
-            orig_thin = pos.thin_qty
-            orig_xyz = pos.xyz_qty
 
             thin_ref = tq.ask_px if thin_exit_buy else tq.bid_px
             carried_excess_xyz = max(Decimal("0"), orig_xyz - orig_thin)
@@ -1829,11 +1980,7 @@ class Hip3ArbRuntime:
                 raw_statuses=out_thin.raw_statuses,
                 outcome=thin_fill.status,
             )
-            self.ledger.partial_reduce_position(
-                pos.id,
-                reduced_thin_qty=thin_fill.filled_sz,
-                reduced_xyz_qty=Decimal("0"),
-            )
+            _reduce_lots_fifo(thin_fill.filled_sz, Decimal("0"))
             _book_exit_fill(thin_fill.filled_sz, thin_fill.avg_px, Decimal("0"), Decimal("0"))
 
             # Size xyz close from remaining open exposure so asymmetric szDecimals never strands a remainder
@@ -1874,19 +2021,19 @@ class Hip3ArbRuntime:
                         outcome=xyz_fill.status,
                     )
                     if xyz_fill.filled_sz > 0:
-                        self.ledger.partial_reduce_position(
-                            pos.id,
-                            reduced_thin_qty=Decimal("0"),
-                            reduced_xyz_qty=xyz_fill.filled_sz,
-                        )
+                        _reduce_lots_fifo(Decimal("0"), xyz_fill.filled_sz)
                         _book_exit_fill(Decimal("0"), Decimal("0"), xyz_fill.filled_sz, xyz_fill.avg_px)
                 else:
                     xyz_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "deferred", "sub_step_remainder")
                     total_ack = out_thin.ack_ms
             except Exception as exc:
+                err_ts = int(time.time() * 1000)
+                err_day = utc_day_from_ms(err_ts)
+                if booked_pnl != 0:
+                    self.ledger.record_pnl_event(err_day, booked_pnl, ts_ms=err_ts)
                 reason = f"serial_exit_hedge_unknown:{pair_meta.pair}:{type(exc).__name__}"
                 self.ledger.record_execution(
-                    ts_ms=int(time.time() * 1000),
+                    ts_ms=err_ts,
                     pair=pair_meta.pair,
                     action="CLOSE_SERIAL_XYZ_ERR",
                     direction=pos.direction,
@@ -1901,7 +2048,7 @@ class Hip3ArbRuntime:
                     raw_statuses=(f"{type(exc).__name__}:{exc}",),
                     outcome=f"error:{type(exc).__name__}",
                 )
-                self.ledger.set_halted(utc_day, reason)
+                self.ledger.set_halted(err_day, reason)
                 self.ledger.set_reconciliation_lock(reason)
                 self._log(
                     f"[HALT] serial exit hedge error after thin close ({thin_fill.filled_sz}) "
@@ -1921,11 +2068,16 @@ class Hip3ArbRuntime:
                     orig_xyz_qty=orig_xyz,
                     pos_id=pos.id,
                     on_exit_fill=_book_exit_fill,
+                    reduce_fn=_reduce_lots_fifo,
                 )
             except Exception as exc:
+                err_ts = int(time.time() * 1000)
+                err_day = utc_day_from_ms(err_ts)
+                if booked_pnl != 0:
+                    self.ledger.record_pnl_event(err_day, booked_pnl, ts_ms=err_ts)
                 reason = f"exit_recovery_error:{pair_meta.pair}:{type(exc).__name__}"
                 self.ledger.record_execution(
-                    ts_ms=int(time.time() * 1000),
+                    ts_ms=err_ts,
                     pair=pair_meta.pair,
                     action="EXIT_RECOVERY_ERR",
                     direction=pos.direction,
@@ -1940,39 +2092,111 @@ class Hip3ArbRuntime:
                     raw_statuses=(f"{type(exc).__name__}:{exc}",),
                     outcome=f"error:{type(exc).__name__}",
                 )
-                self.ledger.set_halted(utc_day, reason)
+                self.ledger.set_halted(err_day, reason)
                 self.ledger.set_reconciliation_lock(reason)
                 self._log(
                     f"[HALT] exit recovery error on {pair_meta.pair}: {type(exc).__name__}: {exc}"
                 )
                 return
 
+            closed_ms_now = int(time.time() * 1000)
+            exit_day = utc_day_from_ms(closed_ms_now)
+
+            close_edge = (
+                (
+                    ((t_px - x_px) / x_px * Decimal("10000"))
+                    if pos.direction == "buy_thin"
+                    else ((x_px - t_px) / t_px * Decimal("10000"))
+                )
+                if (t_px > 0 and x_px > 0)
+                else Decimal("0")
+            )
+            for lot in lots:
+                if rem_t_by_id[lot.id] == 0 and rem_x_by_id[lot.id] == 0:
+                    self.ledger.close_position(
+                        lot.id,
+                        thin_exit_px=t_px,
+                        xyz_exit_px=x_px,
+                        exit_edge_bps=close_edge,
+                        closed_ms=closed_ms_now,
+                        realized_pnl_usd=booked_pnl_by_id[lot.id],
+                        est_fee_usd=booked_fee_by_id[lot.id],
+                        close_reason=exit_dec.reason,
+                    )
+                    self.last_exit_attempt_ms.pop(lot.id, None)
+                    self.ledger.record_daily_trade(exit_day, closed=1)
+
+            # If a partial multi-lot bundle fill splits an asymmetric step or leaves a <=$2
+            # tolerated residual across surviving rows (without reconciliation lock), consolidate atomically.
+            surviving = [lot for lot in lots if rem_t_by_id[lot.id] > 0 or rem_x_by_id[lot.id] > 0]
+            if len(surviving) > 1 and self.ledger.reconciliation_lock() is None:
+                def _lot_violates_balance(rt_q: Decimal, rx_q: Decimal, px_ref: Decimal) -> bool:
+                    ex_t_l = rt_q - rx_q
+                    ex_x_l = rx_q - rt_q
+                    return (
+                        rt_q <= 0
+                        or rx_q <= 0
+                        or ex_t_l >= thin_step
+                        or ex_x_l >= xyz_step
+                        or (ex_t_l >= xyz_step and ex_t_l * px_ref >= Decimal("10.1"))
+                    )
+
+                any_unbal = any(
+                    _lot_violates_balance(
+                        rem_t_by_id[lot.id],
+                        rem_x_by_id[lot.id],
+                        max(lot.thin_entry_px, lot.xyz_entry_px),
+                    )
+                    for lot in surviving
+                )
+                if any_unbal:
+                    agg_t = sum((rem_t_by_id[lot.id] for lot in surviving), Decimal("0"))
+                    agg_x = sum((rem_x_by_id[lot.id] for lot in surviving), Decimal("0"))
+                    if agg_t > 0 and agg_x > 0:
+                        keep_lot = surviving[-1]
+                        w_thin_px = sum((rem_t_by_id[l.id] * l.thin_entry_px for l in surviving), Decimal("0")) / agg_t
+                        w_xyz_px = sum((rem_x_by_id[l.id] * l.xyz_entry_px for l in surviving), Decimal("0")) / agg_x
+                        w_edge = (
+                            sum(((rem_t_by_id[l.id] + rem_x_by_id[l.id]) * l.entry_edge_bps for l in surviving), Decimal("0"))
+                            / (agg_t + agg_x)
+                        )
+                        earliest_opened = min(l.opened_ms for l in surviving)
+                        absorb = [
+                            (l.id, booked_pnl_by_id[l.id], booked_fee_by_id[l.id])
+                            for l in surviving
+                            if l.id != keep_lot.id
+                        ]
+                        self.ledger.consolidate_open_positions(
+                            keep_lot.id,
+                            qty=min(agg_t, agg_x),
+                            thin_qty=agg_t,
+                            xyz_qty=agg_x,
+                            thin_entry_px=w_thin_px,
+                            xyz_entry_px=w_xyz_px,
+                            entry_edge_bps=w_edge,
+                            opened_ms=earliest_opened,
+                            absorb_closures=absorb,
+                            thin_exit_px=t_px,
+                            xyz_exit_px=x_px,
+                            exit_edge_bps=close_edge,
+                            closed_ms=closed_ms_now,
+                            close_reason=f"{exit_dec.reason}:consolidated",
+                        )
+                        for abs_id, _, _ in absorb:
+                            self.last_exit_attempt_ms.pop(abs_id, None)
+                        self.ledger.record_daily_trade(exit_day, closed=len(absorb))
+
+            if booked_pnl != 0:
+                self.ledger.record_pnl_event(exit_day, booked_pnl, ts_ms=closed_ms_now)
+            if booked_pnl < 0:
+                self._check_rolling_loss_halt(exit_day, closed_ms_now)
+
             rem_thin_final = max(Decimal("0"), orig_thin - t_qty)
             rem_xyz_final = max(Decimal("0"), orig_xyz - x_qty)
             if rem_thin_final == 0 and rem_xyz_final == 0:
-                close_edge = (
-                    (
-                        ((t_px - x_px) / x_px * Decimal("10000"))
-                        if pos.direction == "buy_thin"
-                        else ((x_px - t_px) / t_px * Decimal("10000"))
-                    )
-                    if (t_px > 0 and x_px > 0)
-                    else Decimal("0")
-                )
-                self.ledger.close_position(
-                    pos.id,
-                    thin_exit_px=t_px,
-                    xyz_exit_px=x_px,
-                    exit_edge_bps=close_edge,
-                    closed_ms=int(time.time() * 1000),
-                    realized_pnl_usd=booked_pnl,
-                    est_fee_usd=booked_fee,
-                    close_reason=exit_dec.reason,
-                )
-                self.last_exit_attempt_ms.pop(pos.id, None)
-                self.ledger.record_daily_trade(utc_day, closed=1)
+                lots_tag = f" lots={len(lots)}" if len(lots) > 1 else ""
                 self._log(
-                    f"[LIVE CLOSE_SERIAL] {pair_meta.pair} ({exit_dec.reason}) qty={t_qty}/{x_qty} "
+                    f"[LIVE CLOSE_SERIAL] {pair_meta.pair} ({exit_dec.reason}) qty={t_qty}/{x_qty}{lots_tag} "
                     f"sig={exit_dec.exec_close_bps:.2f}bp -> exec={close_edge:.2f}bp net_pnl=${booked_pnl:+.4f} ack={total_ack}ms"
                 )
             else:
@@ -2002,33 +2226,105 @@ class Hip3ArbRuntime:
             daily = self.ledger.get_or_init_daily(utc_day)
             if daily.halted or self.ledger.reconciliation_lock() is not None:
                 return
+            if self._check_rolling_loss_halt(utc_day, now_ms):
+                return
 
+            xyz_prev_1s = _select_xyz_mid_1s(self.xyz_mid_hist.get(pair_meta.xyz_coin), now_ms)
             open_pos = self.ledger.open_positions()
             pair_pos = [p for p in open_pos if p.pair == pair_meta.pair]
 
-            # 1. Evaluate exits on any open lot for this pair first
-            for pos in pair_pos:
-                last_ex = self.last_exit_attempt_ms.get(pos.id)
-                if last_ex is not None and (now_ms - last_ex) < 3000:
-                    continue
-                exit_dec, neg_since = evaluate_exit(
-                    pos=pos,
-                    thin_quote=tq,
-                    xyz_quote=xq,
-                    thin_ctx=tc,
-                    xyz_ctx=xc,
-                    now_ms=now_ms,
-                    plan=self.plan,
-                )
-                if neg_since != pos.neg_funding_since_ms:
-                    self.ledger.update_neg_funding_since(pos.id, neg_since)
-                if exit_dec.should_exit:
-                    await self.execute_exit(pair_meta, pos, exit_dec)
-                    return
+            # 1. Evaluate exits on any open lot for this pair first (bundling <$10.5 dust lots)
+            if pair_pos:
+                exit_evals: list[tuple[PositionRecord, ExitDecision]] = []
+                for pos in pair_pos:
+                    exit_dec, neg_since = evaluate_exit(
+                        pos=pos,
+                        thin_quote=tq,
+                        xyz_quote=xq,
+                        thin_ctx=tc,
+                        xyz_ctx=xc,
+                        now_ms=now_ms,
+                        plan=self.plan,
+                        xyz_prev_mid_1s=xyz_prev_1s,
+                    )
+                    if neg_since != pos.neg_funding_since_ms:
+                        self.ledger.update_neg_funding_since(pos.id, neg_since)
+                    exit_evals.append((pos, exit_dec))
+
+                def _exit_cd_ok(lot: PositionRecord) -> bool:
+                    last_ex = self.last_exit_attempt_ms.get(lot.id)
+                    return last_ex is None or (now_ms - last_ex) >= 3000
+
+                def _thin_ref_for(lot: PositionRecord) -> Decimal:
+                    return tq.ask_px if lot.direction == "sell_thin" else tq.bid_px
+
+                def _xyz_ref_for(lot: PositionRecord) -> Decimal:
+                    return xq.ask_px if lot.direction == "buy_thin" else xq.bid_px
+
+                def _lot_min_leg_usd(lot: PositionRecord) -> Decimal:
+                    t_ref = _thin_ref_for(lot)
+                    x_ref = _xyz_ref_for(lot)
+                    if t_ref <= 0 or x_ref <= 0:
+                        return MIN_EXIT_ORDER_USD
+                    return min(lot.thin_qty * t_ref, lot.xyz_qty * x_ref)
+
+                normal_evals = [(p, d) for p, d in exit_evals if _lot_min_leg_usd(p) >= MIN_EXIT_ORDER_USD]
+                dust_evals = [(p, d) for p, d in exit_evals if _lot_min_leg_usd(p) < MIN_EXIT_ORDER_USD]
+
+                for pos, exit_dec in normal_evals:
+                    if exit_dec.should_exit and _exit_cd_ok(pos):
+                        piggyback = [
+                            p
+                            for p, _ in dust_evals
+                            if p.direction == pos.direction
+                            and _exit_cd_ok(p)
+                            and (Decimal(now_ms - p.opened_ms) / Decimal("1000")) >= Decimal(self.plan.policy.min_hold_secs)
+                        ]
+                        await self.execute_exit(
+                            pair_meta,
+                            pos,
+                            exit_dec,
+                            extra_lots=piggyback,
+                            full_close=(len(pair_pos) == 1 + len(piggyback)),
+                        )
+                        return
+
+                ready_dust = [(p, d) for p, d in dust_evals if d.should_exit and _exit_cd_ok(p)]
+                if ready_dust:
+                    lead_pos, lead_dec = max(ready_dust, key=lambda item: item[1].slippage_scale)
+                    same_dir_ready = [p for p, _ in ready_dust if p.direction == lead_pos.direction]
+                    same_dir_ready_ids = {p.id for p in same_dir_ready}
+                    if not normal_evals:
+                        extra_mature_dust = [
+                            p
+                            for p, _ in dust_evals
+                            if p.id not in same_dir_ready_ids
+                            and p.direction == lead_pos.direction
+                            and _exit_cd_ok(p)
+                            and (Decimal(now_ms - p.opened_ms) / Decimal("1000")) >= Decimal(self.plan.policy.min_hold_secs)
+                        ]
+                        bundle_lots = same_dir_ready + extra_mature_dust
+                    else:
+                        bundle_lots = same_dir_ready
+                    t_ref_lead = _thin_ref_for(lead_pos)
+                    x_ref_lead = _xyz_ref_for(lead_pos)
+                    dust_thin_usd = sum((p.thin_qty * t_ref_lead for p in bundle_lots), Decimal("0"))
+                    dust_xyz_usd = sum((p.xyz_qty * x_ref_lead for p in bundle_lots), Decimal("0"))
+                    closes_entire_pair = (not normal_evals) and (len(bundle_lots) == len(pair_pos))
+                    if closes_entire_pair or (
+                        t_ref_lead > 0 and x_ref_lead > 0 and min(dust_thin_usd, dust_xyz_usd) >= MIN_EXIT_ORDER_USD
+                    ):
+                        other_dust = [p for p in bundle_lots if p.id != lead_pos.id]
+                        await self.execute_exit(
+                            pair_meta,
+                            lead_pos,
+                            lead_dec,
+                            extra_lots=other_dust,
+                            full_close=closes_entire_pair,
+                        )
+                        return
 
             # 2. Evaluate new entry
-            xyz_prev_1s = _select_xyz_mid_1s(self.xyz_mid_hist.get(pair_meta.xyz_coin), now_ms)
-
             dec = evaluate_entry(
                 pair_meta=pair_meta,
                 thin_quote=tq,
@@ -2344,18 +2640,21 @@ class Hip3ArbRuntime:
                 or self._exec_epoch != epoch_before
                 or any(l.locked() for l in self.pair_locks.values())
             )
+            check_now_ms = int(time.time() * 1000)
+            check_day = utc_day_from_ms(check_now_ms)
             if not busy_before and not busy_after:
+                self._check_rolling_loss_halt(check_day, check_now_ms)
                 db_sizes = self.ledger.expected_net_coin_sizes()
                 errs = reconcile_positions(exch_sizes, db_sizes, self.sz_decimals_by_coin, open_orders)
                 if errs:
                     halt_msg = "reconcile_mismatch:" + ";".join(errs)
-                    self.ledger.set_halted(utc_day, halt_msg)
+                    self.ledger.set_halted(check_day, halt_msg)
                     self.ledger.set_reconciliation_lock(halt_msg)
                     self._log(f"[HALT] reconcile mismatch: {errs}")
                 rec_tag = ""
             else:
                 rec_tag = " rec=skipped_in_flight"
-            daily = self.ledger.get_or_init_daily(utc_day)
+            daily = self.ledger.get_or_init_daily(check_day)
             self._log(
                 f"[heartbeat] bbo={self.md_bbo_count} open={open_cnt} exch_coins={len(exch_sizes)} "
                 f"eq=${total_eq:.2f} daily_pnl=${daily.realized_pnl_usd:+.4f} ws_pongs={pong_cnt} halted={daily.halted}{rec_tag}"

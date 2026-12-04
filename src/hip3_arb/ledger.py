@@ -158,6 +158,14 @@ class Hip3ArbLedger:
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS pnl_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts_ms INTEGER NOT NULL,
+                    utc_day TEXT NOT NULL,
+                    pnl_usd TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_pnl_events_ts ON pnl_events(ts_ms);
                 """
             )
 
@@ -352,6 +360,66 @@ class Hip3ArbLedger:
         with self._conn:
             self._conn.execute("DELETE FROM positions WHERE id=? AND status='OPEN'", (int(pos_id),))
 
+    def consolidate_open_positions(
+        self,
+        keep_id: int,
+        *,
+        qty: Decimal,
+        thin_qty: Decimal,
+        xyz_qty: Decimal,
+        thin_entry_px: Decimal,
+        xyz_entry_px: Decimal,
+        entry_edge_bps: Decimal,
+        opened_ms: int,
+        absorb_closures: list[tuple[int, Decimal, Decimal]],
+        thin_exit_px: Decimal,
+        xyz_exit_px: Decimal,
+        exit_edge_bps: Decimal,
+        closed_ms: int,
+        close_reason: str,
+    ) -> PositionRecord:
+        assert self._conn is not None and not self.readonly
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE positions
+                SET qty=?, thin_qty=?, xyz_qty=?, thin_entry_px=?, xyz_entry_px=?, entry_edge_bps=?, opened_ms=?
+                WHERE id=? AND status='OPEN'
+                """,
+                (
+                    str(qty),
+                    str(thin_qty),
+                    str(xyz_qty),
+                    str(thin_entry_px),
+                    str(xyz_entry_px),
+                    str(entry_edge_bps),
+                    int(opened_ms),
+                    int(keep_id),
+                ),
+            )
+            for abs_id, real_pnl, est_fee in absorb_closures:
+                self._conn.execute(
+                    """
+                    UPDATE positions
+                    SET thin_exit_px=?, xyz_exit_px=?, exit_edge_bps=?, closed_ms=?,
+                        realized_pnl_usd=?, est_fee_usd=?, status='CLOSED', close_reason=?
+                    WHERE id=? AND status='OPEN'
+                    """,
+                    (
+                        str(thin_exit_px),
+                        str(xyz_exit_px),
+                        str(exit_edge_bps),
+                        int(closed_ms),
+                        str(real_pnl),
+                        str(est_fee),
+                        close_reason,
+                        int(abs_id),
+                    ),
+                )
+            row = self._conn.execute("SELECT * FROM positions WHERE id=?", (int(keep_id),)).fetchone()
+        assert row is not None
+        return self._row_to_pos(row)
+
     def partial_reduce_position(
         self,
         pos_id: int,
@@ -521,11 +589,14 @@ class Hip3ArbLedger:
         closed: int = 0,
         pnl_usd: Decimal = Decimal("0"),
         fee_usd: Decimal = Decimal("0"),
+        ts_ms: int | None = None,
+        record_rolling: bool = True,
     ) -> DailyStateRecord:
         assert self._conn is not None and not self.readonly
         cur = self.get_or_init_daily(utc_day)
         new_pnl = cur.realized_pnl_usd + pnl_usd
         new_fee = cur.est_fees_usd + fee_usd
+        event_ts = int(ts_ms if ts_ms is not None else time.time() * 1000)
         with self._conn:
             self._conn.execute(
                 """
@@ -536,7 +607,31 @@ class Hip3ArbLedger:
                 """,
                 (str(new_pnl), str(new_fee), int(opened), int(closed), utc_day),
             )
+            if record_rolling and pnl_usd != 0:
+                self._conn.execute(
+                    "INSERT INTO pnl_events (ts_ms, utc_day, pnl_usd) VALUES (?, ?, ?)",
+                    (event_ts, utc_day, str(pnl_usd)),
+                )
         return self.get_or_init_daily(utc_day)
+
+    def record_pnl_event(self, utc_day: str, pnl_usd: Decimal, *, ts_ms: int | None = None) -> None:
+        assert self._conn is not None and not self.readonly
+        if pnl_usd == 0:
+            return
+        event_ts = int(ts_ms if ts_ms is not None else time.time() * 1000)
+        with self._conn:
+            self._conn.execute(
+                "INSERT INTO pnl_events (ts_ms, utc_day, pnl_usd) VALUES (?, ?, ?)",
+                (event_ts, utc_day, str(pnl_usd)),
+            )
+
+    def rolling_realized_pnl(self, since_ms: int) -> Decimal:
+        assert self._conn is not None
+        rows = self._conn.execute(
+            "SELECT pnl_usd FROM pnl_events WHERE ts_ms >= ?",
+            (int(since_ms),),
+        ).fetchall()
+        return sum((Decimal(r["pnl_usd"]) for r in rows), Decimal("0"))
 
     def set_consecutive_unhedged(self, utc_day: str, count: int) -> None:
         assert self._conn is not None and not self.readonly
