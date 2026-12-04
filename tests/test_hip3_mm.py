@@ -20,6 +20,7 @@ from src.hip3_mm.config import Hip3MmConfigError, load_hip3_mm_plan
 from src.hip3_mm.engine import (
     Hip3MmRuntime,
     _capped_ioc_px,
+    _order_fills_by_position_chain,
     apply_fill_to_inventory,
     discover_coins,
     verify_signer_controls_account,
@@ -1769,6 +1770,320 @@ def test_round2_ioc_slippage_inward_rounding(tmp_path: Path) -> None:
         rt.inventory["io:SNDK"] = CoinInventory(szi=Decimal("1.0"), entry_px=Decimal("125.0"), opened_ms=1000)
         await rt._emergency_flatten_coin_live("io:SNDK", "coin_stop_loss", int(time.time() * 1000))
         assert exec_cli.sent_orders[0][0]["p"] == "97.39"
+
+    asyncio.run(_run())
+    ledger.close()
+
+
+# ---------------------------------------------------------------------------
+# Round 3 regression tests (Codex Round 3 P1 findings #1-#7)
+# ---------------------------------------------------------------------------
+
+
+def test_round3_ambiguous_cancel_reserves_and_suppresses_until_confirmed(tmp_path: Path) -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-live.toml")
+    ledger = Hip3MmLedger(tmp_path / "r3_amb.sqlite3", tmp_path / "logs")
+    info = _StubInfo(abstraction="disabled", io_av="600.0")
+    exec_cli = _StubExec()
+    rt = Hip3MmRuntime(plan=plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=exec_cli, execute_live=True)
+
+    async def _run() -> None:
+        await rt.preflight(live_mode=True)
+        now_ms = int(time.time() * 1000)
+        rt._last_growth_mode_ok_ms = now_ms
+        rt.quotes["io:ANTH"] = BboQuote("io:ANTH", now_ms, now_ms, Decimal("2000.0"), Decimal("1"), Decimal("2000.2"), Decimal("1"))
+        rt.quotes["io:OAI"] = BboQuote("io:OAI", now_ms, now_ms, Decimal("1000.0"), Decimal("1"), Decimal("1000.2"), Decimal("1"))
+
+        cloid_old = rt._alloc_cloid("io:ANTH", "bid_open", now_ms)
+        rt._remember_oid(9301, "io:ANTH", "bid_open", order_meta=(True, Decimal("0.200"), Decimal("1995.0")))
+        rt.resting_orders["io:ANTH"]["bid_open"] = RestingOrder(
+            "bid_open", 9301, cloid_old, True, Decimal("1995.0"), Decimal("0.200"), False, now_ms - 5000
+        )
+
+        # Simulate stale resting order price needing replace, while cancel returns HL ambiguous error!
+        plan_old = rt._build_coin_plan("io:ANTH", now_ms)
+        assert "bid_open" in plan_old.desired_slots
+
+        async def _ambig_cancel(cancels: list[tuple[int, int]]) -> CancelBatchOutcome:
+            exec_cli.sent_cancels.append(cancels)
+            sts = tuple(
+                CancelItemStatus(False, "error", "Order was never placed, already canceled, or filled.")
+                for _ in cancels
+            )
+            return CancelBatchOutcome(False, "ok", 2.0, sts, tuple(s.error or "" for s in sts))
+
+        exec_cli.cancel_orders = _ambig_cancel  # type: ignore[method-assign]
+        sent_before = len(exec_cli.sent_orders)
+        await rt._sync_coin_live("io:ANTH", plan_old, now_ms)
+
+        # Resting slot popped, reserve held, ZERO replacement order placed, and OAI sees $399 reserved!
+        assert "bid_open" not in rt.resting_orders["io:ANTH"]
+        assert 9301 in rt._ambiguous_cancel_reserves["io:ANTH"]
+        assert len(exec_cli.sent_orders) == sent_before
+        assert rt._portfolio_gross_for_coin("io:OAI") == Decimal("399.000")
+
+        # Subsequent plan while unresolved still suppresses opens
+        p_sup = rt._build_coin_plan("io:ANTH", now_ms + 500)
+        assert p_sup.suppress_open_reason == "ambiguous_cancel_pending"
+        assert "bid_open" not in p_sup.desired_slots and "ask_open" not in p_sup.desired_slots
+
+        # WS orderUpdates confirms canceled -> reserve clears and opens resume cleanly
+        dirty = rt._process_order_updates([{
+            "order": {"coin": "io:ANTH", "oid": 9301, "cloid": cloid_old, "sz": "0.200"},
+            "status": "canceled",
+        }])
+        assert dirty == ["io:ANTH"]
+        assert not rt._ambiguous_cancel_reserves.get("io:ANTH")
+
+        # Also check idle reconcile clears ambiguous cancel absent from exchange open_orders
+        rt._ambiguous_cancel_reserves["io:ANTH"][9302] = ("bid_open", True, Decimal("0.1"), Decimal("1995.0"), None)
+        await rt._run_periodic_reconcile()
+        assert not rt._ambiguous_cancel_reserves.get("io:ANTH")
+
+    asyncio.run(_run())
+    ledger.close()
+
+
+def test_round3_partial_fill_before_ack_keeps_unfilled_pending_gross(tmp_path: Path) -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-live.toml")
+    ledger = Hip3MmLedger(tmp_path / "r3_pf.sqlite3", tmp_path / "logs")
+    info = _StubInfo(abstraction="disabled", io_av="600.0")
+    exec_cli = _StubExec()
+    rt = Hip3MmRuntime(plan=plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=exec_cli, execute_live=True)
+
+    async def _run() -> None:
+        await rt.preflight(live_mode=True)
+        now_ms = int(time.time() * 1000)
+        rt.quotes["io:SNDK"] = BboQuote("io:SNDK", now_ms, now_ms, Decimal("100.0"), Decimal("1"), Decimal("100.0"), Decimal("1"))
+        cloid_s = rt._alloc_cloid("io:SNDK", "bid_open", now_ms)
+        rt._cloid_meta[cloid_s.lower()] = (True, Decimal("2.5"), Decimal("100.0"))
+        rt.pending_slots["io:SNDK"]["bid_open"] = (cloid_s, now_ms, Decimal("250.0"), True)
+
+        # Partial fill of 0.5 ($50) arrives on orderUpdates ("open", rem sz=2.0 -> $200 remaining)
+        rt._process_order_updates([{
+            "order": {"coin": "io:SNDK", "oid": 9401, "cloid": cloid_s, "sz": "2.0"},
+            "status": "open",
+        }])
+        assert rt._pending_fill_delta_szi("io:SNDK") == Decimal("0.5")
+        # Gross seen by io:ANTH MUST be $50 filled + $200 remaining unfilled = $250 (NOT $50!)
+        assert rt._portfolio_gross_for_coin("io:ANTH") == Decimal("250.00")
+
+    asyncio.run(_run())
+    ledger.close()
+
+
+def test_round3_delayed_unwind_absorbed_when_start_position_reflects_it(tmp_path: Path) -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-live.toml")
+    ledger = Hip3MmLedger(tmp_path / "r3_abs.sqlite3", tmp_path / "logs")
+    info = _StubInfo(abstraction="disabled", io_av="600.0")
+    exec_cli = _StubExec()
+    rt = Hip3MmRuntime(plan=plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=exec_cli, execute_live=True)
+
+    async def _run() -> None:
+        await rt.preflight(live_mode=True)
+        t0 = int(time.time() * 1000)
+        rt.quotes["io:ANTH"] = BboQuote("io:ANTH", t0, t0, Decimal("2000.0"), Decimal("1"), Decimal("2000.0"), Decimal("1"))
+        rt.inventory["io:ANTH"] = CoinInventory(szi=Decimal("8.25"), entry_px=Decimal("2000.0"), opened_ms=t0 - 10_000)
+
+        # Unwind order oid=9501 (-2.5) gets orderUpdates "filled" before userFills
+        cloid_u = rt._alloc_cloid("io:ANTH", "unwind_ro", t0)
+        rt._remember_oid(9501, "io:ANTH", "unwind_ro", order_meta=(False, Decimal("2.5"), Decimal("2000.0")))
+        rt.resting_orders["io:ANTH"]["unwind_ro"] = RestingOrder(
+            "unwind_ro", 9501, cloid_u, False, Decimal("2000.0"), Decimal("2.5"), True, t0
+        )
+        rt._process_order_updates([{
+            "order": {"coin": "io:ANTH", "oid": 9501, "cloid": cloid_u, "sz": "0"},
+            "status": "filled",
+        }])
+        assert rt.inventory["io:ANTH"].szi + rt._pending_fill_delta_szi("io:ANTH") == Decimal("5.75")
+
+        # Later trade oid=9502 arrives via userFills at t0+100 with startPosition="5.75" (already net of unwind 9501!)
+        rt._process_live_fill({
+            "coin": "io:ANTH", "px": "2000.0", "sz": "0.25", "side": "A",
+            "time": t0 + 100, "startPosition": "5.75", "dir": "Close Long",
+            "closedPnl": "0.0", "fee": "0.0", "tid": 95020, "oid": 9502,
+        })
+        assert rt.inventory["io:ANTH"].szi == Decimal("5.50")
+        # Absorbed unwind reserve 9501 MUST be cleared so effective matches 5.50 (NOT 3.00!)
+        assert rt._pending_fill_delta_szi("io:ANTH") == Decimal("0")
+
+        # Delayed userFills for absorbed 9501 even at identical timestamp t0+100 must NOT roll inventory back to 5.75!
+        rt._process_live_fill({
+            "coin": "io:ANTH", "px": "2000.0", "sz": "2.5", "side": "A",
+            "time": t0 + 100, "startPosition": "8.25", "dir": "Close Long",
+            "closedPnl": "0.0", "fee": "0.0", "tid": 95010, "oid": 9501,
+        })
+        assert rt.inventory["io:ANTH"].szi == Decimal("5.50")
+
+    asyncio.run(_run())
+    ledger.close()
+
+
+def test_round3_reconcile_preserves_new_pending_slots_during_orphan_cancel(tmp_path: Path) -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-live.toml")
+    ledger = Hip3MmLedger(tmp_path / "r3_pend.sqlite3", tmp_path / "logs")
+    orphan_cloid = make_cloid("io:OAI", "bid_open", 11)
+    info = _StubInfo(
+        abstraction="disabled",
+        io_av="600.0",
+        open_orders=[{"coin": "io:OAI", "oid": 8801, "cloid": orphan_cloid}],
+    )
+    exec_cli = _StubExec()
+    rt = Hip3MmRuntime(plan=plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=exec_cli, execute_live=True)
+
+    async def _run() -> None:
+        await rt.preflight(live_mode=True, allow_positions=True)
+        new_cloid = make_cloid("io:ANTH", "bid_open", 99)
+        orig_cancel = exec_cli.cancel_orders
+
+        async def _cancel_while_other_coin_sends(cancels: list[tuple[int, int]]) -> CancelBatchOutcome:
+            out = await orig_cancel(cancels)
+            rt._exec_epoch += 1
+            rt.pending_slots["io:ANTH"]["bid_open"] = (new_cloid, int(time.time() * 1000), Decimal("400.0"), True)
+            return out
+
+        exec_cli.cancel_orders = _cancel_while_other_coin_sends  # type: ignore[method-assign]
+        await rt._run_periodic_reconcile()
+        # Post-snapshot placement on io:ANTH must NOT be wiped by reconcile!
+        assert rt.pending_slots["io:ANTH"]["bid_open"][0] == new_cloid
+
+    asyncio.run(_run())
+    ledger.close()
+
+
+def test_round3_same_timestamp_fills_ordered_by_position_chain(tmp_path: Path) -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-live.toml")
+    ledger = Hip3MmLedger(tmp_path / "r3_chain.sqlite3", tmp_path / "logs")
+    info = _StubInfo(abstraction="disabled", io_av="600.0")
+    exec_cli = _StubExec()
+    rt = Hip3MmRuntime(plan=plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=exec_cli, execute_live=True)
+
+    async def _run() -> None:
+        await rt.preflight(live_mode=True)
+        t0 = rt._session_start_ms + 1000
+        # Put 2nd partial fill FIRST with lexicographically smaller hex/hash tid!
+        f_second = {
+            "coin": "io:ANTH", "px": "2000.0", "sz": "1.0", "side": "B",
+            "time": t0, "startPosition": "3.0", "dir": "Open Long",
+            "closedPnl": "0.0", "fee": "0.0", "tid": "0x0001", "oid": 9601,
+        }
+        f_first = {
+            "coin": "io:ANTH", "px": "2000.0", "sz": "3.0", "side": "B",
+            "time": t0, "startPosition": "0.0", "dir": "Open Long",
+            "closedPnl": "0.0", "fee": "0.0", "tid": "0xffff", "oid": 9601,
+        }
+        chained = _order_fills_by_position_chain([f_second, f_first])
+        assert chained == [f_first, f_second]
+
+        info.fills = [f_second, f_first]
+        await rt._sync_live_fills(t0)
+        assert rt.inventory["io:ANTH"].szi == Decimal("4.0")
+
+    asyncio.run(_run())
+    ledger.close()
+
+
+def test_round3_flatten_persists_cursor_before_exec_and_fails_on_backfill_error(tmp_path: Path) -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-live.toml")
+    db = tmp_path / "r3_flat_fail.sqlite3"
+    logs = tmp_path / "logs"
+
+    info = _StubInfo(
+        abstraction="disabled",
+        io_av="500.0",
+        positions=[{"position": {"coin": "io:ANTH", "szi": "0.1", "entryPx": "2000.0", "unrealizedPnl": "-24.0"}}],
+    )
+    info.l2_books["io:ANTH"] = ("1760.0", "1760.5")
+    exec_cli = _StubExec()
+    orig_send = exec_cli.send_orders
+
+    async def _send_close(wires: list[dict[str, Any]]) -> OrderBatchOutcome:
+        out = await orig_send(wires)
+        info.positions.clear()
+        return out
+
+    def _failing_fills(user: str, start_time: int) -> list[dict[str, Any]]:
+        raise TimeoutError("history endpoint unavailable")
+
+    exec_cli.send_orders = _send_close  # type: ignore[method-assign]
+    info.user_fills_by_time = _failing_fills  # type: ignore[method-assign]
+
+    l1 = Hip3MmLedger(db, logs)
+    rt1 = Hip3MmRuntime(plan=plan, info_client=info, ledger=l1, account_address="0xabc", exec_client=exec_cli, execute_live=True)
+    rc1 = asyncio.run(rt1.flatten_all(max_attempts=1, retry_delay_s=0.0))
+    # Must return rc=1 (accounting incomplete) AND already have persisted recovery cursor!
+    assert rc1 == 1
+    saved_cur = l1.get_meta_int("last_live_fill_sync_ms")
+    assert saved_cur is not None
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    assert l1.get_or_init_daily(today).halted is False
+    l1.close()
+
+    # Restart 1 minute later when exchange is flat and history recovers -> recovers the $24 loss & halts day!
+    info2 = _StubInfo(abstraction="disabled", io_av="476.0")
+    info2.fills = [{
+        "coin": "io:ANTH", "px": "1760.0", "sz": "0.1", "side": "A",
+        "time": int(time.time() * 1000) - 30_000, "startPosition": "0.1", "dir": "Close Long",
+        "closedPnl": "-24.0", "fee": "0.0", "tid": 9701, "oid": 9701, "crossed": True,
+    }]
+    l2 = Hip3MmLedger(db, logs)
+    rt2 = Hip3MmRuntime(plan=plan, info_client=info2, ledger=l2, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+    assert rt2._last_rest_fill_sync_ms == saved_cur
+    assert asyncio.run(rt2.flatten_all(max_attempts=1, retry_delay_s=0.0)) == 0
+    assert l2.get_or_init_daily(today).halted is True
+    l2.close()
+
+
+def test_round3_md_disconnect_blocks_in_flight_reopen_until_fresh_bbo(tmp_path: Path) -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-live.toml")
+    ledger = Hip3MmLedger(tmp_path / "r3_md.sqlite3", tmp_path / "logs")
+    info = _StubInfo(abstraction="disabled", io_av="600.0")
+    exec_cli = _StubExec()
+    rt = Hip3MmRuntime(plan=plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=exec_cli, execute_live=True)
+
+    async def _run() -> None:
+        await rt.preflight(live_mode=True)
+        now_ms = int(time.time() * 1000)
+        rt._last_growth_mode_ok_ms = now_ms
+        rt.quotes["io:ANTH"] = BboQuote("io:ANTH", now_ms, now_ms, Decimal("2000.0"), Decimal("1"), Decimal("2000.2"), Decimal("1"))
+        rt.resting_orders["io:ANTH"]["bid_open"] = RestingOrder(
+            "bid_open", 9801, make_cloid("io:ANTH", "bid_open", 1), True, Decimal("1985.0"), Decimal("0.20"), False, now_ms - 5000
+        )
+
+        orig_cancel = exec_cli.cancel_orders
+        cancel_entered = asyncio.Event()
+        release_cancel = asyncio.Event()
+
+        async def _slow_cancel(cancels: list[tuple[int, int]]) -> CancelBatchOutcome:
+            if any(oid == 9801 for _, oid in cancels):
+                cancel_entered.set()
+                await release_cancel.wait()
+            return await orig_cancel(cancels)
+
+        exec_cli.cancel_orders = _slow_cancel  # type: ignore[method-assign]
+        t_upd = asyncio.create_task(rt._on_coin_update("io:ANTH"))
+        rt.in_flight_tasks.add(t_upd)
+        await cancel_entered.wait()
+
+        # Disconnect occurs while t_upd is awaiting cancel_orders!
+        sub_coins = ["io:ANTH", "io:OAI", "io:SNDK", "xyz:SNDK"]
+        t_disc = asyncio.create_task(rt._handle_md_disconnect(sub_coins))
+        await asyncio.sleep(0.05)
+        release_cancel.set()
+        await asyncio.gather(t_upd, t_disc)
+
+        # Must NOT have reopened bid_open/ask_open from cached BBO!
+        assert rt.resting_orders["io:ANTH"] == {}
+        assert exec_cli.sent_orders == []
+
+        # Cached BBO remains blocked until fresh BBO clears coin from _md_blocked_coins
+        blocked_plan = rt._build_coin_plan("io:ANTH", int(time.time() * 1000))
+        assert blocked_plan.suppress_open_reason == "md_disconnected"
+        assert blocked_plan.desired_slots == {}
+
+        rt._md_blocked_coins.discard("io:ANTH")
+        resumed_plan = rt._build_coin_plan("io:ANTH", int(time.time() * 1000))
+        assert "bid_open" in resumed_plan.desired_slots
 
     asyncio.run(_run())
     ledger.close()

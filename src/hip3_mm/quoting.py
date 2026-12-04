@@ -439,6 +439,8 @@ def evaluate_coin_quotes(
     growth_mode_lost_ms: int | None,
     growth_mode_stale: bool = False,
     pending_fill_delta_szi: Decimal = Decimal("0"),
+    md_unavailable: bool = False,
+    ambiguous_cancel_pending: bool = False,
     blackout_windows: Sequence[BlackoutWindow],
     limits: ClampedMmLimits,
     policy: Hip3MmPolicy,
@@ -522,6 +524,10 @@ def evaluate_coin_quotes(
         suppress_reason = "growth_mode_disabled"
     elif limits.require_growth_mode and growth_mode_stale:
         suppress_reason = "growth_mode_unconfirmed"
+    elif md_unavailable:
+        suppress_reason = "md_disconnected"
+    elif ambiguous_cancel_pending:
+        suppress_reason = "ambiguous_cancel_pending"
     elif session_phase != "active":
         suppress_reason = f"session_{session_phase}"
     elif coin_cooldown_until_ms is not None and now_ms < coin_cooldown_until_ms:
