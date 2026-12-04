@@ -309,6 +309,44 @@ class Hip3ArbLedger:
         assert row is not None
         return self._row_to_pos(row)
 
+    def update_open_position_legs(
+        self,
+        pos_id: int,
+        *,
+        qty: Decimal,
+        thin_qty: Decimal,
+        xyz_qty: Decimal,
+        thin_entry_px: Decimal,
+        xyz_entry_px: Decimal,
+        entry_edge_bps: Decimal,
+    ) -> PositionRecord:
+        assert self._conn is not None and not self.readonly
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE positions
+                SET qty=?, thin_qty=?, xyz_qty=?, thin_entry_px=?, xyz_entry_px=?, entry_edge_bps=?
+                WHERE id=? AND status='OPEN'
+                """,
+                (
+                    str(qty),
+                    str(thin_qty),
+                    str(xyz_qty),
+                    str(thin_entry_px),
+                    str(xyz_entry_px),
+                    str(entry_edge_bps),
+                    int(pos_id),
+                ),
+            )
+            row = self._conn.execute("SELECT * FROM positions WHERE id=?", (int(pos_id),)).fetchone()
+        assert row is not None
+        return self._row_to_pos(row)
+
+    def delete_open_position(self, pos_id: int) -> None:
+        assert self._conn is not None and not self.readonly
+        with self._conn:
+            self._conn.execute("DELETE FROM positions WHERE id=? AND status='OPEN'", (int(pos_id),))
+
     def partial_reduce_position(
         self,
         pos_id: int,
@@ -331,17 +369,37 @@ class Hip3ArbLedger:
         assert updated is not None
         return self._row_to_pos(updated)
 
-    def mark_all_open_flattened(self, reason: str, closed_ms: int) -> int:
+    def mark_all_open_flattened(
+        self,
+        reason: str,
+        closed_ms: int,
+        *,
+        only_pairs: set[str] | None = None,
+    ) -> int:
         assert self._conn is not None and not self.readonly
+        if only_pairs is not None and not only_pairs:
+            return 0
         with self._conn:
-            cur = self._conn.execute(
-                """
-                UPDATE positions
-                SET status='CLOSED', close_reason=?, closed_ms=?
-                WHERE status='OPEN'
-                """,
-                (reason, int(closed_ms)),
-            )
+            if only_pairs is None:
+                cur = self._conn.execute(
+                    """
+                    UPDATE positions
+                    SET status='CLOSED', close_reason=?, closed_ms=?
+                    WHERE status='OPEN'
+                    """,
+                    (reason, int(closed_ms)),
+                )
+            else:
+                sorted_pairs = sorted(only_pairs)
+                placeholders = ",".join("?" for _ in sorted_pairs)
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE positions
+                    SET status='CLOSED', close_reason=?, closed_ms=?
+                    WHERE status='OPEN' AND pair IN ({placeholders})
+                    """,
+                    (reason, int(closed_ms), *sorted_pairs),
+                )
         return int(cur.rowcount)
 
     def record_execution(

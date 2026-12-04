@@ -261,86 +261,121 @@ def load_hip3_arb_plan(config_path: Path) -> Hip3ArbPlan:
         clamped_ov = min(exact_decimal(v, f"pair_clip_overrides_usd.{pk}", positive=True), limits.clip_notional_usd)
         overrides.append((pk, clamped_ov))
 
-    max_l1_fraction = exact_decimal(pol["max_l1_fraction"], "policy.max_l1_fraction", positive=True)
-    if max_l1_fraction > Decimal("1"):
-        raise Hip3ArbConfigError(f"policy.max_l1_fraction must be <= 1, got {max_l1_fraction}")
+    try:
+        max_l1_fraction = exact_decimal(pol["max_l1_fraction"], "policy.max_l1_fraction", positive=True)
+        if max_l1_fraction > Decimal("1"):
+            raise Hip3ArbConfigError(f"policy.max_l1_fraction must be <= 1, got {max_l1_fraction}")
 
-    cooldown = pol["pair_cooldown_secs"]
-    if type(cooldown) is not int or cooldown < 0:
-        raise Hip3ArbConfigError(f"policy.pair_cooldown_secs must be non-negative int, got {cooldown!r}")
+        cooldown = pol["pair_cooldown_secs"]
+        if type(cooldown) is not int or cooldown < 0:
+            raise Hip3ArbConfigError(f"policy.pair_cooldown_secs must be non-negative int, got {cooldown!r}")
 
-    min_hold_secs = pol["min_hold_secs"]
-    if type(min_hold_secs) is not int or min_hold_secs < 0:
-        raise Hip3ArbConfigError(f"policy.min_hold_secs must be non-negative int, got {min_hold_secs!r}")
+        min_hold_secs = pol.get("min_hold_secs", 0)
+        if type(min_hold_secs) is not int or min_hold_secs < 0:
+            raise Hip3ArbConfigError(f"policy.min_hold_secs must be non-negative int, got {min_hold_secs!r}")
 
-    policy_obj = Hip3ArbPolicy(
-        offhours_entry_edge_bps=max(
-            exact_decimal(pol["offhours_entry_edge_bps"], "policy.offhours_entry_edge_bps", positive=True),
-            HARD_MIN_ENTRY_EDGE_BPS,
-        ),
-        weekend_entry_edge_bps=max(
-            exact_decimal(pol["weekend_entry_edge_bps"], "policy.weekend_entry_edge_bps", positive=True),
-            HARD_MIN_ENTRY_EDGE_BPS,
-        ),
-        io_min_entry_edge_bps=max(
-            exact_decimal(pol["io_min_entry_edge_bps"], "policy.io_min_entry_edge_bps", positive=True),
-            HARD_MIN_ENTRY_EDGE_BPS,
-        ),
-        bulk_entry_edge_bps=max(
-            exact_decimal(pol["bulk_entry_edge_bps"], "policy.bulk_entry_edge_bps", positive=True),
-            HARD_MIN_ENTRY_EDGE_BPS,
-        ),
-        lead_lag_boost_bps=exact_decimal(pol["lead_lag_boost_bps"], "policy.lead_lag_boost_bps", nonnegative=True),
-        lead_lag_xyz_1s_bps=exact_decimal(pol["lead_lag_xyz_1s_bps"], "policy.lead_lag_xyz_1s_bps", positive=True),
-        adverse_xyz_1s_block_bps=exact_decimal(
-            pol["adverse_xyz_1s_block_bps"], "policy.adverse_xyz_1s_block_bps", positive=True
-        ),
-        close_cost_bps=exact_decimal(pol["close_cost_bps"], "policy.close_cost_bps", nonnegative=True),
-        min_hold_secs=min_hold_secs,
-        fast_profit_exit_bps=exact_decimal(pol["fast_profit_exit_bps"], "policy.fast_profit_exit_bps", nonnegative=True),
-        neg_funding_exit_hold_h=exact_decimal(pol["neg_funding_exit_hold_h"], "policy.neg_funding_exit_hold_h", positive=True),
-        neg_funding_exit_persist_h=exact_decimal(pol["neg_funding_exit_persist_h"], "policy.neg_funding_exit_persist_h", positive=True),
-        neg_funding_exit_close_cost_bps=exact_decimal(pol["neg_funding_exit_close_cost_bps"], "policy.neg_funding_exit_close_cost_bps", nonnegative=True),
-        max_hold_exit_close_cost_bps=exact_decimal(pol["max_hold_exit_close_cost_bps"], "policy.max_hold_exit_close_cost_bps", nonnegative=True),
-        serial_thin_entry_slippage_bps=min(
-            exact_decimal(pol["serial_thin_entry_slippage_bps"], "policy.serial_thin_entry_slippage_bps", positive=True),
-            HARD_MAX_THIN_SLIPPAGE_BPS,
-        ),
-        serial_thin_exit_slippage_bps=min(
-            exact_decimal(pol["serial_thin_exit_slippage_bps"], "policy.serial_thin_exit_slippage_bps", positive=True),
-            HARD_MAX_THIN_SLIPPAGE_BPS,
-        ),
-        serial_xyz_hedge_slippage_bps=min(
-            exact_decimal(pol["serial_xyz_hedge_slippage_bps"], "policy.serial_xyz_hedge_slippage_bps", positive=True),
-            HARD_MAX_XYZ_SLIPPAGE_BPS,
-        ),
-        recover_min_edge_bps=exact_decimal(pol["recover_min_edge_bps"], "policy.recover_min_edge_bps"),
-        max_l1_fraction=max_l1_fraction,
-        pair_cooldown_secs=cooldown,
-        taker_fee_bps_per_leg=exact_decimal(pol["taker_fee_bps_per_leg"], "policy.taker_fee_bps_per_leg", nonnegative=True),
-    )
+        policy_obj = Hip3ArbPolicy(
+            offhours_entry_edge_bps=max(
+                exact_decimal(pol["offhours_entry_edge_bps"], "policy.offhours_entry_edge_bps", positive=True),
+                HARD_MIN_ENTRY_EDGE_BPS,
+            ),
+            weekend_entry_edge_bps=max(
+                exact_decimal(pol["weekend_entry_edge_bps"], "policy.weekend_entry_edge_bps", positive=True),
+                HARD_MIN_ENTRY_EDGE_BPS,
+            ),
+            io_min_entry_edge_bps=max(
+                exact_decimal(pol["io_min_entry_edge_bps"], "policy.io_min_entry_edge_bps", positive=True),
+                HARD_MIN_ENTRY_EDGE_BPS,
+            ),
+            bulk_entry_edge_bps=max(
+                exact_decimal(
+                    pol.get("bulk_entry_edge_bps", pol["min_entry_edge_bps"]),
+                    "policy.bulk_entry_edge_bps",
+                    positive=True,
+                ),
+                HARD_MIN_ENTRY_EDGE_BPS,
+            ),
+            lead_lag_boost_bps=exact_decimal(pol["lead_lag_boost_bps"], "policy.lead_lag_boost_bps", nonnegative=True),
+            lead_lag_xyz_1s_bps=exact_decimal(pol["lead_lag_xyz_1s_bps"], "policy.lead_lag_xyz_1s_bps", positive=True),
+            adverse_xyz_1s_block_bps=exact_decimal(
+                pol.get("adverse_xyz_1s_block_bps", "4.0"),
+                "policy.adverse_xyz_1s_block_bps",
+                positive=True,
+            ),
+            close_cost_bps=exact_decimal(pol["close_cost_bps"], "policy.close_cost_bps", nonnegative=True),
+            min_hold_secs=min_hold_secs,
+            fast_profit_exit_bps=exact_decimal(
+                pol.get("fast_profit_exit_bps", "2.0"),
+                "policy.fast_profit_exit_bps",
+                nonnegative=True,
+            ),
+            neg_funding_exit_hold_h=exact_decimal(
+                pol["neg_funding_exit_hold_h"], "policy.neg_funding_exit_hold_h", positive=True
+            ),
+            neg_funding_exit_persist_h=exact_decimal(
+                pol["neg_funding_exit_persist_h"], "policy.neg_funding_exit_persist_h", positive=True
+            ),
+            neg_funding_exit_close_cost_bps=exact_decimal(
+                pol["neg_funding_exit_close_cost_bps"], "policy.neg_funding_exit_close_cost_bps", nonnegative=True
+            ),
+            max_hold_exit_close_cost_bps=exact_decimal(
+                pol["max_hold_exit_close_cost_bps"], "policy.max_hold_exit_close_cost_bps", nonnegative=True
+            ),
+            serial_thin_entry_slippage_bps=min(
+                exact_decimal(
+                    pol.get("serial_thin_entry_slippage_bps", limits.thin_ioc_slippage_bps),
+                    "policy.serial_thin_entry_slippage_bps",
+                    positive=True,
+                ),
+                HARD_MAX_THIN_SLIPPAGE_BPS,
+            ),
+            serial_thin_exit_slippage_bps=min(
+                exact_decimal(
+                    pol.get("serial_thin_exit_slippage_bps", limits.thin_ioc_slippage_bps),
+                    "policy.serial_thin_exit_slippage_bps",
+                    positive=True,
+                ),
+                HARD_MAX_THIN_SLIPPAGE_BPS,
+            ),
+            serial_xyz_hedge_slippage_bps=min(
+                exact_decimal(
+                    pol.get("serial_xyz_hedge_slippage_bps", limits.xyz_ioc_slippage_bps),
+                    "policy.serial_xyz_hedge_slippage_bps",
+                    positive=True,
+                ),
+                HARD_MAX_XYZ_SLIPPAGE_BPS,
+            ),
+            recover_min_edge_bps=exact_decimal(pol["recover_min_edge_bps"], "policy.recover_min_edge_bps"),
+            max_l1_fraction=max_l1_fraction,
+            pair_cooldown_secs=cooldown,
+            taker_fee_bps_per_leg=exact_decimal(
+                pol["taker_fee_bps_per_leg"], "policy.taker_fee_bps_per_leg", nonnegative=True
+            ),
+        )
 
-    rec_int = rt["reconcile_interval_secs"]
-    ctx_ref = rt["ctx_refresh_secs"]
-    dur = rt["duration_secs"]
-    if type(rec_int) is not int or rec_int < 5:
-        raise Hip3ArbConfigError("runtime.reconcile_interval_secs must be int >= 5")
-    if type(ctx_ref) is not int or ctx_ref < 2:
-        raise Hip3ArbConfigError("runtime.ctx_refresh_secs must be int >= 2")
-    if type(dur) is not int or dur < 0:
-        raise Hip3ArbConfigError("runtime.duration_secs must be int >= 0")
+        rec_int = rt["reconcile_interval_secs"]
+        ctx_ref = rt["ctx_refresh_secs"]
+        dur = rt["duration_secs"]
+        if type(rec_int) is not int or rec_int < 5:
+            raise Hip3ArbConfigError("runtime.reconcile_interval_secs must be int >= 5")
+        if type(ctx_ref) is not int or ctx_ref < 2:
+            raise Hip3ArbConfigError("runtime.ctx_refresh_secs must be int >= 2")
+        if type(dur) is not int or dur < 0:
+            raise Hip3ArbConfigError("runtime.duration_secs must be int >= 0")
 
-    hb = exact_decimal(rt["heartbeat_secs"], "runtime.heartbeat_secs", positive=True)
-    if hb < Decimal("5") or hb > Decimal("45"):
-        raise Hip3ArbConfigError(f"runtime.heartbeat_secs must be in [5, 45], got {hb}")
+        hb = exact_decimal(rt["heartbeat_secs"], "runtime.heartbeat_secs", positive=True)
+        if hb < Decimal("5") or hb > Decimal("45"):
+            raise Hip3ArbConfigError(f"runtime.heartbeat_secs must be in [5, 45], got {hb}")
 
-    runtime_obj = Hip3ArbRuntimeSettings(
-        reconcile_interval_secs=rec_int,
-        ctx_refresh_secs=ctx_ref,
-        quote_stale_secs=exact_decimal(rt["quote_stale_secs"], "runtime.quote_stale_secs", positive=True),
-        heartbeat_secs=hb,
-        duration_secs=dur,
-    )
+        runtime_obj = Hip3ArbRuntimeSettings(
+            reconcile_interval_secs=rec_int,
+            ctx_refresh_secs=ctx_ref,
+            quote_stale_secs=exact_decimal(rt["quote_stale_secs"], "runtime.quote_stale_secs", positive=True),
+            heartbeat_secs=hb,
+            duration_secs=dur,
+        )
+    except KeyError as exc:
+        raise Hip3ArbConfigError(f"Missing required config key: {exc}") from exc
 
     return Hip3ArbPlan(
         schema_version=schema_version,
