@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, time as dt_time, timedelta, timezone
@@ -315,6 +316,10 @@ def evaluate_exit(
     else:
         neg_since = None
 
+    stale_ms = int(plan.runtime.quote_stale_secs * Decimal("1000"))
+    if (now_ms - thin_quote.local_ms) > stale_ms or (now_ms - xyz_quote.local_ms) > stale_ms:
+        return ExitDecision(False, "stale_bbo", Decimal("0"), net_fund), neg_since
+
     hold_secs = Decimal(now_ms - pos.opened_ms) / Decimal("1000")
     hold_h = hold_secs / Decimal("3600")
 
@@ -543,6 +548,7 @@ class Hip3ArbRuntime:
         self.stop_event = asyncio.Event()
         self._exec_in_flight = 0
         self._exec_epoch = 0
+        self._pending_entries: dict[str, tuple[Decimal, bool]] = {}
 
         self.start_equity_usd: Decimal | None = None
         self.md_bbo_count = 0
@@ -674,7 +680,20 @@ class Hip3ArbRuntime:
             for pos in self.ledger.open_positions():
                 if not self._is_tracked_pos(pos):
                     errs.append(f"ledger OPEN pair {pos.pair} ({pos.thin_coin}/{pos.xyz_coin}) outside configured universe")
-                elif pos.thin_qty <= 0 or pos.xyz_qty <= 0:
+                    continue
+                pm_chk = self.pairs_by_name[pos.pair]
+                t_step = Decimal(10) ** (-pm_chk.thin_sz_dec)
+                x_step = Decimal(10) ** (-pm_chk.xyz_sz_dec)
+                ex_t = pos.thin_qty - pos.xyz_qty
+                ex_x = pos.xyz_qty - pos.thin_qty
+                px_chk = max(pos.thin_entry_px, pos.xyz_entry_px)
+                if (
+                    pos.thin_qty <= 0
+                    or pos.xyz_qty <= 0
+                    or ex_t >= t_step
+                    or ex_x >= x_step
+                    or (ex_t >= x_step and ex_t * px_chk >= Decimal("10.1"))
+                ):
                     errs.append(f"ledger OPEN unhedged lot id={pos.id} {pos.pair} ({pos.thin_qty}/{pos.xyz_qty})")
             if errs:
                 raise RuntimeError("Startup reconciliation failed: " + "; ".join(errs))
@@ -752,6 +771,7 @@ class Hip3ArbRuntime:
         orig_xyz_qty: Decimal | None = None,
         pos_id: int | None = None,
         entry_edge_bps: Decimal = Decimal("0"),
+        on_exit_fill: Callable[[Decimal, Decimal, Decimal, Decimal], None] | None = None,
     ) -> tuple[Decimal, Decimal, Decimal, Decimal]:
         """Recover partial/single-leg mismatch immediately; returns updated (thin_qty, thin_px, xyz_qty, xyz_px)."""
         assert self.exec_client is not None
@@ -764,6 +784,14 @@ class Hip3ArbRuntime:
         xyz_step = Decimal(10) ** (-pair_meta.xyz_sz_dec)
         min_step = min(thin_step, xyz_step)
         common_step = Decimal(10) ** (-min(pair_meta.thin_sz_dec, pair_meta.xyz_sz_dec))
+        fee_bps_leg = self.plan.policy.taker_fee_bps_per_leg
+
+        def _book_entry_unwind(closed_q: Decimal, exit_px: Decimal, entry_px: Decimal, was_long: bool) -> None:
+            if closed_q <= 0 or exit_px <= 0 or entry_px <= 0:
+                return
+            gross = ((exit_px - entry_px) if was_long else (entry_px - exit_px)) * closed_q
+            fee = (entry_px + exit_px) * closed_q * fee_bps_leg / Decimal("10000")
+            self.ledger.record_daily_trade(utc_day, closed=0, pnl_usd=gross - fee, fee_usd=fee)
 
         def _sync_pos() -> None:
             nonlocal persisted_t, persisted_x
@@ -912,6 +940,8 @@ class Hip3ArbRuntime:
                             t_px = ((t_px * t_qty) + (leg.avg_px * leg.filled_sz)) / (t_qty + leg.filled_sz)
                             t_qty += leg.filled_sz
                             _sync_pos()
+                            if on_exit_fill is not None:
+                                on_exit_fill(leg.filled_sz, leg.avg_px, Decimal("0"), Decimal("0"))
                 else:
                     unwind_x = (rem_xyz // xyz_step) * xyz_step
                     if unwind_x > 0:
@@ -945,6 +975,7 @@ class Hip3ArbRuntime:
                             outcome=leg.status,
                         )
                         if leg.filled_sz > 0:
+                            _book_entry_unwind(leg.filled_sz, leg.avg_px, x_px, xyz_is_buy_orig)
                             x_qty = max(Decimal("0"), x_qty - leg.filled_sz)
                             _sync_pos()
 
@@ -1009,6 +1040,8 @@ class Hip3ArbRuntime:
                     x_px = ((x_px * x_qty) + (leg.avg_px * leg.filled_sz)) / (x_qty + leg.filled_sz)
                     x_qty += leg.filled_sz
                     _sync_pos()
+                    if is_exit and on_exit_fill is not None:
+                        on_exit_fill(Decimal("0"), Decimal("0"), leg.filled_sz, leg.avg_px)
 
             rem_thin = _eff_delta(t_qty, x_qty)
             if rem_thin >= thin_step and not is_exit:
@@ -1045,6 +1078,7 @@ class Hip3ArbRuntime:
                         outcome=leg.status,
                     )
                     if leg.filled_sz > 0:
+                        _book_entry_unwind(leg.filled_sz, leg.avg_px, t_px, thin_is_buy_orig)
                         t_qty = max(Decimal("0"), t_qty - leg.filled_sz)
                         _sync_pos()
 
@@ -1111,8 +1145,10 @@ class Hip3ArbRuntime:
             )
             if dust_leg.filled_sz > 0:
                 if t_qty > 0:
+                    _book_entry_unwind(dust_leg.filled_sz, dust_leg.avg_px, t_px, thin_is_buy_entry)
                     t_qty = max(Decimal("0"), t_qty - dust_leg.filled_sz)
                 else:
+                    _book_entry_unwind(dust_leg.filled_sz, dust_leg.avg_px, x_px, not thin_is_buy_entry)
                     x_qty = max(Decimal("0"), x_qty - dust_leg.filled_sz)
                 _sync_pos()
 
@@ -1630,6 +1666,18 @@ class Hip3ArbRuntime:
             fee = ntl * fee_bps_leg / Decimal("10000")
             return pnl - fee, fee
 
+        booked_pnl = Decimal("0")
+        booked_fee = Decimal("0")
+
+        def _book_exit_fill(dt: Decimal, t_px_leg: Decimal, dx: Decimal, x_px_leg: Decimal) -> None:
+            nonlocal booked_pnl, booked_fee
+            if not ((dt > 0 and t_px_leg > 0) or (dx > 0 and x_px_leg > 0)):
+                return
+            net_p, fee_p = _compute_realized(t_px_leg, x_px_leg, dt, dx)
+            booked_pnl += net_p
+            booked_fee += fee_p
+            self.ledger.record_daily_trade(utc_day, closed=0, pnl_usd=net_p, fee_usd=fee_p)
+
         if not self.execute_live:
             sig_tq = self.quotes.get(pair_meta.thin_coin)
             if sig_tq is None:
@@ -1693,10 +1741,15 @@ class Hip3ArbRuntime:
             orig_xyz = pos.xyz_qty
 
             thin_ref = tq.ask_px if thin_exit_buy else tq.bid_px
+            carried_excess_xyz = max(Decimal("0"), orig_xyz - orig_thin)
             if thin_ref > 0:
-                max_slice_thin = ((self.plan.limits.max_unhedged_usd / thin_ref) // thin_step) * thin_step
-                if max_slice_thin >= thin_step:
-                    close_qty = min(close_qty, max_slice_thin)
+                avail_usd = self.plan.limits.max_unhedged_usd - carried_excess_xyz * thin_ref
+                if avail_usd <= 0:
+                    return
+                max_slice_thin = ((avail_usd / thin_ref) // thin_step) * thin_step
+                if max_slice_thin < thin_step:
+                    return
+                close_qty = min(close_qty, max_slice_thin)
 
             # Thin-first tight reduceOnly serial exit: reject means keep hedged position untouched
             thin_wire = build_single_leg_wire(
@@ -1781,6 +1834,7 @@ class Hip3ArbRuntime:
                 reduced_thin_qty=thin_fill.filled_sz,
                 reduced_xyz_qty=Decimal("0"),
             )
+            _book_exit_fill(thin_fill.filled_sz, thin_fill.avg_px, Decimal("0"), Decimal("0"))
 
             # Size xyz close from remaining open exposure so asymmetric szDecimals never strands a remainder
             rem_thin_after = max(Decimal("0"), orig_thin - thin_fill.filled_sz)
@@ -1825,6 +1879,7 @@ class Hip3ArbRuntime:
                             reduced_thin_qty=Decimal("0"),
                             reduced_xyz_qty=xyz_fill.filled_sz,
                         )
+                        _book_exit_fill(Decimal("0"), Decimal("0"), xyz_fill.filled_sz, xyz_fill.avg_px)
                 else:
                     xyz_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "deferred", "sub_step_remainder")
                     total_ack = out_thin.ack_ms
@@ -1865,6 +1920,7 @@ class Hip3ArbRuntime:
                     orig_thin_qty=orig_thin,
                     orig_xyz_qty=orig_xyz,
                     pos_id=pos.id,
+                    on_exit_fill=_book_exit_fill,
                 )
             except Exception as exc:
                 reason = f"exit_recovery_error:{pair_meta.pair}:{type(exc).__name__}"
@@ -1893,7 +1949,6 @@ class Hip3ArbRuntime:
 
             rem_thin_final = max(Decimal("0"), orig_thin - t_qty)
             rem_xyz_final = max(Decimal("0"), orig_xyz - x_qty)
-            closed_q = min(t_qty, x_qty)
             if rem_thin_final == 0 and rem_xyz_final == 0:
                 close_edge = (
                     (
@@ -1904,27 +1959,23 @@ class Hip3ArbRuntime:
                     if (t_px > 0 and x_px > 0)
                     else Decimal("0")
                 )
-                net_pnl, est_fee = _compute_realized(t_px, x_px, t_qty, x_qty)
                 self.ledger.close_position(
                     pos.id,
                     thin_exit_px=t_px,
                     xyz_exit_px=x_px,
                     exit_edge_bps=close_edge,
                     closed_ms=int(time.time() * 1000),
-                    realized_pnl_usd=net_pnl,
-                    est_fee_usd=est_fee,
+                    realized_pnl_usd=booked_pnl,
+                    est_fee_usd=booked_fee,
                     close_reason=exit_dec.reason,
                 )
                 self.last_exit_attempt_ms.pop(pos.id, None)
-                self.ledger.record_daily_trade(utc_day, closed=1, pnl_usd=net_pnl, fee_usd=est_fee)
+                self.ledger.record_daily_trade(utc_day, closed=1)
                 self._log(
                     f"[LIVE CLOSE_SERIAL] {pair_meta.pair} ({exit_dec.reason}) qty={t_qty}/{x_qty} "
-                    f"sig={exit_dec.exec_close_bps:.2f}bp -> exec={close_edge:.2f}bp net_pnl=${net_pnl:+.4f} ack={total_ack}ms"
+                    f"sig={exit_dec.exec_close_bps:.2f}bp -> exec={close_edge:.2f}bp net_pnl=${booked_pnl:+.4f} ack={total_ack}ms"
                 )
             else:
-                if (t_qty > 0 and t_px > 0) or (x_qty > 0 and x_px > 0):
-                    net_pnl, est_fee = _compute_realized(t_px, x_px, t_qty, x_qty)
-                    self.ledger.record_daily_trade(utc_day, closed=0, pnl_usd=net_pnl, fee_usd=est_fee)
                 self._log(
                     f"[LIVE EXIT PARTIAL] {pair_meta.pair} ({exit_dec.reason}) closed=({t_qty},{x_qty}) "
                     f"rem=({rem_thin_final},{rem_xyz_final}) ack={total_ack}ms"
@@ -1993,7 +2044,27 @@ class Hip3ArbRuntime:
                 last_pair_action_ms=self.last_pair_action_ms.get(pair_meta.pair),
             )
             if dec.approved:
-                await self.execute_entry(pair_meta, dec)
+                clip_est = dec.qty * dec.thin_ref_px
+                is_serial = dec.edge_bps < self.plan.policy.bulk_entry_edge_bps
+                active_pairs = {p.pair for p in open_pos} | set(self._pending_entries.keys())
+                if pair_meta.pair not in active_pairs and len(active_pairs) >= self.plan.limits.max_concurrent_pairs:
+                    return
+                gross_open = sum(
+                    (p.thin_qty * p.thin_entry_px + p.xyz_qty * p.xyz_entry_px for p in open_pos),
+                    Decimal("0"),
+                )
+                pending_gross = sum((n * Decimal("2") for n, _ in self._pending_entries.values()), Decimal("0"))
+                if gross_open + pending_gross + clip_est * Decimal("2") > self.plan.limits.max_gross_notional_usd:
+                    return
+                if is_serial:
+                    pending_serial = sum((n for n, ser in self._pending_entries.values() if ser), Decimal("0"))
+                    if pending_serial + clip_est > self.plan.limits.max_unhedged_usd:
+                        return
+                self._pending_entries[pair_meta.pair] = (clip_est, is_serial)
+                try:
+                    await self.execute_entry(pair_meta, dec)
+                finally:
+                    self._pending_entries.pop(pair_meta.pair, None)
 
     def _find_untracked_dex_positions(self) -> dict[str, Decimal]:
         tracked_coins = set(self.sz_decimals_by_coin.keys())
@@ -2032,20 +2103,26 @@ class Hip3ArbRuntime:
             all_open = self.ledger.open_positions()
             tracked_open_ids = {p.id for p in all_open if self._is_tracked_pos(p)}
             untracked_open = [p for p in all_open if not self._is_tracked_pos(p)]
+            protected_coins = {c for p in untracked_open for c in (p.thin_coin, p.xyz_coin)}
 
-            _, exch_sizes, open_orders, _ = self.fetch_exchange_snapshot()
+            _, raw_exch_sizes, open_orders, _ = self.fetch_exchange_snapshot()
+            exch_sizes = {c: s for c, s in raw_exch_sizes.items() if c not in protected_coins}
             if open_orders:
                 oo_coins = sorted({str(o.get("coin", "?")) for o in open_orders})
                 self._log(f"[flatten] WARNING open orders on tracked dexes ({len(open_orders)}): {oo_coins}")
             initial_sizes = dict(exch_sizes)
 
             if not exch_sizes:
-                n = self.ledger.mark_all_open_flattened(
-                    "manual_flatten_clean",
-                    int(time.time() * 1000),
-                    only_ids=tracked_open_ids,
+                n = (
+                    self.ledger.mark_all_open_flattened(
+                        "manual_flatten_clean",
+                        int(time.time() * 1000),
+                        only_ids=tracked_open_ids,
+                    )
+                    if not open_orders
+                    else 0
                 )
-                clean = not untracked_open
+                clean = (not untracked_open) and (not open_orders)
                 if clean:
                     self.ledger.clear_reconciliation_lock()
                 self.ledger.emit_event(
@@ -2061,9 +2138,10 @@ class Hip3ArbRuntime:
                         "sqlite_closed_rows": n,
                     },
                 )
-                if untracked_open:
+                if not clean:
                     self._log(
-                        f"[flatten] WARNING untracked SQLite OPEN rows preserved: {[p.pair for p in untracked_open]}"
+                        f"[flatten] WARNING flatten incomplete: untracked_open={[p.pair for p in untracked_open]} "
+                        f"open_orders={len(open_orders)}"
                     )
                     return 1
                 self._log(f"[flatten] exchange already flat; marked {n} sqlite rows closed")
@@ -2173,7 +2251,8 @@ class Hip3ArbRuntime:
 
                 if retry_delay_s > 0:
                     await asyncio.sleep(retry_delay_s)
-                _, rem_sizes, open_orders, _ = self.fetch_exchange_snapshot()
+                _, rem_raw, open_orders, _ = self.fetch_exchange_snapshot()
+                rem_sizes = {c: s for c, s in rem_raw.items() if c not in protected_coins}
                 attempts_run = attempt + 1
                 if not rem_sizes:
                     break
@@ -2187,6 +2266,7 @@ class Hip3ArbRuntime:
                         "initial_sizes": {k: str(v) for k, v in sorted(initial_sizes.items())},
                         "residual_sizes": {k: str(v) for k, v in sorted(rem_sizes.items())},
                         "untracked_positions": {k: str(v) for k, v in sorted(untracked.items())},
+                        "untracked_open_pairs": [p.pair for p in untracked_open],
                         "open_orders_count": len(open_orders),
                         "sqlite_closed_rows": 0,
                     },
@@ -2197,12 +2277,16 @@ class Hip3ArbRuntime:
                 )
                 return 1
 
-            n = self.ledger.mark_all_open_flattened(
-                "manual_flatten",
-                int(time.time() * 1000),
-                only_ids=tracked_open_ids,
+            n = (
+                self.ledger.mark_all_open_flattened(
+                    "manual_flatten",
+                    int(time.time() * 1000),
+                    only_ids=tracked_open_ids,
+                )
+                if not open_orders
+                else 0
             )
-            clean = not untracked_open
+            clean = (not untracked_open) and (not open_orders)
             if clean:
                 self.ledger.clear_reconciliation_lock()
             self.ledger.emit_event(
@@ -2218,9 +2302,10 @@ class Hip3ArbRuntime:
                     "sqlite_closed_rows": n,
                 },
             )
-            if untracked_open:
+            if not clean:
                 self._log(
-                    f"[flatten] WARNING untracked SQLite OPEN rows preserved: {[p.pair for p in untracked_open]}"
+                    f"[flatten] WARNING flatten incomplete: untracked_open={[p.pair for p in untracked_open]} "
+                    f"open_orders={len(open_orders)}"
                 )
                 return 1
             self._log(

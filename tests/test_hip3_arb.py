@@ -1240,8 +1240,10 @@ def test_route_c_tiered_entry_adverse_guard_and_patient_exit(tmp_path: Path):
         ex_fast, _ = evaluate_exit(pos=pos_fresh, thin_quote=tq_sell, xyz_quote=xq_p25, thin_ctx=tc, xyz_ctx=xc, now_ms=now_ms, plan=plan)
         assert ex_fast.should_exit and ex_fast.reason == "fast_profit"
 
-        xq_m08 = BboQuote("xyz:ANT", now_ms, now_ms, Decimal("100.00"), Decimal("5"), Decimal("100.008"), Decimal("5"))
-        ex_conv, _ = evaluate_exit(pos=pos_fresh, thin_quote=tq_sell, xyz_quote=xq_m08, thin_ctx=tc, xyz_ctx=xc, now_ms=now_ms + 20000, plan=plan)
+        t_later = now_ms + 20000
+        tq_sell_later = BboQuote("para:ANTH", t_later, t_later, Decimal("100.00"), Decimal("2"), Decimal("100.05"), Decimal("2"))
+        xq_m08 = BboQuote("xyz:ANT", t_later, t_later, Decimal("100.00"), Decimal("5"), Decimal("100.008"), Decimal("5"))
+        ex_conv, _ = evaluate_exit(pos=pos_fresh, thin_quote=tq_sell_later, xyz_quote=xq_m08, thin_ctx=tc, xyz_ctx=xc, now_ms=t_later, plan=plan)
         assert ex_conv.should_exit and ex_conv.reason == "converged"
         ledger.mark_all_open_flattened("reset", now_ms)
 
@@ -2402,6 +2404,7 @@ def test_serial_exit_unhedged_cap_partial_pnl_and_flatten_identity(tmp_path: Pat
                 return super().meta(dex)
 
         info3 = _ParaSndkInfo()
+        info3.exchange_sizes = {"io:SNDK": "0.50", "xyz:SNDK": "-0.50"}
         ledger3.add_open_position(
             pair="SNDK",
             group_name="io",
@@ -2416,6 +2419,163 @@ def test_serial_exit_unhedged_cap_partial_pnl_and_flatten_identity(tmp_path: Pat
             entry_edge_bps=Decimal("20.0"),
             opened_ms=int(time.time() * 1000) - 60000,
         )
+        exec3_sndk = _FakeExec(responses=[])
+        rt3 = Hip3ArbRuntime(
+            plan=plan3,
+            info_client=info3,
+            ledger=ledger3,
+            account_address="0x" + "22" * 20,
+            exec_client=exec3_sndk,
+            execute_live=True,
+        )
+        assert asyncio.run(rt3.flatten_all(retry_delay_s=0.0)) == 1
+        assert exec3_sndk.sent_batches == []  # shared xyz:SNDK hedge NEVER closed
+        assert [p.thin_coin for p in ledger3.open_positions()] == ["io:SNDK"]
+        assert asyncio.run(rt3.flatten_all(retry_delay_s=0.0)) == 1
+        assert exec3_sndk.sent_batches == []
+        assert [p.thin_coin for p in ledger3.open_positions()] == ["io:SNDK"]
+    finally:
+        ledger3.close()
+
+
+def test_ws_no_resend_concurrent_reservation_and_startup_imbalance(tmp_path: Path):
+    # R3-P1-1: Uncertain ws.send failure must NOT re-sign/resend a second order with new nonce
+    from src.hip3_arb.hl_wire import WsExecClient
+
+    cli_ws = WsExecClient(TEST_PK, heartbeat_secs=20.0)
+
+    class _ResettingWs:
+        closed = False
+
+        def __init__(self):
+            self.send_calls = 0
+
+        async def send(self, _frame: str) -> None:
+            self.send_calls += 1
+            raise ConnectionResetError("connection reset after write")
+
+    fake_ws = _ResettingWs()
+    cli_ws._ws = fake_ws
+    connect_calls = 0
+
+    async def _fake_connect() -> None:
+        nonlocal connect_calls
+        connect_calls += 1
+
+    cli_ws.connect = _fake_connect  # type: ignore[method-assign]
+    wire = build_order_wire(180031, True, "100", "0.2", False, "Ioc")
+    with pytest.raises(ConnectionResetError):
+        asyncio.run(cli_ws.send_bulk_orders([wire]))
+    assert fake_ws.send_calls == 1
+    assert connect_calls == 0
+    assert cli_ws._ws is None
+
+    # R3-P1-2: Concurrent pair updates must respect max_unhedged_usd (serial) and max_concurrent_pairs (bulk)
+    cfg_multi = _single_pair_runtime_cfg(tmp_path, "concurrent_cap")
+    cfg_multi.write_text(
+        cfg_multi.read_text(encoding="utf-8")
+        .replace('para_pairs = ["ANTH_SHARE"]', 'para_pairs = ["ANTH_SHARE", "NET", "IREN", "TTWO", "AVGO"]')
+        .replace('max_concurrent_pairs = 4', 'max_concurrent_pairs = 4'),
+        encoding="utf-8",
+    )
+    plan = load_hip3_arb_plan(cfg_multi)
+    ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
+    try:
+        class _MultiInfo(_FakeInfo):
+            def meta(self, dex: str | None = None):
+                names = ["ANT", "NET", "IREN", "TTWO", "AVGO"]
+                if dex == "xyz":
+                    return {"universe": [{"name": f"xyz:{n}", "szDecimals": 2, "onlyIsolated": False} for n in names]}
+                if dex == "para":
+                    return {
+                        "universe": [
+                            {"name": f"para:{'ANTH' if n == 'ANT' else n}", "szDecimals": 2, "onlyIsolated": True}
+                            for n in names
+                        ]
+                    }
+                return super().meta(dex)
+
+        info = _MultiInfo()
+        serial_submitted = 0
+        bulk_submitted = 0
+
+        class _BarrierExec(_FakeExec):
+            async def send_bulk_orders(self, wires: list[dict[str, Any]]) -> BulkOrderOutcome:
+                nonlocal serial_submitted, bulk_submitted
+                if len(wires) == 1:
+                    serial_submitted += 1
+                else:
+                    bulk_submitted += 1
+                await asyncio.sleep(0.05)
+                self.sent_batches.append(wires)
+                if len(wires) == 1:
+                    return BulkOrderOutcome(True, "ok", 10.0, (LegFillResult(Decimal("0.25"), Decimal("100.0"), 1, "filled"),), ())
+                return BulkOrderOutcome(
+                    True,
+                    "ok",
+                    10.0,
+                    (
+                        LegFillResult(Decimal("0.25"), Decimal("100.0"), 1, "filled"),
+                        LegFillResult(Decimal("0.25"), Decimal("100.20"), 2, "filled"),
+                    ),
+                    ({"filled": {}}, {"filled": {}}),
+                )
+
+        exec_cli = _BarrierExec(responses=[])
+        rt = Hip3ArbRuntime(
+            plan=plan,
+            info_client=info,
+            ledger=ledger,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_cli,
+            execute_live=True,
+        )
+
+        async def _run_concurrent():
+            await rt.preflight(live_mode=True)
+            t_live = int(time.time() * 1000)
+            for pm in rt.pairs:
+                rt.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("100.0"), Decimal("100.0"), Decimal("0.00001"), t_live)
+                rt.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("100.0"), Decimal("100.0"), Decimal("0.00002"), t_live)
+                rt.quotes[pm.thin_coin] = BboQuote(pm.thin_coin, t_live, t_live, Decimal("99.90"), Decimal("5"), Decimal("100.00"), Decimal("5"))
+                rt.quotes[pm.xyz_coin] = BboQuote(pm.xyz_coin, t_live, t_live, Decimal("100.14"), Decimal("5"), Decimal("100.15"), Decimal("5"))
+
+            # Serial (14bp, $25 each) vs max_unhedged_usd=$40 -> at most 1 concurrent serial pair (2 single-leg wires: thin + xyz)
+            await asyncio.gather(*(rt._on_pair_update(pm) for pm in rt.pairs))
+            assert serial_submitted == 2 and len(ledger.open_positions()) == 1
+
+            # Clear and test 5 concurrent bulk entries (>=18bp) vs max_concurrent_pairs=4
+            ledger.mark_all_open_flattened("reset", t_live)
+            rt.last_pair_action_ms.clear()
+            for pm in rt.pairs:
+                rt.quotes[pm.xyz_coin] = BboQuote(pm.xyz_coin, t_live, t_live, Decimal("100.20"), Decimal("5"), Decimal("100.21"), Decimal("5"))
+            await asyncio.gather(*(rt._on_pair_update(pm) for pm in rt.pairs))
+            assert len(ledger.open_positions()) <= 4
+
+        asyncio.run(_run_concurrent())
+    finally:
+        ledger.close()
+
+    # R3-P1-3: Interrupted recovery leaving (0.24, 0.12) both nonzero must be blocked on startup preflight
+    plan3 = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "interrupted_rec_start"))
+    ledger3 = Hip3ArbLedger(plan3.state_path, plan3.log_dir)
+    try:
+        ledger3.add_open_position(
+            pair="ANTH_SHARE",
+            group_name="para",
+            thin_coin="para:ANTH",
+            xyz_coin="xyz:ANT",
+            direction="buy_thin",
+            qty=Decimal("0.12"),
+            thin_qty=Decimal("0.24"),
+            xyz_qty=Decimal("0.12"),
+            thin_entry_px=Decimal("100.0"),
+            xyz_entry_px=Decimal("100.14"),
+            entry_edge_bps=Decimal("14.0"),
+            opened_ms=int(time.time() * 1000) - 30000,
+        )
+        info3 = _FakeInfo()
+        info3.exchange_sizes = {"para:ANTH": "0.24", "xyz:ANT": "-0.12"}
         rt3 = Hip3ArbRuntime(
             plan=plan3,
             info_client=info3,
@@ -2424,9 +2584,202 @@ def test_serial_exit_unhedged_cap_partial_pnl_and_flatten_identity(tmp_path: Pat
             exec_client=_FakeExec(responses=[]),
             execute_live=True,
         )
+        with pytest.raises(RuntimeError, match="unhedged lot"):
+            asyncio.run(rt3.preflight(live_mode=True, allow_positions=False))
+    finally:
+        ledger3.close()
+
+
+def test_serial_exit_carried_imbalance_recovery_pnl_stale_exit_and_open_orders_flatten(tmp_path: Path):
+    # R3-P2-1: Carried imbalance shrinks exit slice; zero-step fit aborts instead of exceeding max_unhedged_usd
+    cfg_cap = _single_pair_runtime_cfg(tmp_path, "carried_imbalance")
+    cfg_cap.write_text(
+        cfg_cap.read_text(encoding="utf-8").replace('max_unhedged_usd = "40"', 'max_unhedged_usd = "15"'),
+        encoding="utf-8",
+    )
+    plan = load_hip3_arb_plan(cfg_cap)
+    ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
+    try:
+        info = _FakeInfo()
+        exec_cli = _FakeExec(
+            responses=[
+                BulkOrderOutcome(True, "ok", 650.0, (LegFillResult(Decimal("0.09"), Decimal("100.05"), 1, "filled"),), ()),
+                BulkOrderOutcome(True, "ok", 650.0, (LegFillResult(Decimal("0.14"), Decimal("100.04"), 2, "filled"),), ()),
+            ]
+        )
+        rt = Hip3ArbRuntime(
+            plan=plan,
+            info_client=info,
+            ledger=ledger,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_cli,
+            execute_live=True,
+        )
+
+        async def _run_cap():
+            await rt.preflight(live_mode=True)
+            t_live = int(time.time() * 1000)
+            pm = rt.pairs[0]
+            # 0.15 / 0.20 already carries 0.05 excess ($5.00) -> max_unhedged_usd=$15 leaves $10.00 -> 0.09 thin max!
+            ledger.add_open_position(
+                pair="ANTH_SHARE",
+                group_name="para",
+                thin_coin="para:ANTH",
+                xyz_coin="xyz:ANT",
+                direction="buy_thin",
+                qty=Decimal("0.15"),
+                thin_qty=Decimal("0.15"),
+                xyz_qty=Decimal("0.20"),
+                thin_entry_px=Decimal("100.0"),
+                xyz_entry_px=Decimal("100.14"),
+                entry_edge_bps=Decimal("14.0"),
+                opened_ms=t_live - 30000,
+            )
+            rt.quotes["para:ANTH"] = BboQuote("para:ANTH", t_live, t_live, Decimal("100.05"), Decimal("5"), Decimal("100.09"), Decimal("5"))
+            rt.quotes["xyz:ANT"] = BboQuote("xyz:ANT", t_live, t_live, Decimal("100.03"), Decimal("5"), Decimal("100.04"), Decimal("5"))
+            from src.hip3_arb.engine import ExitDecision
+
+            ex = ExitDecision(True, "fast_profit", Decimal("1.0"), Decimal("0"))
+            await rt.execute_exit(pm, ledger.open_positions()[0], ex)
+            assert exec_cli.sent_batches[0][0]["s"] == "0.09"
+
+            # Coarser $20 thin step (szDec=1 @ $200) under $15 limit must skip serial exit instead of overshooting
+            pm_coarse = PairMeta("ANTH_SHARE", "para", "para:ANTH", "xyz:ANT", 180031, 110138, 1, 2, True, False)
+            ledger.mark_all_open_flattened("reset", t_live)
+            ledger.add_open_position(
+                pair="ANTH_SHARE",
+                group_name="para",
+                thin_coin="para:ANTH",
+                xyz_coin="xyz:ANT",
+                direction="buy_thin",
+                qty=Decimal("0.1"),
+                thin_qty=Decimal("0.1"),
+                xyz_qty=Decimal("0.10"),
+                thin_entry_px=Decimal("200.0"),
+                xyz_entry_px=Decimal("200.30"),
+                entry_edge_bps=Decimal("15.0"),
+                opened_ms=t_live - 30000,
+            )
+            rt.quotes["para:ANTH"] = BboQuote("para:ANTH", t_live, t_live, Decimal("200.10"), Decimal("5"), Decimal("200.20"), Decimal("5"))
+            batches_before = len(exec_cli.sent_batches)
+            await rt.execute_exit(pm_coarse, ledger.open_positions()[0], ex)
+            assert len(exec_cli.sent_batches) == batches_before
+
+        asyncio.run(_run_cap())
+    finally:
+        ledger.close()
+
+    # R3-P2-2: Exit timeout after recovery fill AND full entry unwind must both book realized PnL & fees
+    plan2 = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "rec_pnl"))
+    ledger2 = Hip3ArbLedger(plan2.state_path, plan2.log_dir)
+    try:
+        info2 = _FakeInfo()
+        err_leg = LegFillResult(Decimal("0"), Decimal("0"), None, "error", "ioc")
+        exec2 = _ScriptedExec(
+            [
+                # 1) Exit: 0.24 thin @ 100.05, xyz err -> RECOVER_CHASE_XYZ_1 fills 0.12 @ 100.04 -> _2 times out
+                BulkOrderOutcome(True, "ok", 650.0, (LegFillResult(Decimal("0.24"), Decimal("100.05"), 11, "filled"),), ()),
+                BulkOrderOutcome(True, "ok", 650.0, (err_leg,), ()),
+                BulkOrderOutcome(True, "ok", 650.0, (LegFillResult(Decimal("0.12"), Decimal("100.04"), 12, "filled"),), ()),
+                asyncio.TimeoutError("chase 2 timeout"),
+                # 2) Full entry unwind: 0.24 thin buys @ 100.02, xyz misses, chase x2 err, unwind sells @ 100.00
+                BulkOrderOutcome(True, "ok", 650.0, (LegFillResult(Decimal("0.24"), Decimal("100.02"), 21, "filled"), err_leg), ()),
+                BulkOrderOutcome(True, "ok", 650.0, (err_leg,), ()),
+                BulkOrderOutcome(True, "ok", 650.0, (err_leg,), ()),
+                BulkOrderOutcome(True, "ok", 650.0, (LegFillResult(Decimal("0.24"), Decimal("100.00"), 22, "filled"),), ()),
+            ]
+        )
+        rt2 = Hip3ArbRuntime(
+            plan=plan2,
+            info_client=info2,
+            ledger=ledger2,
+            account_address="0x" + "22" * 20,
+            exec_client=exec2,  # type: ignore[arg-type]
+            execute_live=True,
+        )
+
+        async def _run_pnl():
+            await rt2.preflight(live_mode=True)
+            t_live = int(time.time() * 1000)
+            today = utc_day_from_ms(t_live)
+            pm = rt2.pairs[0]
+            ledger2.add_open_position(
+                pair="ANTH_SHARE",
+                group_name="para",
+                thin_coin="para:ANTH",
+                xyz_coin="xyz:ANT",
+                direction="buy_thin",
+                qty=Decimal("0.24"),
+                thin_qty=Decimal("0.24"),
+                xyz_qty=Decimal("0.24"),
+                thin_entry_px=Decimal("100.00"),
+                xyz_entry_px=Decimal("100.14"),
+                entry_edge_bps=Decimal("14.0"),
+                opened_ms=t_live - 30000,
+            )
+            rt2.quotes["para:ANTH"] = BboQuote("para:ANTH", t_live, t_live, Decimal("100.05"), Decimal("5"), Decimal("100.09"), Decimal("5"))
+            rt2.quotes["xyz:ANT"] = BboQuote("xyz:ANT", t_live, t_live, Decimal("100.03"), Decimal("5"), Decimal("100.04"), Decimal("5"))
+            from src.hip3_arb.engine import ExitDecision
+
+            await rt2.execute_exit(pm, ledger2.open_positions()[0], ExitDecision(True, "fast_profit", Decimal("1.0"), Decimal("0")))
+            ds_after_exit = ledger2.get_or_init_daily(today)
+            assert ds_after_exit.est_fees_usd > Decimal("0") and ds_after_exit.realized_pnl_usd != Decimal("0")
+
+            # Unwound bulk entry adds negative unwind PnL + fees
+            pnl_before = ds_after_exit.realized_pnl_usd
+            fee_before = ds_after_exit.est_fees_usd
+            dec_unw = EntryDecision(True, "ok", "buy_thin", Decimal("0.24"), Decimal("20.0"), Decimal("12.0"), Decimal("0"), Decimal("100.02"), Decimal("100.22"))
+            await rt2.execute_entry(pm, dec_unw)
+            ds_after_unw = ledger2.get_or_init_daily(today)
+            assert ds_after_unw.est_fees_usd > fee_before
+            assert ds_after_unw.realized_pnl_usd < pnl_before
+
+        asyncio.run(_run_pnl())
+    finally:
+        ledger2.close()
+
+    # R3-P2-3 + R3-P2-4: Stale quote blocks live exit; open_orders blocks flatten lock release
+    plan3 = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "stale_exit_oo"))
+    ledger3 = Hip3ArbLedger(plan3.state_path, plan3.log_dir)
+    try:
+        info3 = _FakeInfo()
+        info3.open_orders_list = [{"coin": "para:ANTH", "oid": 999}]
+        ledger3.set_reconciliation_lock("prior_halt")
+        exec3 = _FakeExec(responses=[])
+        rt3 = Hip3ArbRuntime(
+            plan=plan3,
+            info_client=info3,
+            ledger=ledger3,
+            account_address="0x" + "22" * 20,
+            exec_client=exec3,
+            execute_live=True,
+        )
+        t_now = int(time.time() * 1000)
+        pm = _make_pair("ANTH_SHARE", "para")
+        ledger3.add_open_position(
+            pair="ANTH_SHARE",
+            group_name="para",
+            thin_coin="para:ANTH",
+            xyz_coin="xyz:ANT",
+            direction="buy_thin",
+            qty=Decimal("0.20"),
+            thin_qty=Decimal("0.20"),
+            xyz_qty=Decimal("0.20"),
+            thin_entry_px=Decimal("100.00"),
+            xyz_entry_px=Decimal("100.14"),
+            entry_edge_bps=Decimal("14.0"),
+            opened_ms=t_now - 30000,
+        )
+        pos3 = ledger3.open_positions()[0]
+        tq_fresh = BboQuote("para:ANTH", t_now, t_now, Decimal("100.07"), Decimal("2"), Decimal("100.11"), Decimal("2"))
+        xq_stale = BboQuote("xyz:ANT", t_now - 60000, t_now - 60000, Decimal("100.00"), Decimal("5"), Decimal("100.02"), Decimal("5"))
+        tc = AssetCtx("para:ANTH", Decimal("100.0"), Decimal("100.0"), Decimal("0.00001"), t_now)
+        xc = AssetCtx("xyz:ANT", Decimal("100.0"), Decimal("100.0"), Decimal("0.00002"), t_now)
+        ex_stale, _ = evaluate_exit(pos=pos3, thin_quote=tq_fresh, xyz_quote=xq_stale, thin_ctx=tc, xyz_ctx=xc, now_ms=t_now, plan=plan3)
+        assert not ex_stale.should_exit and ex_stale.reason == "stale_bbo"
+
+        # flatten_all with open working order must keep lock and return 1
         assert asyncio.run(rt3.flatten_all(retry_delay_s=0.0)) == 1
-        assert [p.thin_coin for p in ledger3.open_positions()] == ["io:SNDK"]
-        assert asyncio.run(rt3.flatten_all(retry_delay_s=0.0)) == 1
-        assert [p.thin_coin for p in ledger3.open_positions()] == ["io:SNDK"]
+        assert ledger3.reconciliation_lock() == "prior_halt"
     finally:
         ledger3.close()
