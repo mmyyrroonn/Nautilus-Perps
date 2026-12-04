@@ -2641,3 +2641,123 @@ def test_v2_paper_total_loss_halt_and_ledger_running_total_parity(tmp_path: Path
     assert ledger.get_total_realized_pnl_usd("live") == Decimal("0")
     assert ledger.is_total_halted()[0] is True
     ledger.close()
+
+
+def test_v2_preflight_replays_persisted_cursor_and_blocks_start_on_missed_breach(tmp_path: Path) -> None:
+    cfg_p = tmp_path / "v2.toml"
+    raw = (REPO_ROOT / "config" / "hip3-mm-500-v2.toml").read_text()
+    db = tmp_path / "pf_replay.sqlite3"
+    logs = tmp_path / "logs"
+    raw = raw.replace('state_path = "reports/hip3_mm/live_500_v2.sqlite3"', f'state_path = "{db}"')
+    raw = raw.replace('log_dir = "reports/hip3_mm"', f'log_dir = "{logs}"')
+    cfg_p.write_text(raw)
+
+    plan = load_hip3_mm_plan(cfg_p)
+    ledger = Hip3MmLedger(db, logs)
+    now_ms = int(time.time() * 1000)
+    prev_day_ms = now_ms - 86_400_000
+    ledger.ensure_total_start_equity(Decimal("500.0"))
+    ledger.record_fill(
+        dedup_key="io:ANTH:6001", ts_ms=prev_day_ms, coin="io:ANTH", side="A", px=Decimal("2000"),
+        sz=Decimal("0.05"), reduce_only=True, crossed=False,
+        closed_pnl_usd=Decimal("-9.80"), fee_usd=Decimal("0.0"), oid=6001, cloid=None, slot="unwind_ro", mode="live",
+    )
+    ledger.set_meta_int("last_live_fill_sync_ms", now_ms - 40_000)
+
+    info = _V2StubInfo(abstraction="disabled", io_av="490.1")
+    info.fills = [
+        {"coin": "io:ANTH", "px": "2000", "sz": "0.05", "side": "B", "time": now_ms - 30_000, "startPosition": "0", "dir": "Open Long", "closedPnl": "0", "fee": "0", "tid": 6011, "oid": 6101},
+        {"coin": "io:ANTH", "px": "1992", "sz": "0.05", "side": "A", "time": now_ms - 20_000, "startPosition": "0.05", "dir": "Close Long", "closedPnl": "-0.40", "fee": "0", "tid": 6012, "oid": 6102},
+        {"coin": "io:ANTH", "px": "2000", "sz": "0.05", "side": "B", "time": now_ms - 15_000, "startPosition": "0", "dir": "Open Long", "closedPnl": "0", "fee": "0", "tid": 6013, "oid": 6103},
+        {"coin": "io:ANTH", "px": "2006", "sz": "0.05", "side": "A", "time": now_ms - 10_000, "startPosition": "0.05", "dir": "Close Long", "closedPnl": "0.30", "fee": "0", "tid": 6014, "oid": 6104},
+    ]
+    rt = Hip3MmRuntime(plan=plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+    with pytest.raises(RuntimeError, match="cumulative loss halt active"):
+        asyncio.run(rt.preflight(live_mode=True))
+    assert ledger.is_total_halted()[0] is True
+    ledger.close()
+
+
+def test_v2_preflight_min_equity_rejection_still_latches_existing_drawdown(tmp_path: Path) -> None:
+    cfg_p = tmp_path / "v2.toml"
+    raw = (REPO_ROOT / "config" / "hip3-mm-500-v2.toml").read_text()
+    db = tmp_path / "min_eq_latch.sqlite3"
+    logs = tmp_path / "logs"
+    raw = raw.replace('state_path = "reports/hip3_mm/live_500_v2.sqlite3"', f'state_path = "{db}"')
+    raw = raw.replace('log_dir = "reports/hip3_mm"', f'log_dir = "{logs}"')
+    cfg_p.write_text(raw)
+
+    plan = load_hip3_mm_plan(cfg_p)
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+
+    # 1. Cold start below $300 min_start_equity rejects WITHOUT creating bogus baseline or halt
+    l_cold = Hip3MmLedger(tmp_path / "cold.sqlite3", logs)
+    rt_cold = Hip3MmRuntime(plan=plan, info_client=_V2StubInfo(abstraction="disabled", io_av="250.0"), ledger=l_cold, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+    with pytest.raises(RuntimeError, match="min_start_equity_usd"):
+        asyncio.run(rt_cold.preflight(live_mode=True))
+    assert l_cold.get_total_start_equity() is None
+    assert l_cold.is_total_halted() == (False, None)
+    l_cold.close()
+
+    # 2. Restart with existing $305 baselines now at $294 (< 300) MUST latch BOTH halts before min_equity raises
+    ledger = Hip3MmLedger(db, logs)
+    ledger.ensure_daily_start_equity(today, Decimal("305.0"))
+    ledger.ensure_total_start_equity(Decimal("305.0"))
+    rt1 = Hip3MmRuntime(plan=plan, info_client=_V2StubInfo(abstraction="disabled", io_av="294.0"), ledger=ledger, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+    with pytest.raises(RuntimeError, match="min_start_equity_usd"):
+        asyncio.run(rt1.preflight(live_mode=True))
+    assert ledger.get_or_init_daily(today).halted is True
+    assert ledger.is_total_halted()[0] is True
+
+    # Subsequent restart even if equity recovers to $305 stays blocked
+    rt2 = Hip3MmRuntime(plan=plan, info_client=_V2StubInfo(abstraction="disabled", io_av="305.0"), ledger=ledger, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+    with pytest.raises(RuntimeError, match="already halted"):
+        asyncio.run(rt2.preflight(live_mode=True))
+    ledger.close()
+
+
+def test_v2_out_of_order_partial_fill_does_not_poison_entry_px(tmp_path: Path) -> None:
+    cfg_p = tmp_path / "v2.toml"
+    raw = (REPO_ROOT / "config" / "hip3-mm-500-v2.toml").read_text()
+    db = tmp_path / "ooo_partial.sqlite3"
+    logs = tmp_path / "logs"
+    raw = raw.replace('state_path = "reports/hip3_mm/live_500_v2.sqlite3"', f'state_path = "{db}"')
+    raw = raw.replace('log_dir = "reports/hip3_mm"', f'log_dir = "{logs}"')
+    cfg_p.write_text(raw)
+
+    plan = load_hip3_mm_plan(cfg_p)
+    ledger = Hip3MmLedger(db, logs)
+    info = _V2StubInfo(abstraction="disabled", io_av="500.0")
+    rt = Hip3MmRuntime(plan=plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+    rt._init_universe()
+    now_ms = int(time.time() * 1000)
+    rt._last_growth_mode_ok_ms = now_ms
+    rt._md_blocked_coins.clear()
+
+    # Deliver 2nd partial (0.025 @ 2000, startPosition=0.025) BEFORE 1st partial -> must NOT synthesize entry_px=1000!
+    rt._process_live_fill({
+        "coin": "io:ANTH", "px": "2000.0", "sz": "0.025", "side": "B",
+        "time": now_ms, "startPosition": "0.025", "dir": "Open Long",
+        "closedPnl": "0.0", "fee": "0.0", "tid": 91002, "oid": 92001,
+    })
+    assert rt.inventory["io:ANTH"].szi == Decimal("0.050")
+    assert rt.inventory["io:ANTH"].entry_px == Decimal("0")
+
+    # Even if first partial then arrives with earlier ts_ms, entry stays 0 (fail-closed) and NO unprotected BBO dump at 1998.2 occurs
+    rt._process_live_fill({
+        "coin": "io:ANTH", "px": "2000.0", "sz": "0.025", "side": "B",
+        "time": now_ms - 5, "startPosition": "0.0", "dir": "Open Long",
+        "closedPnl": "0.0", "fee": "0.0", "tid": 91001, "oid": 92001,
+    })
+    rt.quotes["io:ANTH"] = BboQuote("io:ANTH", now_ms, now_ms, Decimal("1998.0"), Decimal("1"), Decimal("1998.2"), Decimal("1"))
+    p_unknown = rt._build_coin_plan("io:ANTH", now_ms)
+    assert "unwind_ro" not in p_unknown.desired_slots
+
+    # Once reconcile restores exchange entry_px=2000.0, unwind quotes protected floor >= 2000.5
+    info.positions = [{"position": {"coin": "io:ANTH", "szi": "0.050", "entryPx": "2000.0", "unrealizedPnl": "-0.1"}}]
+    asyncio.run(rt._run_periodic_reconcile())
+    assert rt.inventory["io:ANTH"].entry_px == Decimal("2000.0")
+    p_restored = rt._build_coin_plan("io:ANTH", now_ms)
+    assert "unwind_ro" in p_restored.desired_slots
+    assert p_restored.desired_slots["unwind_ro"].px >= Decimal("2000.5")
+    ledger.close()

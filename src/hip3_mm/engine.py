@@ -222,8 +222,16 @@ def apply_fill_to_inventory(
         closed_pnl = Decimal("0")
         if abs(new_szi) < lot_step:
             return CoinInventory(), Decimal("0")
-        new_entry = (abs(start_pos) * inv.entry_px + sz * px) / abs(new_szi)
-        new_opened = ts_ms if abs(start_pos) < lot_step else (inv.opened_ms or ts_ms)
+        if abs(start_pos) < lot_step:
+            new_entry = px
+            new_opened = ts_ms
+        elif inv.entry_px > 0:
+            new_entry = (abs(start_pos) * inv.entry_px + sz * px) / abs(new_szi)
+            new_opened = inv.opened_ms or ts_ms
+        else:
+            # Never fabricate a partial fill average with $0 for an unrecorded prior lot.
+            new_entry = Decimal("0")
+            new_opened = inv.opened_ms or ts_ms
         return CoinInventory(szi=new_szi, entry_px=new_entry, opened_ms=new_opened), closed_pnl
 
     closed_sz = min(abs(start_pos), sz)
@@ -596,34 +604,49 @@ class Hip3MmRuntime:
             await self.exec_client.connect()
             return
 
-        if usable_eq < self.plan.limits.min_start_equity_usd:
-            raise RuntimeError(
-                f"Refusing live start: usable equity ${usable_eq:.2f} < min_start_equity_usd ${self.plan.limits.min_start_equity_usd}"
-            )
+        saved_sync = self.ledger.get_meta_int("last_live_fill_sync_ms")
+        if saved_sync is not None:
+            await self._sync_live_fills(max(0, saved_sync - 5000))
+
         today = utc_day_from_ms(int(time.time() * 1000))
         daily = self.ledger.get_or_init_daily(today)
         daily_was_halted = daily.halted
         daily_was_reason = daily.halt_reason
         total_was_halted, total_was_reason = self.ledger.is_total_halted()
-
-        self.start_equity_usd = self.ledger.ensure_daily_start_equity(today, usable_eq)
-        eq_delta = usable_eq - self.start_equity_usd
-        self.total_start_equity_usd = self.ledger.ensure_total_start_equity(usable_eq)
-        total_eq_delta = usable_eq - self.total_start_equity_usd
+        existing_day_base = daily.start_equity_usd
+        existing_total_base = self.ledger.get_total_start_equity()
         total_realized = self.ledger.get_total_realized_pnl_usd("live")
 
-        # Persist all newly breached daily and lifetime halts before raising so sticky stops cannot be lost.
-        if total_eq_delta <= -self.plan.limits.max_total_loss_usd and not self.ledger.is_total_halted()[0]:
-            self.ledger.set_total_halted(f"total_equity_loss:{total_eq_delta:.2f}")
+        # Evaluate/latch breaches against any existing baselines before min-equity or daily raises.
+        if (
+            existing_total_base is not None
+            and (usable_eq - existing_total_base) <= -self.plan.limits.max_total_loss_usd
+            and not self.ledger.is_total_halted()[0]
+        ):
+            self.ledger.set_total_halted(f"total_equity_loss:{usable_eq - existing_total_base:.2f}")
         if total_realized <= -self.plan.limits.max_total_loss_usd and not self.ledger.is_total_halted()[0]:
             self.ledger.set_total_halted(f"total_realized_loss:{total_realized:.2f}")
-        if eq_delta <= -self.plan.limits.max_daily_loss_usd and not daily.halted:
-            self.ledger.set_halted(today, f"equity_loss:{eq_delta:.2f}")
+        if (
+            existing_day_base is not None
+            and (usable_eq - existing_day_base) <= -self.plan.limits.max_daily_loss_usd
+            and not daily.halted
+        ):
+            self.ledger.set_halted(today, f"equity_loss:{usable_eq - existing_day_base:.2f}")
         if (
             daily.realized_pnl_usd <= -self.plan.limits.max_daily_loss_usd
             and not self.ledger.get_or_init_daily(today).halted
         ):
             self.ledger.set_halted(today, f"daily_realized_loss:{daily.realized_pnl_usd:.2f}")
+
+        if usable_eq < self.plan.limits.min_start_equity_usd:
+            raise RuntimeError(
+                f"Refusing live start: usable equity ${usable_eq:.2f} < min_start_equity_usd ${self.plan.limits.min_start_equity_usd}"
+            )
+
+        self.start_equity_usd = self.ledger.ensure_daily_start_equity(today, usable_eq)
+        eq_delta = usable_eq - self.start_equity_usd
+        self.total_start_equity_usd = self.ledger.ensure_total_start_equity(usable_eq)
+        total_eq_delta = usable_eq - self.total_start_equity_usd
 
         if daily_was_halted:
             raise RuntimeError(
@@ -686,6 +709,9 @@ class Hip3MmRuntime:
                 adjusted.append(
                     f"{coin}:{'cross' if desired_cross else 'iso'}:{cur_val}x->{desired_lev}x"
                 )
+
+        if self.ledger.get_meta_int("last_live_fill_sync_ms") is None:
+            self.ledger.set_meta_int("last_live_fill_sync_ms", self._session_start_ms)
 
         self._log(
             f"[preflight] LIVE OK | acct={self.account_address} abstraction={abstraction} "
@@ -1851,7 +1877,11 @@ class Hip3MmRuntime:
             now_utc = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
             gm_stale = (now_ms - self._last_growth_mode_ok_ms) > self._gm_max_age_ms()
             is_halted = self.ledger.get_or_init_daily(utc_day).halted or self.ledger.is_total_halted()[0]
+            missing_entry = False
             for coin, meta in list(self.coins_meta.items()):
+                inv_c = self.inventory.get(coin, CoinInventory())
+                if abs(inv_c.szi) >= Decimal(10) ** (-meta.sz_decimals) and inv_c.entry_px <= 0:
+                    missing_entry = True
                 q = self.quotes.get(coin)
                 if q is None:
                     continue
@@ -1859,7 +1889,7 @@ class Hip3MmRuntime:
                     now_utc, self.coins_cfg[coin], self.plan.blackout_windows, self.plan.policy.wind_down_mins
                 )
                 has_orders = bool(self.resting_orders.get(coin))
-                inv = self.inventory.get(coin, CoinInventory())
+                inv = inv_c
                 eff_szi = inv.szi + self._pending_fill_delta_szi(coin)
                 has_pos = abs(eff_szi) >= Decimal(10) ** (-meta.sz_decimals)
                 quote_stale = (now_ms - q.local_ms) > stale_ms
@@ -1892,9 +1922,10 @@ class Hip3MmRuntime:
             if not self.execute_live:
                 self._maybe_stop_if_halted_and_flat(utc_day)
             elif (
-                self.plan.policy.exit_on_halt_when_flat
-                and is_halted
-                and self._is_locally_flat_for_halt()
+                (
+                    missing_entry
+                    or (self.plan.policy.exit_on_halt_when_flat and is_halted and self._is_locally_flat_for_halt())
+                )
                 and (now_ms - self._last_halt_reconcile_ms) >= 3000
                 and not self._reconcile_lock.locked()
             ):
