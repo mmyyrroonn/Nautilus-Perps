@@ -153,6 +153,11 @@ class Hip3ArbLedger:
                     halted INTEGER NOT NULL,
                     halt_reason TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS runtime_flags (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
 
@@ -374,13 +379,13 @@ class Hip3ArbLedger:
         reason: str,
         closed_ms: int,
         *,
-        only_pairs: set[str] | None = None,
+        only_ids: set[int] | None = None,
     ) -> int:
         assert self._conn is not None and not self.readonly
-        if only_pairs is not None and not only_pairs:
+        if only_ids is not None and not only_ids:
             return 0
         with self._conn:
-            if only_pairs is None:
+            if only_ids is None:
                 cur = self._conn.execute(
                     """
                     UPDATE positions
@@ -390,17 +395,38 @@ class Hip3ArbLedger:
                     (reason, int(closed_ms)),
                 )
             else:
-                sorted_pairs = sorted(only_pairs)
-                placeholders = ",".join("?" for _ in sorted_pairs)
+                sorted_ids = sorted(int(pid) for pid in only_ids)
+                placeholders = ",".join("?" for _ in sorted_ids)
                 cur = self._conn.execute(
                     f"""
                     UPDATE positions
                     SET status='CLOSED', close_reason=?, closed_ms=?
-                    WHERE status='OPEN' AND pair IN ({placeholders})
+                    WHERE status='OPEN' AND id IN ({placeholders})
                     """,
-                    (reason, int(closed_ms), *sorted_pairs),
+                    (reason, int(closed_ms), *sorted_ids),
                 )
         return int(cur.rowcount)
+
+    def reconciliation_lock(self) -> str | None:
+        assert self._conn is not None
+        row = self._conn.execute("SELECT value FROM runtime_flags WHERE key='reconciliation_lock'").fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_reconciliation_lock(self, reason: str) -> None:
+        assert self._conn is not None and not self.readonly
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO runtime_flags (key, value) VALUES ('reconciliation_lock', ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (reason,),
+            )
+
+    def clear_reconciliation_lock(self) -> None:
+        assert self._conn is not None and not self.readonly
+        with self._conn:
+            self._conn.execute("DELETE FROM runtime_flags WHERE key='reconciliation_lock'")
 
     def record_execution(
         self,
