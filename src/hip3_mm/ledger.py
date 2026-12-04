@@ -125,6 +125,11 @@ class Hip3MmLedger:
                     opened_ms INTEGER,
                     updated_ms INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS runtime_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
             cols = {
@@ -336,6 +341,22 @@ class Hip3MmLedger:
             self._conn.execute(
                 "UPDATE daily_state SET halted=1, halt_reason=? WHERE utc_day=?",
                 (reason, utc_day),
+            )
+
+    def get_meta_int(self, key: str) -> int | None:
+        assert self._conn is not None
+        row = self._conn.execute("SELECT value FROM runtime_meta WHERE key=?", (key,)).fetchone()
+        return int(row["value"]) if row is not None else None
+
+    def set_meta_int(self, key: str, value: int) -> None:
+        assert self._conn is not None and not self.readonly
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO runtime_meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (key, str(int(value))),
             )
 
     def emit_event(self, event_type: str, payload: dict[str, Any]) -> None:

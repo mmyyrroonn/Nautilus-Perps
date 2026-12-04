@@ -438,6 +438,7 @@ def evaluate_coin_quotes(
     coin_cooldown_until_ms: int | None,
     growth_mode_lost_ms: int | None,
     growth_mode_stale: bool = False,
+    pending_fill_delta_szi: Decimal = Decimal("0"),
     blackout_windows: Sequence[BlackoutWindow],
     limits: ClampedMmLimits,
     policy: Hip3MmPolicy,
@@ -449,12 +450,23 @@ def evaluate_coin_quotes(
     """Evaluate all session, toxicity, volatility, stop-loss, and quoting rules for one coin."""
     session_phase = evaluate_session_phase(now_utc, coin_cfg, blackout_windows, policy.wind_down_mins)
     lot_step = Decimal(10) ** (-coin_meta.sz_decimals)
-    has_pos = abs(inventory.szi) >= lot_step
+    eff_szi = inventory.szi + pending_fill_delta_szi
+    if pending_fill_delta_szi != 0:
+        same_dir_existing = abs(inventory.szi) >= lot_step and (eff_szi > 0) == (inventory.szi > 0)
+        eff_inv = CoinInventory(
+            szi=eff_szi,
+            entry_px=inventory.entry_px if same_dir_existing else Decimal("0"),
+            opened_ms=inventory.opened_ms if same_dir_existing else None,
+            unrealized_pnl=inventory.unrealized_pnl,
+        )
+    else:
+        eff_inv = inventory
+    has_pos = abs(eff_inv.szi) >= lot_step
 
     live_upnl = (
-        inventory.szi * (bbo.mid_px - inventory.entry_px)
-        if has_pos and inventory.entry_px > 0 and bbo.mid_px > 0
-        else inventory.unrealized_pnl
+        eff_inv.szi * (bbo.mid_px - eff_inv.entry_px)
+        if has_pos and eff_inv.entry_px > 0 and bbo.mid_px > 0
+        else eff_inv.unrealized_pnl
     )
     io_rng_5m = rolling_range_bps(io_mid_hist, now_ms, 300_000, bbo.mid_px)
 
@@ -465,8 +477,8 @@ def evaluate_coin_quotes(
         elif live_upnl <= -limits.max_coin_stop_loss_usd:
             emerg_reason = "coin_stop_loss"
         elif (
-            inventory.opened_ms is not None
-            and (now_ms - inventory.opened_ms) >= policy.max_hold_secs * 1000
+            eff_inv.opened_ms is not None
+            and (now_ms - eff_inv.opened_ms) >= policy.max_hold_secs * 1000
             and live_upnl <= -policy.slow_bleed_stop_usd
         ):
             emerg_reason = "slow_bleed_stop"
@@ -496,7 +508,7 @@ def evaluate_coin_quotes(
         unwind_q = compute_unwind_quote(
             coin_meta=coin_meta,
             bbo=bbo,
-            inventory=inventory,
+            inventory=eff_inv,
             existing_unwind=existing_orders.get("unwind_ro"),
             ro_true_improve_bbo=policy.ro_true_improve_bbo,
         )
@@ -548,7 +560,7 @@ def evaluate_coin_quotes(
             coin_meta=coin_meta,
             coin_cfg=coin_cfg,
             bbo=bbo,
-            inventory=inventory,
+            inventory=eff_inv,
             portfolio_gross_usd=portfolio_gross_usd,
             max_gross_notional_usd=limits.max_gross_notional_usd,
             min_order_notional_usd=limits.min_order_notional_usd,
