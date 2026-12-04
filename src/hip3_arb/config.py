@@ -36,6 +36,8 @@ _POLICY_KEYS = {
     "lead_lag_xyz_1s_bps",
     "adverse_xyz_1s_block_bps",
     "close_cost_bps",
+    "high_edge_entry_bps",
+    "high_edge_close_cost_bps",
     "min_hold_secs",
     "fast_profit_exit_bps",
     "max_oracle_divergence_bps",
@@ -62,6 +64,8 @@ _RISK_KEYS = {
     "max_concurrent_pairs",
     "max_unhedged_usd",
     "max_daily_loss_usd",
+    "rolling_loss_window_mins",
+    "max_rolling_loss_usd",
     "max_consecutive_unhedged",
     "target_isolated_leverage",
     "min_start_usdc",
@@ -127,8 +131,11 @@ class Hip3ArbPolicy:
     lead_lag_xyz_1s_bps: Decimal
     adverse_xyz_1s_block_bps: Decimal
     close_cost_bps: Decimal
+    high_edge_entry_bps: Decimal
+    high_edge_close_cost_bps: Decimal
     min_hold_secs: int
     fast_profit_exit_bps: Decimal
+    rolling_loss_window_mins: int
     neg_funding_exit_hold_h: Decimal
     neg_funding_exit_persist_h: Decimal
     neg_funding_exit_close_cost_bps: Decimal
@@ -235,6 +242,7 @@ def load_hip3_arb_plan(config_path: Path) -> Hip3ArbPlan:
             max_concurrent_pairs=risk["max_concurrent_pairs"],
             max_unhedged_usd=risk["max_unhedged_usd"],
             max_daily_loss_usd=risk["max_daily_loss_usd"],
+            max_rolling_loss_usd=risk.get("max_rolling_loss_usd"),
             max_consecutive_unhedged=risk["max_consecutive_unhedged"],
             min_entry_edge_bps=pol["min_entry_edge_bps"],
             max_oracle_divergence_bps=pol["max_oracle_divergence_bps"],
@@ -274,6 +282,18 @@ def load_hip3_arb_plan(config_path: Path) -> Hip3ArbPlan:
         if type(min_hold_secs) is not int or min_hold_secs < 0:
             raise Hip3ArbConfigError(f"policy.min_hold_secs must be non-negative int, got {min_hold_secs!r}")
 
+        rolling_loss_window_mins = risk.get("rolling_loss_window_mins", 0)
+        if type(rolling_loss_window_mins) is not int or rolling_loss_window_mins < 0:
+            raise Hip3ArbConfigError(
+                f"risk.rolling_loss_window_mins must be non-negative int, got {rolling_loss_window_mins!r}"
+            )
+        if rolling_loss_window_mins > 0 and risk.get("max_rolling_loss_usd") is None:
+            raise Hip3ArbConfigError(
+                "risk.max_rolling_loss_usd is required when risk.rolling_loss_window_mins > 0"
+            )
+
+        close_cost_bps = exact_decimal(pol["close_cost_bps"], "policy.close_cost_bps", nonnegative=True)
+
         policy_obj = Hip3ArbPolicy(
             offhours_entry_edge_bps=max(
                 exact_decimal(pol["offhours_entry_edge_bps"], "policy.offhours_entry_edge_bps", positive=True),
@@ -302,13 +322,24 @@ def load_hip3_arb_plan(config_path: Path) -> Hip3ArbPlan:
                 "policy.adverse_xyz_1s_block_bps",
                 positive=True,
             ),
-            close_cost_bps=exact_decimal(pol["close_cost_bps"], "policy.close_cost_bps", nonnegative=True),
+            close_cost_bps=close_cost_bps,
+            high_edge_entry_bps=exact_decimal(
+                pol.get("high_edge_entry_bps", "9999.0"),
+                "policy.high_edge_entry_bps",
+                positive=True,
+            ),
+            high_edge_close_cost_bps=exact_decimal(
+                pol.get("high_edge_close_cost_bps", close_cost_bps),
+                "policy.high_edge_close_cost_bps",
+                nonnegative=True,
+            ),
             min_hold_secs=min_hold_secs,
             fast_profit_exit_bps=exact_decimal(
                 pol.get("fast_profit_exit_bps", "2.0"),
                 "policy.fast_profit_exit_bps",
                 nonnegative=True,
             ),
+            rolling_loss_window_mins=rolling_loss_window_mins,
             neg_funding_exit_hold_h=exact_decimal(
                 pol["neg_funding_exit_hold_h"], "policy.neg_funding_exit_hold_h", positive=True
             ),

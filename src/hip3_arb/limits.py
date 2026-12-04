@@ -12,6 +12,7 @@ HARD_MAX_GROSS_NOTIONAL_USD = Decimal("600")
 HARD_MAX_CONCURRENT_PAIRS = 6
 HARD_MAX_UNHEDGED_USD = Decimal("60")
 HARD_MAX_DAILY_LOSS_USD = Decimal("25")
+HARD_MAX_ROLLING_LOSS_USD = Decimal("25")
 HARD_MAX_CONSECUTIVE_UNHEDGED = 3
 HARD_MIN_ENTRY_EDGE_BPS = Decimal("8.0")  # floor
 HARD_MAX_ORACLE_DIFF_BPS = Decimal("25.0")  # cap
@@ -70,6 +71,7 @@ class ClampedLimits:
     max_concurrent_pairs: int
     max_unhedged_usd: Decimal
     max_daily_loss_usd: Decimal
+    max_rolling_loss_usd: Decimal
     max_consecutive_unhedged: int
     min_entry_edge_bps: Decimal
     max_oracle_divergence_bps: Decimal
@@ -89,6 +91,7 @@ def clamp_limits(
     max_concurrent_pairs: object,
     max_unhedged_usd: object,
     max_daily_loss_usd: object,
+    max_rolling_loss_usd: object | None = None,
     max_consecutive_unhedged: object,
     min_entry_edge_bps: object,
     max_oracle_divergence_bps: object,
@@ -122,6 +125,15 @@ def clamp_limits(
     daily_loss = min(
         exact_decimal(max_daily_loss_usd, "max_daily_loss_usd", positive=True),
         HARD_MAX_DAILY_LOSS_USD,
+    )
+    rolling_loss = (
+        daily_loss
+        if max_rolling_loss_usd is None
+        else min(
+            exact_decimal(max_rolling_loss_usd, "max_rolling_loss_usd", positive=True),
+            HARD_MAX_ROLLING_LOSS_USD,
+            daily_loss,
+        )
     )
     consec_unhedged = min(
         _req_int(max_consecutive_unhedged, "max_consecutive_unhedged", 1),
@@ -161,6 +173,7 @@ def clamp_limits(
         max_concurrent_pairs=conc,
         max_unhedged_usd=unhedged,
         max_daily_loss_usd=daily_loss,
+        max_rolling_loss_usd=rolling_loss,
         max_consecutive_unhedged=consec_unhedged,
         min_entry_edge_bps=min_entry,
         max_oracle_divergence_bps=max_oracle,

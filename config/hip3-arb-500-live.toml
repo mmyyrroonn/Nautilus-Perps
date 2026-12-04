@@ -8,20 +8,22 @@ log_dir = "reports/hip3_arb"
 
 [universe]
 # Blacklisted pairs (UNITREE, SOXL, SKHX, NVDA) and io:ANTH are forbidden by src/hip3_arb/limits.py
-para_pairs = ["ANTH_SHARE", "NET", "IREN", "TTWO", "AVGO", "RDDT", "LRCX", "AAOI", "CRWD"]
+para_pairs = ["ANTH_SHARE", "NET", "IREN", "TTWO", "AVGO", "AAOI", "CRWD", "SMH"]
 io_pairs = []
-pair_clip_overrides_usd = { TTWO = "20", LRCX = "20", CRWD = "20" }
+pair_clip_overrides_usd = { TTWO = "20" }
 
 [policy]
-min_entry_edge_bps = "12.0"
-offhours_entry_edge_bps = "16.0"
+min_entry_edge_bps = "12.5"
+offhours_entry_edge_bps = "13.5"
 weekend_entry_edge_bps = "15.0"
 io_min_entry_edge_bps = "16.0"
-bulk_entry_edge_bps = "18.0"
-lead_lag_boost_bps = "2.0"
+bulk_entry_edge_bps = "25.0"
+lead_lag_boost_bps = "0.0"
 lead_lag_xyz_1s_bps = "1.5"
 adverse_xyz_1s_block_bps = "4.0"
 close_cost_bps = "1.0"
+high_edge_entry_bps = "14.0"
+high_edge_close_cost_bps = "2.5"
 min_hold_secs = 20
 fast_profit_exit_bps = "2.0"
 max_oracle_divergence_bps = "15.0"
@@ -31,23 +33,25 @@ neg_funding_exit_persist_h = "2.0"
 neg_funding_exit_close_cost_bps = "4.0"
 max_hold_hours = 24
 max_hold_exit_close_cost_bps = "10.0"
-thin_ioc_slippage_bps = "10.0"
-xyz_ioc_slippage_bps = "15.0"
+thin_ioc_slippage_bps = "6.0"
+xyz_ioc_slippage_bps = "10.0"
 serial_thin_entry_slippage_bps = "4.0"
 serial_thin_exit_slippage_bps = "3.0"
-serial_xyz_hedge_slippage_bps = "20.0"
+serial_xyz_hedge_slippage_bps = "15.0"
 recover_min_edge_bps = "6.0"
 max_l1_fraction = "0.8"
-pair_cooldown_secs = 10
+pair_cooldown_secs = 2
 taker_fee_bps_per_leg = "0.90"
 
 [risk]
-clip_notional_usd = "25"
-max_pair_notional_usd = "50"
+clip_notional_usd = "30"
+max_pair_notional_usd = "90"
 max_gross_notional_usd = "300"
-max_concurrent_pairs = 4
+max_concurrent_pairs = 5
 max_unhedged_usd = "40"
-max_daily_loss_usd = "10"
+max_daily_loss_usd = "5"
+rolling_loss_window_mins = 15
+max_rolling_loss_usd = "2.0"
 max_consecutive_unhedged = 2
 target_isolated_leverage = 3
 min_start_usdc = "200"
