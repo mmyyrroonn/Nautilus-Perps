@@ -146,7 +146,7 @@ def main(argv: list[str] | None = None) -> int:
         ledger=ledger,
         account_address=acct_addr,
         exec_client=exec_client,
-        execute_live=(mode == "live" and args.execute_live),
+        execute_live=((mode == "live" or args.flatten) and args.execute_live),
     )
 
     async def _runner() -> int:
