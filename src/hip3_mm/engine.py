@@ -222,8 +222,16 @@ def apply_fill_to_inventory(
         closed_pnl = Decimal("0")
         if abs(new_szi) < lot_step:
             return CoinInventory(), Decimal("0")
-        new_entry = (abs(start_pos) * inv.entry_px + sz * px) / abs(new_szi)
-        new_opened = ts_ms if abs(start_pos) < lot_step else (inv.opened_ms or ts_ms)
+        if abs(start_pos) < lot_step:
+            new_entry = px
+            new_opened = ts_ms
+        elif inv.entry_px > 0:
+            new_entry = (abs(start_pos) * inv.entry_px + sz * px) / abs(new_szi)
+            new_opened = inv.opened_ms or ts_ms
+        else:
+            # Never fabricate a partial fill average with $0 for an unrecorded prior lot.
+            new_entry = Decimal("0")
+            new_opened = inv.opened_ms or ts_ms
         return CoinInventory(szi=new_szi, entry_px=new_entry, opened_ms=new_opened), closed_pnl
 
     closed_sz = min(abs(start_pos), sz)
@@ -279,6 +287,10 @@ class Hip3MmRuntime:
         self.coin_locks: dict[str, asyncio.Lock] = {}
         self.in_flight_tasks: set[asyncio.Task[None]] = set()
         self.stop_event = asyncio.Event()
+        self._quoting_active = False
+        self._reconnect_sync_needed = False
+        self._reconcile_lock = asyncio.Lock()
+        self._last_halt_reconcile_ms = 0
         self._exec_in_flight = 0
         self._exec_epoch = 0
         self._fill_epoch = 0
@@ -315,6 +327,7 @@ class Hip3MmRuntime:
 
         self.abstraction = ""
         self.start_equity_usd: Decimal | None = None
+        self.total_start_equity_usd: Decimal | None = None
         self.md_bbo_count = 0
         self.md_trade_count = 0
 
@@ -371,6 +384,18 @@ class Hip3MmRuntime:
         for is_buy, rem_sz, _, _, _ in self._pending_fill_reserves.get(coin, {}).values():
             delta += rem_sz if is_buy else -rem_sz
         return delta
+
+    def _pending_fill_entry_px(self, coin: str, eff_szi: Decimal) -> Decimal:
+        if eff_szi == 0:
+            return Decimal("0")
+        want_buy = eff_szi > 0
+        tot_sz = Decimal("0")
+        tot_ntl = Decimal("0")
+        for is_buy, rem_sz, order_px, _, _ in self._pending_fill_reserves.get(coin, {}).values():
+            if is_buy == want_buy and rem_sz > 0 and order_px > 0:
+                tot_sz += rem_sz
+                tot_ntl += rem_sz * order_px
+        return tot_ntl / tot_sz if tot_sz > 0 else Decimal("0")
 
     def _mark_absorbed_oid(self, oid: int) -> None:
         if oid in self._absorbed_oids:
@@ -580,24 +605,80 @@ class Hip3MmRuntime:
             await self.exec_client.connect()
             return
 
+        today = utc_day_from_ms(int(time.time() * 1000))
+        daily = self.ledger.get_or_init_daily(today)
+        daily_was_halted = daily.halted
+        daily_was_reason = daily.halt_reason
+        total_was_halted, total_was_reason = self.ledger.is_total_halted()
+        existing_day_base = daily.start_equity_usd
+        existing_total_base = self.ledger.get_total_start_equity()
+
+        # Persist observed equity breaches against existing baselines before fill-history I/O can time out.
+        if (
+            existing_total_base is not None
+            and (usable_eq - existing_total_base) <= -self.plan.limits.max_total_loss_usd
+            and not self.ledger.is_total_halted()[0]
+        ):
+            self.ledger.set_total_halted(f"total_equity_loss:{usable_eq - existing_total_base:.2f}")
+        if (
+            existing_day_base is not None
+            and (usable_eq - existing_day_base) <= -self.plan.limits.max_daily_loss_usd
+            and not daily.halted
+        ):
+            self.ledger.set_halted(today, f"equity_loss:{usable_eq - existing_day_base:.2f}")
+
+        saved_sync = self.ledger.get_meta_int("last_live_fill_sync_ms")
+        if saved_sync is not None:
+            total_before_sync = self.ledger.is_total_halted()[0]
+            await self._sync_live_fills(max(0, saved_sync - 5000))
+            if not total_before_sync and self.ledger.is_total_halted()[0]:
+                total_was_halted, total_was_reason = self.ledger.is_total_halted()
+
+        daily = self.ledger.get_or_init_daily(today)
+        total_realized = self.ledger.get_total_realized_pnl_usd("live")
+        if total_realized <= -self.plan.limits.max_total_loss_usd and not self.ledger.is_total_halted()[0]:
+            self.ledger.set_total_halted(f"total_realized_loss:{total_realized:.2f}")
+        if (
+            daily.realized_pnl_usd <= -self.plan.limits.max_daily_loss_usd
+            and not daily.halted
+        ):
+            self.ledger.set_halted(today, f"daily_realized_loss:{daily.realized_pnl_usd:.2f}")
+
         if usable_eq < self.plan.limits.min_start_equity_usd:
             raise RuntimeError(
                 f"Refusing live start: usable equity ${usable_eq:.2f} < min_start_equity_usd ${self.plan.limits.min_start_equity_usd}"
             )
-        today = utc_day_from_ms(int(time.time() * 1000))
-        daily = self.ledger.get_or_init_daily(today)
-        if daily.halted:
-            raise RuntimeError(
-                f"Refusing live start: UTC day {today} already halted ({daily.halt_reason})"
-            )
+
         self.start_equity_usd = self.ledger.ensure_daily_start_equity(today, usable_eq)
         eq_delta = usable_eq - self.start_equity_usd
+        self.total_start_equity_usd = self.ledger.ensure_total_start_equity(usable_eq)
+        total_eq_delta = usable_eq - self.total_start_equity_usd
+
+        if daily_was_halted:
+            raise RuntimeError(
+                f"Refusing live start: UTC day {today} already halted ({daily_was_reason})"
+            )
+        if total_was_halted:
+            raise RuntimeError(f"Refusing live start: cumulative loss halt active ({total_was_reason})")
         if eq_delta <= -self.plan.limits.max_daily_loss_usd:
-            reason = f"equity_loss:{eq_delta:.2f}"
-            self.ledger.set_halted(today, reason)
             raise RuntimeError(
                 f"Refusing live start: daily equity drawdown ${eq_delta:.2f} "
                 f"(vs ${self.start_equity_usd:.2f}) breaches max_daily_loss_usd ${self.plan.limits.max_daily_loss_usd}"
+            )
+        if total_eq_delta <= -self.plan.limits.max_total_loss_usd:
+            raise RuntimeError(
+                f"Refusing live start: cumulative equity drawdown ${total_eq_delta:.2f} "
+                f"(vs ${self.total_start_equity_usd:.2f}) breaches max_total_loss_usd ${self.plan.limits.max_total_loss_usd}"
+            )
+        if total_realized <= -self.plan.limits.max_total_loss_usd:
+            raise RuntimeError(
+                f"Refusing live start: cumulative realized PnL ${total_realized:.2f} "
+                f"breaches max_total_loss_usd ${self.plan.limits.max_total_loss_usd}"
+            )
+        if daily.realized_pnl_usd <= -self.plan.limits.max_daily_loss_usd:
+            raise RuntimeError(
+                f"Refusing live start: daily realized PnL ${daily.realized_pnl_usd:.2f} "
+                f"breaches max_daily_loss_usd ${self.plan.limits.max_daily_loss_usd}"
             )
 
         if not allow_positions:
@@ -634,6 +715,9 @@ class Hip3MmRuntime:
                 adjusted.append(
                     f"{coin}:{'cross' if desired_cross else 'iso'}:{cur_val}x->{desired_lev}x"
                 )
+
+        if self.ledger.get_meta_int("last_live_fill_sync_ms") is None:
+            self.ledger.set_meta_int("last_live_fill_sync_ms", self._session_start_ms)
 
         self._log(
             f"[preflight] LIVE OK | acct={self.account_address} abstraction={abstraction} "
@@ -718,12 +802,17 @@ class Hip3MmRuntime:
         cfg = self.coins_cfg[coin]
         now_utc = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
         daily = self.ledger.get_or_init_daily(utc_day_from_ms(now_ms))
+        total_halted, _ = self.ledger.is_total_halted()
         xyz_bbo = self.quotes.get(meta.xyz_twin) if meta.xyz_twin else None
         xyz_hist = self.xyz_mid_hist.get(meta.xyz_twin, ()) if meta.xyz_twin else ()
         gm_stale = (now_ms - self._last_growth_mode_ok_ms) > self._gm_max_age_ms()
-        md_unavailable = (coin in self._md_blocked_coins) or (
-            bool(meta.xyz_twin) and meta.xyz_twin in self._md_blocked_coins
+        md_unavailable = (
+            (coin in self._md_blocked_coins)
+            or (bool(meta.xyz_twin) and meta.xyz_twin in self._md_blocked_coins)
+            or self._reconnect_sync_needed
         )
+        pend_delta = self._pending_fill_delta_szi(coin)
+        eff_szi = self.inventory.get(coin, CoinInventory()).szi + pend_delta
 
         return evaluate_coin_quotes(
             coin_meta=meta,
@@ -739,7 +828,8 @@ class Hip3MmRuntime:
             coin_cooldown_until_ms=self.coin_cooldown_until_ms.get(coin),
             growth_mode_lost_ms=self.growth_mode_lost_ms.get(coin),
             growth_mode_stale=gm_stale,
-            pending_fill_delta_szi=self._pending_fill_delta_szi(coin),
+            pending_fill_delta_szi=pend_delta,
+            pending_entry_px=self._pending_fill_entry_px(coin, eff_szi),
             md_unavailable=md_unavailable,
             ambiguous_cancel_pending=bool(self._ambiguous_cancel_reserves.get(coin)),
             blackout_windows=self.plan.blackout_windows,
@@ -748,7 +838,7 @@ class Hip3MmRuntime:
             quote_stale_ms=int(self.plan.runtime.quote_stale_secs * Decimal("1000")),
             now_ms=now_ms,
             now_utc=now_utc,
-            halted=daily.halted,
+            halted=(daily.halted or total_halted),
         )
 
     async def _cancel_all_live_mm_orders(
@@ -1017,17 +1107,38 @@ class Hip3MmRuntime:
                             reduce_only=des.reduce_only,
                             placed_ms=now_ms,
                         )
-                elif st.status == "error" and st.error and "alo" not in st.error.lower():
-                    self._log(f"[order_err] {coin} {des.slot}: {st.error}")
+                elif st.status == "error" and st.error:
+                    err_l = st.error.lower()
+                    if "alo" not in err_l and "post only" not in err_l:
+                        self._log(f"[order_err] {coin} {des.slot}: {st.error}")
         finally:
             self._exec_in_flight -= 1
             self._exec_epoch += 1
 
-    def _check_paper_daily_loss(self, ts_ms: int) -> None:
+    def _check_realized_loss_caps(self, ts_ms: int, mode: str) -> bool:
         utc_day = utc_day_from_ms(ts_ms)
         daily = self.ledger.get_or_init_daily(utc_day)
+        new_halt = False
         if daily.realized_pnl_usd <= -self.plan.limits.max_daily_loss_usd and not daily.halted:
-            self.ledger.set_halted(utc_day, f"paper_daily_loss:{daily.realized_pnl_usd:.2f}")
+            prefix = "paper_daily_loss" if mode == "paper" else "daily_realized_loss"
+            self.ledger.set_halted(utc_day, f"{prefix}:{daily.realized_pnl_usd:.2f}")
+            if mode != "paper":
+                self._log(f"[KILL] Daily realized PnL {daily.realized_pnl_usd:.2f} breached loss cap")
+            new_halt = True
+        total_realized = self.ledger.get_total_realized_pnl_usd(mode)
+        if total_realized <= -self.plan.limits.max_total_loss_usd and not self.ledger.is_total_halted()[0]:
+            prefix = "paper_total_realized_loss" if mode == "paper" else "total_realized_loss"
+            self.ledger.set_total_halted(f"{prefix}:{total_realized:.2f}")
+            if mode != "paper":
+                self._log(
+                    f"[KILL] Cumulative realized PnL {total_realized:.2f} breached total loss cap "
+                    f"-{self.plan.limits.max_total_loss_usd}"
+                )
+            new_halt = True
+        return new_halt
+
+    def _check_paper_daily_loss(self, ts_ms: int) -> None:
+        self._check_realized_loss_caps(ts_ms, "paper")
 
     def _sync_coin_paper(self, coin: str, plan_res: QuoteActionPlan, bbo: BboQuote, now_ms: int) -> None:
         meta = self.coins_meta[coin]
@@ -1326,11 +1437,14 @@ class Hip3MmRuntime:
                 opened_ms=new_inv.opened_ms,
                 updated_ms=ts_ms,
             )
-        utc_day = utc_day_from_ms(ts_ms)
-        daily = self.ledger.get_or_init_daily(utc_day)
-        if daily.realized_pnl_usd <= -self.plan.limits.max_daily_loss_usd and not daily.halted:
-            self.ledger.set_halted(utc_day, f"daily_realized_loss:{daily.realized_pnl_usd:.2f}")
-            self._log(f"[KILL] Daily realized PnL {daily.realized_pnl_usd:.2f} breached loss cap")
+        new_halt = self._check_realized_loss_caps(ts_ms, "live")
+        if new_halt and self._quoting_active and not self.stop_event.is_set():
+            now_day = utc_day_from_ms(int(time.time() * 1000))
+            if self.ledger.get_or_init_daily(now_day).halted or self.ledger.is_total_halted()[0]:
+                with suppress(RuntimeError):
+                    asyncio.get_running_loop()
+                    for c in self.coins_meta:
+                        self._schedule_coin_update(c)
         return [coin]
 
     def _absorb_prior_reserves(self, coin: str, gap: Decimal, lot_step: Decimal) -> None:
@@ -1495,201 +1609,266 @@ class Hip3MmRuntime:
         return ordered
 
     async def _run_periodic_reconcile(self) -> None:
-        now_ms = int(time.time() * 1000)
-        utc_day = utc_day_from_ms(now_ms)
-        daily = self.ledger.get_or_init_daily(utc_day)
-        gross = self._portfolio_gross_usd()
-
-        if not self.execute_live:
-            pos_str = {c: str(inv.szi) for c, inv in self.inventory.items() if inv.szi != 0}
-            self._log(
-                f"[paper_hb] bbo={self.md_bbo_count} trades={self.md_trade_count} gross=${gross:.1f} "
-                f"mk_vol=${daily.maker_vol_usd:.0f} fills={daily.maker_fills}+{daily.taker_fills} "
-                f"pnl=${daily.realized_pnl_usd:+.4f} pos={pos_str}"
-            )
+        if self._reconcile_lock.locked():
             return
-
-        assert self.exec_client is not None
-        try:
-            epoch_before = self._exec_epoch
-            fill_epoch_before = self._fill_epoch
-            reserve_epoch_before = self._reserve_epoch
-            pend_snapshot = {
-                c: {sl: pend[0].lower() for sl, pend in self.pending_slots.get(c, {}).items()}
-                for c in self.coins_meta
-            }
-            busy_before = self._exec_in_flight > 0 or any(lk.locked() for lk in self.coin_locks.values())
-            _, total_eq, exch_positions, open_orders = await asyncio.to_thread(self.fetch_exchange_snapshot)
-
-            day_base = self.ledger.ensure_daily_start_equity(utc_day, total_eq)
-            self.start_equity_usd = day_base
-            eq_delta = total_eq - day_base
-            if eq_delta <= -self.plan.limits.max_daily_loss_usd and not daily.halted:
-                self.ledger.set_halted(utc_day, f"equity_loss:{eq_delta:.2f}")
-                self._log(f"[KILL] Equity drawdown ${eq_delta:.2f} (vs ${day_base:.2f}) triggered daily halt")
-                await self._cancel_all_live_mm_orders()
-                for c in list(self.coins_meta):
-                    if self.inventory.get(c, CoinInventory()).szi != 0:
-                        self._schedule_coin_update(c)
-
-            # Fetch fills off-thread and apply SQLite/inventory mutations strictly on the event loop.
-            since_ms = max(0, self._last_rest_fill_sync_ms - 5000)
-            await self._sync_live_fills(since_ms)
-
-            busy_after = (
-                self._exec_in_flight > 0
-                or self._exec_epoch != epoch_before
-                or any(lk.locked() for lk in self.coin_locks.values())
-            )
-            rec_tag = ""
-            resync_coins: list[str] = []
-            if not busy_before and not busy_after:
-                local_oids = {
-                    ro.oid: (coin, slot)
-                    for coin, slots in self.resting_orders.items()
-                    for slot, ro in slots.items()
-                }
-                exch_oids: set[int] = set()
-                orphan_entries: list[tuple[int, int, str]] = []
-                foreign_coins: list[str] = []
-                for oo in open_orders:
-                    coin = str(oo.get("coin", ""))
-                    if coin not in self.coins_meta:
-                        continue
-                    oid = int(oo["oid"])
-                    cloid = oo.get("cloid")
-                    exch_oids.add(oid)
-                    if not is_mm_cloid(cloid):
-                        foreign_coins.append(coin)
-                    elif oid not in local_oids:
-                        orphan_entries.append(
-                            (
-                                self.coins_meta[coin].asset,
-                                oid,
-                                cloid.lower() if isinstance(cloid, str) else "",
-                            )
-                        )
-
-                still_open_cloids = {cl for _, _, cl in orphan_entries if cl}
-                if foreign_coins:
-                    self.ledger.set_halted(utc_day, f"foreign_open_order:{sorted(set(foreign_coins))}")
-                    self._log(f"[HALT] Foreign open orders detected on {sorted(set(foreign_coins))}")
-                    await self._cancel_all_live_mm_orders()
-                elif orphan_entries:
-                    try:
-                        c_out = await self.exec_client.cancel_orders(
-                            [(asset, oid) for asset, oid, _ in orphan_entries]
-                        )
-                        for (_, _, cl), st in zip(orphan_entries, c_out.statuses):
-                            if cl and (
-                                st.ok
-                                or (
-                                    st.error
-                                    and ("already" in st.error.lower() or "never" in st.error.lower())
-                                )
-                            ):
-                                still_open_cloids.discard(cl)
-                        self.ledger.emit_event(
-                            "orphan_cancels",
-                            {"count": len(orphan_entries), "statuses": list(c_out.raw_statuses)},
-                        )
-                    except Exception as exc:
-                        self._log(f"[orphan_cancel_err] {type(exc).__name__}: {exc}")
-
-                # Only clear pending_slots entries that existed BEFORE the snapshot and are absent on exchange.
-                for c in self.coins_meta:
-                    ps = self.pending_slots.get(c, {})
-                    snap_c = pend_snapshot.get(c, {})
-                    for sl, (p_cloid, _, _, _) in list(ps.items()):
-                        cl_low = p_cloid.lower()
-                        if snap_c.get(sl) == cl_low and cl_low not in still_open_cloids:
-                            ps.pop(sl, None)
-
-                still_idle = (
-                    self._exec_in_flight == 0
-                    and self._exec_epoch == epoch_before
-                    and not any(lk.locked() for lk in self.coin_locks.values())
-                )
-                if still_idle:
-                    for oid, (c, sl) in local_oids.items():
-                        if oid not in exch_oids:
-                            cur = self.resting_orders[c].get(sl)
-                            if cur is not None and cur.oid == oid:
-                                self.resting_orders[c].pop(sl, None)
-                                resync_coins.append(c)
-
-                    # Only reconcile positions if no new fill arrived after fetch_exchange_snapshot started.
-                    if self._fill_epoch == fill_epoch_before:
-                        for coin, meta in self.coins_meta.items():
-                            lot_step = Decimal(10) ** (-meta.sz_decimals)
-                            ex_inv = exch_positions.get(coin, CoinInventory())
-                            loc_inv = self.inventory.get(coin, CoinInventory())
-                            size_differs = abs(ex_inv.szi - loc_inv.szi) >= lot_step
-                            entry_differs = (
-                                abs(ex_inv.szi) >= lot_step
-                                and ex_inv.entry_px > 0
-                                and ex_inv.entry_px != loc_inv.entry_px
-                            )
-                            if size_differs or entry_differs:
-                                new_opened = (
-                                    loc_inv.opened_ms
-                                    if (
-                                        not size_differs
-                                        and loc_inv.opened_ms is not None
-                                        and (loc_inv.szi > 0) == (ex_inv.szi > 0)
-                                    )
-                                    else ex_inv.opened_ms
-                                )
-                                synced_inv = CoinInventory(
-                                    szi=ex_inv.szi,
-                                    entry_px=ex_inv.entry_px,
-                                    opened_ms=new_opened,
-                                    unrealized_pnl=ex_inv.unrealized_pnl,
-                                )
-                                self.inventory[coin] = synced_inv
-                                self.ledger.upsert_position(
-                                    coin=coin,
-                                    szi=synced_inv.szi,
-                                    entry_px=synced_inv.entry_px,
-                                    opened_ms=synced_inv.opened_ms,
-                                    updated_ms=now_ms,
-                                )
-                                self.ledger.emit_event(
-                                    "inventory_resync",
-                                    {
-                                        "coin": coin,
-                                        "local_szi": str(loc_inv.szi),
-                                        "exch_szi": str(ex_inv.szi),
-                                        "local_entry_px": str(loc_inv.entry_px),
-                                        "exch_entry_px": str(ex_inv.entry_px),
-                                    },
-                                )
-                                resync_coins.append(coin)
-                            if self._reserve_epoch == reserve_epoch_before:
-                                self._pending_fill_reserves.pop(coin, None)
-                                amb = self._ambiguous_cancel_reserves.get(coin)
-                                if amb:
-                                    for a_oid in [k for k in amb if k not in exch_oids]:
-                                        amb.pop(a_oid, None)
-                                        resync_coins.append(coin)
-                    else:
-                        rec_tag = " pos_sync=deferred_new_fill"
-                else:
-                    rec_tag = " pos_sync=skipped_exec_during_cancel"
-            else:
-                rec_tag = " rec=skipped_in_flight"
-
+        async with self._reconcile_lock:
+            now_ms = int(time.time() * 1000)
+            utc_day = utc_day_from_ms(now_ms)
             daily = self.ledger.get_or_init_daily(utc_day)
-            pong_cnt = self.exec_client.pong_count if self.exec_client else 0
-            self._log(
-                f"[heartbeat] bbo={self.md_bbo_count} eq=${total_eq:.2f} gross=${self._portfolio_gross_usd():.1f} "
-                f"mk_vol=${daily.maker_vol_usd:.0f} pnl=${daily.realized_pnl_usd:+.4f} "
-                f"pongs={pong_cnt} halted={daily.halted}{rec_tag}"
-            )
-            for c in sorted(set(resync_coins)):
-                await self._on_coin_update(c)
-        except Exception as exc:
-            self._log(f"[reconcile_warn] {type(exc).__name__}: {exc}")
+            gross = self._portfolio_gross_usd()
+
+            if not self.execute_live:
+                pos_str = {c: str(inv.szi) for c, inv in self.inventory.items() if inv.szi != 0}
+                self._log(
+                    f"[paper_hb] bbo={self.md_bbo_count} trades={self.md_trade_count} gross=${gross:.1f} "
+                    f"mk_vol=${daily.maker_vol_usd:.0f} fills={daily.maker_fills}+{daily.taker_fills} "
+                    f"pnl=${daily.realized_pnl_usd:+.4f} pos={pos_str}"
+                )
+                return
+
+            assert self.exec_client is not None
+            try:
+                epoch_before = self._exec_epoch
+                fill_epoch_before = self._fill_epoch
+                reserve_epoch_before = self._reserve_epoch
+                pend_snapshot = {
+                    c: {sl: pend[0].lower() for sl, pend in self.pending_slots.get(c, {}).items()}
+                    for c in self.coins_meta
+                }
+                busy_before = self._exec_in_flight > 0 or any(lk.locked() for lk in self.coin_locks.values())
+                _, total_eq, exch_positions, open_orders = await asyncio.to_thread(self.fetch_exchange_snapshot)
+
+                day_base = self.ledger.ensure_daily_start_equity(utc_day, total_eq)
+                self.start_equity_usd = day_base
+                eq_delta = total_eq - day_base
+                daily_breached = eq_delta <= -self.plan.limits.max_daily_loss_usd and not daily.halted
+                if daily_breached:
+                    self.ledger.set_halted(utc_day, f"equity_loss:{eq_delta:.2f}")
+                    self._log(f"[KILL] Equity drawdown ${eq_delta:.2f} (vs ${day_base:.2f}) triggered daily halt")
+
+                total_base = self.ledger.ensure_total_start_equity(total_eq)
+                self.total_start_equity_usd = total_base
+                total_eq_delta = total_eq - total_base
+                total_breached = total_eq_delta <= -self.plan.limits.max_total_loss_usd and not self.ledger.is_total_halted()[0]
+                if total_breached:
+                    self.ledger.set_total_halted(f"total_equity_loss:{total_eq_delta:.2f}")
+                    self._log(f"[KILL] Cumulative equity drawdown ${total_eq_delta:.2f} (vs ${total_base:.2f}) triggered total halt")
+
+                if daily_breached or total_breached:
+                    await self._cancel_all_live_mm_orders()
+                    for c in list(self.coins_meta):
+                        if self.inventory.get(c, CoinInventory()).szi != 0:
+                            self._schedule_coin_update(c)
+
+                # Fetch fills off-thread and apply SQLite/inventory mutations strictly on the event loop.
+                since_ms = max(0, self._last_rest_fill_sync_ms - 5000)
+                await self._sync_live_fills(since_ms)
+                self._reconnect_sync_needed = False
+
+                busy_after = (
+                    self._exec_in_flight > 0
+                    or self._exec_epoch != epoch_before
+                    or any(lk.locked() for lk in self.coin_locks.values())
+                )
+                rec_tag = ""
+                resync_coins: list[str] = []
+                exch_flat_confirmed = False
+                if not busy_before and not busy_after:
+                    local_oids = {
+                        ro.oid: (coin, slot)
+                        for coin, slots in self.resting_orders.items()
+                        for slot, ro in slots.items()
+                    }
+                    exch_oids: set[int] = set()
+                    orphan_entries: list[tuple[int, int, str]] = []
+                    foreign_coins: list[str] = []
+                    for oo in open_orders:
+                        coin = str(oo.get("coin", ""))
+                        if coin not in self.coins_meta:
+                            continue
+                        oid = int(oo["oid"])
+                        cloid = oo.get("cloid")
+                        exch_oids.add(oid)
+                        if not is_mm_cloid(cloid):
+                            foreign_coins.append(coin)
+                        elif oid not in local_oids:
+                            orphan_entries.append(
+                                (
+                                    self.coins_meta[coin].asset,
+                                    oid,
+                                    cloid.lower() if isinstance(cloid, str) else "",
+                                )
+                            )
+
+                    still_open_cloids = {cl for _, _, cl in orphan_entries if cl}
+                    if foreign_coins:
+                        self.ledger.set_halted(utc_day, f"foreign_open_order:{sorted(set(foreign_coins))}")
+                        self._log(f"[HALT] Foreign open orders detected on {sorted(set(foreign_coins))}")
+                        await self._cancel_all_live_mm_orders()
+                    elif orphan_entries:
+                        try:
+                            c_out = await self.exec_client.cancel_orders(
+                                [(asset, oid) for asset, oid, _ in orphan_entries]
+                            )
+                            for (_, _, cl), st in zip(orphan_entries, c_out.statuses):
+                                if cl and (
+                                    st.ok
+                                    or (
+                                        st.error
+                                        and ("already" in st.error.lower() or "never" in st.error.lower())
+                                    )
+                                ):
+                                    still_open_cloids.discard(cl)
+                            self.ledger.emit_event(
+                                "orphan_cancels",
+                                {"count": len(orphan_entries), "statuses": list(c_out.raw_statuses)},
+                            )
+                        except Exception as exc:
+                            self._log(f"[orphan_cancel_err] {type(exc).__name__}: {exc}")
+
+                    # Only clear pending_slots entries that existed BEFORE the snapshot and are absent on exchange.
+                    for c in self.coins_meta:
+                        ps = self.pending_slots.get(c, {})
+                        snap_c = pend_snapshot.get(c, {})
+                        for sl, (p_cloid, _, _, _) in list(ps.items()):
+                            cl_low = p_cloid.lower()
+                            if snap_c.get(sl) == cl_low and cl_low not in still_open_cloids:
+                                ps.pop(sl, None)
+
+                    still_idle = (
+                        self._exec_in_flight == 0
+                        and self._exec_epoch == epoch_before
+                        and not any(lk.locked() for lk in self.coin_locks.values())
+                    )
+                    if still_idle:
+                        for oid, (c, sl) in local_oids.items():
+                            if oid not in exch_oids:
+                                cur = self.resting_orders[c].get(sl)
+                                if cur is not None and cur.oid == oid:
+                                    self.resting_orders[c].pop(sl, None)
+                                    resync_coins.append(c)
+
+                        # Only reconcile positions if no new fill arrived after fetch_exchange_snapshot started.
+                        if self._fill_epoch == fill_epoch_before:
+                            for coin, meta in self.coins_meta.items():
+                                lot_step = Decimal(10) ** (-meta.sz_decimals)
+                                ex_inv = exch_positions.get(coin, CoinInventory())
+                                loc_inv = self.inventory.get(coin, CoinInventory())
+                                size_differs = abs(ex_inv.szi - loc_inv.szi) >= lot_step
+                                entry_differs = (
+                                    abs(ex_inv.szi) >= lot_step
+                                    and ex_inv.entry_px > 0
+                                    and ex_inv.entry_px != loc_inv.entry_px
+                                )
+                                if size_differs or entry_differs:
+                                    new_opened = (
+                                        loc_inv.opened_ms
+                                        if (
+                                            not size_differs
+                                            and loc_inv.opened_ms is not None
+                                            and (loc_inv.szi > 0) == (ex_inv.szi > 0)
+                                        )
+                                        else ex_inv.opened_ms
+                                    )
+                                    synced_inv = CoinInventory(
+                                        szi=ex_inv.szi,
+                                        entry_px=ex_inv.entry_px,
+                                        opened_ms=new_opened,
+                                        unrealized_pnl=ex_inv.unrealized_pnl,
+                                    )
+                                    self.inventory[coin] = synced_inv
+                                    self.ledger.upsert_position(
+                                        coin=coin,
+                                        szi=synced_inv.szi,
+                                        entry_px=synced_inv.entry_px,
+                                        opened_ms=synced_inv.opened_ms,
+                                        updated_ms=now_ms,
+                                    )
+                                    self.ledger.emit_event(
+                                        "inventory_resync",
+                                        {
+                                            "coin": coin,
+                                            "local_szi": str(loc_inv.szi),
+                                            "exch_szi": str(ex_inv.szi),
+                                            "local_entry_px": str(loc_inv.entry_px),
+                                            "exch_entry_px": str(ex_inv.entry_px),
+                                        },
+                                    )
+                                    resync_coins.append(coin)
+                                if self._reserve_epoch == reserve_epoch_before:
+                                    self._pending_fill_reserves.pop(coin, None)
+                                    amb = self._ambiguous_cancel_reserves.get(coin)
+                                    if amb:
+                                        for a_oid in [k for k in amb if k not in exch_oids]:
+                                            amb.pop(a_oid, None)
+                                            resync_coins.append(coin)
+                            tracked_open_orders = any(
+                                str(oo.get("coin", "")) in self.coins_meta for oo in open_orders
+                            )
+                            tracked_exch_positions = any(
+                                abs(exch_positions.get(c, CoinInventory()).szi) >= Decimal(10) ** (-m.sz_decimals)
+                                for c, m in self.coins_meta.items()
+                            )
+                            exch_flat_confirmed = (
+                                not tracked_open_orders
+                                and not tracked_exch_positions
+                                and not resync_coins
+                                and self._reserve_epoch == reserve_epoch_before
+                                and self._exec_epoch == epoch_before
+                                and self._exec_in_flight == 0
+                            )
+                        else:
+                            rec_tag = " pos_sync=deferred_new_fill"
+                    else:
+                        rec_tag = " pos_sync=skipped_exec_during_cancel"
+                else:
+                    rec_tag = " rec=skipped_in_flight"
+
+                daily = self.ledger.get_or_init_daily(utc_day)
+                total_halted_now, _ = self.ledger.is_total_halted()
+                pong_cnt = self.exec_client.pong_count if self.exec_client else 0
+                self._log(
+                    f"[heartbeat] bbo={self.md_bbo_count} eq=${total_eq:.2f} gross=${self._portfolio_gross_usd():.1f} "
+                    f"mk_vol=${daily.maker_vol_usd:.0f} pnl=${daily.realized_pnl_usd:+.4f} "
+                    f"pongs={pong_cnt} halted={daily.halted or total_halted_now}{rec_tag}"
+                )
+                for c in sorted(set(resync_coins)):
+                    await self._on_coin_update(c)
+                self._maybe_stop_if_halted_and_flat(utc_day, exch_flat_confirmed=exch_flat_confirmed)
+            except Exception as exc:
+                self._log(f"[reconcile_warn] {type(exc).__name__}: {exc}")
+
+    def _is_locally_flat_for_halt(self) -> bool:
+        if self._exec_in_flight > 0 or any(lk.locked() for lk in self.coin_locks.values()):
+            return False
+        for coin, meta in self.coins_meta.items():
+            lot_step = Decimal(10) ** (-meta.sz_decimals)
+            eff_szi = self.inventory.get(coin, CoinInventory()).szi + self._pending_fill_delta_szi(coin)
+            if abs(eff_szi) >= lot_step:
+                return False
+            if (
+                self.resting_orders.get(coin)
+                or self.pending_slots.get(coin)
+                or self._pending_fill_reserves.get(coin)
+                or self._ambiguous_cancel_reserves.get(coin)
+            ):
+                return False
+        return True
+
+    def _maybe_stop_if_halted_and_flat(
+        self, utc_day: str, *, exch_flat_confirmed: bool = False
+    ) -> None:
+        if not self.plan.policy.exit_on_halt_when_flat or self.stop_event.is_set():
+            return
+        is_halted = self.ledger.get_or_init_daily(utc_day).halted or self.ledger.is_total_halted()[0]
+        if not is_halted:
+            return
+        if self.execute_live and not exch_flat_confirmed:
+            return
+        if not self._is_locally_flat_for_halt():
+            return
+        self._log("[KILL_EXIT] Halted and flat (0 positions, 0 open orders) — stopping process for review.")
+        self.stop_event.set()
 
     async def _sleep_or_stop(self, secs: float) -> None:
         with suppress(asyncio.TimeoutError):
@@ -1701,11 +1880,17 @@ class Hip3MmRuntime:
             await self._sleep_or_stop(1.0)
             if self.stop_event.is_set():
                 break
-            # Drive stale-quote, blackout, Growth Mode expiry, and slow-bleed checks without REST stalls.
+            # Drive stale-quote, blackout, Growth Mode expiry, unwind decay, and halt exit checks without REST stalls.
             now_ms = int(time.time() * 1000)
+            utc_day = utc_day_from_ms(now_ms)
             now_utc = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
             gm_stale = (now_ms - self._last_growth_mode_ok_ms) > self._gm_max_age_ms()
+            is_halted = self.ledger.get_or_init_daily(utc_day).halted or self.ledger.is_total_halted()[0]
+            missing_entry = False
             for coin, meta in list(self.coins_meta.items()):
+                inv_c = self.inventory.get(coin, CoinInventory())
+                if abs(inv_c.szi) >= Decimal(10) ** (-meta.sz_decimals) and inv_c.entry_px <= 0:
+                    missing_entry = True
                 q = self.quotes.get(coin)
                 if q is None:
                     continue
@@ -1713,7 +1898,7 @@ class Hip3MmRuntime:
                     now_utc, self.coins_cfg[coin], self.plan.blackout_windows, self.plan.policy.wind_down_mins
                 )
                 has_orders = bool(self.resting_orders.get(coin))
-                inv = self.inventory.get(coin, CoinInventory())
+                inv = inv_c
                 eff_szi = inv.szi + self._pending_fill_delta_szi(coin)
                 has_pos = abs(eff_szi) >= Decimal(10) ** (-meta.sz_decimals)
                 quote_stale = (now_ms - q.local_ms) > stale_ms
@@ -1722,10 +1907,39 @@ class Hip3MmRuntime:
                     and inv.opened_ms is not None
                     and (now_ms - inv.opened_ms) >= self.plan.policy.max_hold_secs * 1000
                 )
-                if (has_orders and (quote_stale or phase != "active" or gm_stale or not meta.growth_mode_enabled)) or (
-                    has_pos and (phase == "blackout" or gm_stale or not meta.growth_mode_enabled or slow_bleed_due)
+                unwind_step_due = (
+                    has_pos
+                    and inv.opened_ms is not None
+                    and self.plan.policy.unwind_breakeven_hold_secs > 0
+                    and (now_ms - inv.opened_ms) >= self.plan.policy.unwind_profit_hold_secs * 1000
+                )
+                if (
+                    has_orders
+                    and (quote_stale or phase != "active" or gm_stale or not meta.growth_mode_enabled or is_halted)
+                ) or (
+                    has_pos
+                    and (
+                        phase == "blackout"
+                        or gm_stale
+                        or not meta.growth_mode_enabled
+                        or slow_bleed_due
+                        or is_halted
+                        or unwind_step_due
+                    )
                 ):
                     self._schedule_coin_update(coin)
+            if not self.execute_live:
+                self._maybe_stop_if_halted_and_flat(utc_day)
+            elif (
+                (
+                    missing_entry
+                    or (self.plan.policy.exit_on_halt_when_flat and is_halted and self._is_locally_flat_for_halt())
+                )
+                and (now_ms - self._last_halt_reconcile_ms) >= 3000
+                and not self._reconcile_lock.locked()
+            ):
+                self._last_halt_reconcile_ms = now_ms
+                await self._run_periodic_reconcile()
 
     async def _ctx_refresh_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -1958,6 +2172,7 @@ class Hip3MmRuntime:
     async def run(self, duration_secs: int | None = None) -> int:
         eff_duration = duration_secs if duration_secs is not None else self.plan.runtime.duration_secs
         await self.preflight(live_mode=self.execute_live, allow_positions=False)
+        self._quoting_active = True
 
         expiry_task = asyncio.create_task(self._expiry_loop())
         ctx_task = asyncio.create_task(self._ctx_refresh_loop())
@@ -2015,6 +2230,14 @@ class Hip3MmRuntime:
                                     }
                                 )
                             )
+                            if self._reconnect_sync_needed:
+                                try:
+                                    await self._sync_live_fills(max(0, self._last_rest_fill_sync_ms - 5000))
+                                    self._reconnect_sync_needed = False
+                                except Exception as exc:
+                                    self._log(
+                                        f"[reconnect_fill_sync_warn] {type(exc).__name__}: {exc}; keeping opens blocked until reconcile"
+                                    )
 
                         while not self.stop_event.is_set():
                             now_md = time.monotonic()
@@ -2100,9 +2323,12 @@ class Hip3MmRuntime:
                         break
                     self._log(f"[ws_md_reconnect] {type(exc).__name__}: {exc}; canceling opens & sleeping {backoff:.1f}s")
                     await self._handle_md_disconnect(sub_coins)
+                    if self.execute_live:
+                        self._reconnect_sync_needed = True
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2.0, 15.0)
         finally:
+            self._quoting_active = False
             self.stop_event.set()
             bg_tasks = (expiry_task, ctx_task, reconcile_task, watchdog_task)
             for t in bg_tasks:

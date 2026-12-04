@@ -200,12 +200,17 @@ def compute_grid_open_quotes(
     min_order_notional_usd: Decimal,
     block_bid: bool = False,
     block_ask: bool = False,
+    xyz_mid_px: Decimal | None = None,
+    use_xyz_fair_anchor: bool = False,
 ) -> dict[str, DesiredQuote]:
     """Compute sticky coarse-grid ro=False open quotes with linear inventory size throttling."""
     if bbo.bid_px <= 0 or bbo.ask_px <= bbo.bid_px:
         return {}
 
     mid = bbo.mid_px
+    anchor_valid = use_xyz_fair_anchor and xyz_mid_px is not None and xyz_mid_px > 0
+    bid_anchor = min(mid, xyz_mid_px) if anchor_valid else mid
+    ask_anchor = max(mid, xyz_mid_px) if anchor_valid else mid
     tick = tick_size_for_px(mid, coin_meta.sz_decimals)
     raw_step = mid * coin_cfg.grid_step_bps / Decimal("10000")
     step_ticks = max(
@@ -216,8 +221,8 @@ def compute_grid_open_quotes(
     if step <= 0:
         return {}
 
-    raw_bid = mid * (Decimal("1") - coin_cfg.min_half_spread_bps / Decimal("10000"))
-    raw_ask = mid * (Decimal("1") + coin_cfg.min_half_spread_bps / Decimal("10000"))
+    raw_bid = bid_anchor * (Decimal("1") - coin_cfg.min_half_spread_bps / Decimal("10000"))
+    raw_ask = ask_anchor * (Decimal("1") + coin_cfg.min_half_spread_bps / Decimal("10000"))
     bid_px = step * (raw_bid / step).to_integral_value(rounding=ROUND_FLOOR)
     ask_px = step * (raw_ask / step).to_integral_value(rounding=ROUND_CEILING)
 
@@ -324,14 +329,32 @@ def compute_unwind_quote(
     inventory: CoinInventory,
     existing_unwind: RestingOrder | None,
     ro_true_improve_bbo: bool,
+    now_ms: int | None = None,
+    unwind_min_profit_bps: Decimal = Decimal("0"),
+    unwind_profit_hold_secs: int = 0,
+    unwind_breakeven_hold_secs: int = 0,
 ) -> DesiredQuote | None:
-    """Compute fine-grained 1-tick BBO-fronting reduceOnly Alo quote with self-penny guard."""
+    """Compute reduceOnly Alo unwind quote with optional cost-protected time-decaying floor."""
     if bbo.bid_px <= 0 or bbo.ask_px <= bbo.bid_px:
         return None
     lot_step = Decimal(10) ** (-coin_meta.sz_decimals)
     abs_szi = (abs(inventory.szi) // lot_step) * lot_step
     if abs_szi <= 0:
         return None
+
+    min_edge_bps: Decimal | None = None
+    if unwind_profit_hold_secs > 0 or unwind_breakeven_hold_secs > 0:
+        if inventory.entry_px <= 0:
+            return None
+        elapsed_s = (
+            (now_ms - inventory.opened_ms) / 1000.0
+            if (now_ms is not None and inventory.opened_ms is not None)
+            else 0.0
+        )
+        if elapsed_s < unwind_profit_hold_secs:
+            min_edge_bps = unwind_min_profit_bps
+        elif elapsed_s < unwind_breakeven_hold_secs:
+            min_edge_bps = Decimal("0")
 
     is_buy = inventory.szi < 0
     if is_buy:
@@ -351,6 +374,12 @@ def compute_unwind_quote(
                 target_px = base_px
             else:
                 target_px = improved_px
+        if min_edge_bps is not None:
+            raw_cap = inventory.entry_px * (Decimal("1") - min_edge_bps / Decimal("10000"))
+            if raw_cap <= 0:
+                return None
+            cap_px = Decimal(format_hl_px(raw_cap, coin_meta.sz_decimals, round_up=False))
+            target_px = min(target_px, cap_px)
         if target_px >= bbo.ask_px:
             target_px = Decimal(format_hl_px(bbo.ask_px - ask_tick, coin_meta.sz_decimals, round_up=False))
         if target_px <= 0 or target_px >= bbo.ask_px:
@@ -371,6 +400,10 @@ def compute_unwind_quote(
                 target_px = base_px
             else:
                 target_px = improved_px
+        if min_edge_bps is not None:
+            raw_floor = inventory.entry_px * (Decimal("1") + min_edge_bps / Decimal("10000"))
+            floor_px = Decimal(format_hl_px(raw_floor, coin_meta.sz_decimals, round_up=True))
+            target_px = max(target_px, floor_px)
         if target_px <= bbo.bid_px:
             target_px = Decimal(format_hl_px(bbo.bid_px + bid_tick, coin_meta.sz_decimals, round_up=True))
         if target_px <= 0 or target_px <= bbo.bid_px:
@@ -439,6 +472,7 @@ def evaluate_coin_quotes(
     growth_mode_lost_ms: int | None,
     growth_mode_stale: bool = False,
     pending_fill_delta_szi: Decimal = Decimal("0"),
+    pending_entry_px: Decimal = Decimal("0"),
     md_unavailable: bool = False,
     ambiguous_cancel_pending: bool = False,
     blackout_windows: Sequence[BlackoutWindow],
@@ -457,7 +491,11 @@ def evaluate_coin_quotes(
         same_dir_existing = abs(inventory.szi) >= lot_step and (eff_szi > 0) == (inventory.szi > 0)
         eff_inv = CoinInventory(
             szi=eff_szi,
-            entry_px=inventory.entry_px if same_dir_existing else Decimal("0"),
+            entry_px=(
+                inventory.entry_px
+                if same_dir_existing
+                else (pending_entry_px if pending_entry_px > 0 else Decimal("0"))
+            ),
             opened_ms=inventory.opened_ms if same_dir_existing else None,
             unrealized_pnl=inventory.unrealized_pnl,
         )
@@ -513,6 +551,10 @@ def evaluate_coin_quotes(
             inventory=eff_inv,
             existing_unwind=existing_orders.get("unwind_ro"),
             ro_true_improve_bbo=policy.ro_true_improve_bbo,
+            now_ms=now_ms,
+            unwind_min_profit_bps=policy.unwind_min_profit_bps,
+            unwind_profit_hold_secs=policy.unwind_profit_hold_secs,
+            unwind_breakeven_hold_secs=policy.unwind_breakeven_hold_secs,
         )
         if unwind_q is not None:
             desired["unwind_ro"] = unwind_q
@@ -532,6 +574,8 @@ def evaluate_coin_quotes(
         suppress_reason = f"session_{session_phase}"
     elif coin_cooldown_until_ms is not None and now_ms < coin_cooldown_until_ms:
         suppress_reason = "coin_cooldown"
+    elif policy.pause_opens_while_positioned and has_pos:
+        suppress_reason = "positioned_unwind_only"
     elif io_rng_5m is not None and io_rng_5m >= policy.vol_emergency_5m_bps:
         suppress_reason = "vol_5m_pause"
     else:
@@ -572,6 +616,8 @@ def evaluate_coin_quotes(
             min_order_notional_usd=limits.min_order_notional_usd,
             block_bid=block_bid,
             block_ask=block_ask,
+            xyz_mid_px=(xyz_bbo.mid_px if xyz_bbo is not None else None),
+            use_xyz_fair_anchor=policy.use_xyz_fair_anchor,
         )
         desired.update(open_quotes)
 

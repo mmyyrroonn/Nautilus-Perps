@@ -10,6 +10,7 @@ HARD_MAX_ORDER_NOTIONAL_USD = Decimal("1500")
 HARD_MAX_COIN_NOTIONAL_USD = Decimal("2500")
 HARD_MAX_GROSS_NOTIONAL_USD = Decimal("4000")
 HARD_MAX_DAILY_LOSS_USD = Decimal("60")
+HARD_MAX_TOTAL_LOSS_USD = Decimal("60")
 HARD_MAX_COIN_STOP_LOSS_USD = Decimal("25")
 HARD_MAX_LEVERAGE = 10
 HARD_MIN_START_EQUITY_USD = Decimal("100")
@@ -67,6 +68,7 @@ class ClampedMmLimits:
     max_coin_notional_usd: Decimal
     max_gross_notional_usd: Decimal
     max_daily_loss_usd: Decimal
+    max_total_loss_usd: Decimal
     max_coin_stop_loss_usd: Decimal
     target_leverage: int
     min_start_equity_usd: Decimal
@@ -89,6 +91,7 @@ def clamp_mm_limits(
     emergency_ioc_slippage_bps: object,
     min_order_notional_usd: object = HARD_MIN_ORDER_NOTIONAL_USD,
     require_growth_mode: object = True,
+    max_total_loss_usd: object | None = None,
 ) -> ClampedMmLimits:
     """Apply hard module-level ceilings and floors; configs can only tighten risk."""
     if type(require_growth_mode) is not bool:
@@ -116,6 +119,15 @@ def clamp_mm_limits(
         exact_decimal(max_daily_loss_usd, "max_daily_loss_usd", positive=True),
         HARD_MAX_DAILY_LOSS_USD,
     )
+    total_loss = (
+        daily_loss
+        if max_total_loss_usd is None
+        else min(
+            exact_decimal(max_total_loss_usd, "max_total_loss_usd", positive=True),
+            HARD_MAX_TOTAL_LOSS_USD,
+        )
+    )
+    daily_loss = min(daily_loss, total_loss)
     coin_stop = min(
         exact_decimal(max_coin_stop_loss_usd, "max_coin_stop_loss_usd", positive=True),
         HARD_MAX_COIN_STOP_LOSS_USD,
@@ -145,6 +157,7 @@ def clamp_mm_limits(
         max_coin_notional_usd=max_coin,
         max_gross_notional_usd=gross,
         max_daily_loss_usd=daily_loss,
+        max_total_loss_usd=total_loss,
         max_coin_stop_loss_usd=coin_stop,
         target_leverage=lev,
         min_start_equity_usd=start_eq,

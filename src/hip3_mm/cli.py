@@ -64,12 +64,21 @@ def _run_status(config_path: Path, mode_override: str | None = None) -> int:
     try:
         utc_day = utc_day_from_ms(int(time.time() * 1000))
         daily = ledger.get_or_init_daily(utc_day)
+        total_base = ledger.get_total_start_equity()
+        total_pnl = ledger.get_total_realized_pnl_usd(plan.mode)
+        total_halted, total_halt_reason = ledger.is_total_halted()
         positions = ledger.get_positions()
         recent = ledger.recent_fills(limit=15)
         out = {
             "mode": plan.mode,
             "state_path": str(plan.state_path),
             "daily": _serialize(asdict(daily)),
+            "total": {
+                "start_equity_usd": str(total_base) if total_base is not None else None,
+                "realized_pnl_usd": str(total_pnl),
+                "halted": total_halted,
+                "halt_reason": total_halt_reason,
+            },
             "positions": [_serialize(asdict(p)) for p in positions],
             "recent_fills": recent,
         }

@@ -64,12 +64,19 @@ _POLICY_KEYS = {
     "coin_cooldown_secs",
     "maker_fee_bps",
     "taker_fee_bps",
+    "unwind_min_profit_bps",
+    "unwind_profit_hold_secs",
+    "unwind_breakeven_hold_secs",
+    "use_xyz_fair_anchor",
+    "pause_opens_while_positioned",
+    "exit_on_halt_when_flat",
 }
 _RISK_KEYS = {
     "max_order_notional_usd",
     "max_coin_notional_usd",
     "max_gross_notional_usd",
     "max_daily_loss_usd",
+    "max_total_loss_usd",
     "max_coin_stop_loss_usd",
     "target_leverage",
     "min_start_equity_usd",
@@ -173,6 +180,12 @@ class Hip3MmPolicy:
     coin_cooldown_secs: int
     maker_fee_bps: Decimal
     taker_fee_bps: Decimal
+    unwind_min_profit_bps: Decimal = Decimal("0")
+    unwind_profit_hold_secs: int = 0
+    unwind_breakeven_hold_secs: int = 0
+    use_xyz_fair_anchor: bool = False
+    pause_opens_while_positioned: bool = False
+    exit_on_halt_when_flat: bool = False
 
 
 @dataclass(frozen=True)
@@ -261,6 +274,7 @@ def load_hip3_mm_plan(config_path: Path) -> Hip3MmPlan:
             max_coin_notional_usd=risk["max_coin_notional_usd"],
             max_gross_notional_usd=risk["max_gross_notional_usd"],
             max_daily_loss_usd=risk["max_daily_loss_usd"],
+            max_total_loss_usd=risk.get("max_total_loss_usd"),
             max_coin_stop_loss_usd=risk["max_coin_stop_loss_usd"],
             target_leverage=risk["target_leverage"],
             min_start_equity_usd=risk["min_start_equity_usd"],
@@ -380,6 +394,30 @@ def load_hip3_mm_plan(config_path: Path) -> Hip3MmPlan:
         cooldown = req_int(pol["coin_cooldown_secs"], "policy.coin_cooldown_secs", 0)
         maker_fee = exact_decimal(pol["maker_fee_bps"], "policy.maker_fee_bps", nonnegative=True)
         taker_fee = exact_decimal(pol["taker_fee_bps"], "policy.taker_fee_bps", nonnegative=True)
+        unwind_min_profit = exact_decimal(
+            pol.get("unwind_min_profit_bps", "0"), "policy.unwind_min_profit_bps", nonnegative=True
+        )
+        unwind_profit_hold = req_int(
+            pol.get("unwind_profit_hold_secs", 0), "policy.unwind_profit_hold_secs", 0
+        )
+        unwind_be_hold = req_int(
+            pol.get("unwind_breakeven_hold_secs", unwind_profit_hold),
+            "policy.unwind_breakeven_hold_secs",
+            0,
+        )
+        if unwind_be_hold < unwind_profit_hold:
+            raise Hip3MmConfigError(
+                "policy.unwind_breakeven_hold_secs must be >= policy.unwind_profit_hold_secs"
+            )
+        use_xyz_anchor = _req_bool(
+            pol.get("use_xyz_fair_anchor", False), "policy.use_xyz_fair_anchor"
+        )
+        pause_pos_opens = _req_bool(
+            pol.get("pause_opens_while_positioned", False), "policy.pause_opens_while_positioned"
+        )
+        exit_on_halt = _req_bool(
+            pol.get("exit_on_halt_when_flat", False), "policy.exit_on_halt_when_flat"
+        )
     except KeyError as exc:
         raise Hip3MmConfigError(f"Missing required policy key: {exc}") from exc
 
@@ -400,6 +438,12 @@ def load_hip3_mm_plan(config_path: Path) -> Hip3MmPlan:
         coin_cooldown_secs=cooldown,
         maker_fee_bps=maker_fee,
         taker_fee_bps=taker_fee,
+        unwind_min_profit_bps=unwind_min_profit,
+        unwind_profit_hold_secs=unwind_profit_hold,
+        unwind_breakeven_hold_secs=unwind_be_hold,
+        use_xyz_fair_anchor=use_xyz_anchor,
+        pause_opens_while_positioned=pause_pos_opens,
+        exit_on_halt_when_flat=exit_on_halt,
     )
 
     try:
