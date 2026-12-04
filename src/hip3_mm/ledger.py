@@ -28,6 +28,7 @@ class DailyMmState:
     taker_fills: int
     halted: bool
     halt_reason: str | None
+    start_equity_usd: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -52,20 +53,27 @@ class Hip3MmLedger:
         self.readonly = readonly
         self._lock_fd: Any | None = None
         self._conn: sqlite3.Connection | None = None
+        self.events_path = self.log_dir / f"{self.state_path.stem}.events.jsonl"
+
+        if self.readonly:
+            if not self.state_path.exists():
+                raise FileNotFoundError(f"Ledger state file not found: {self.state_path}")
+            uri = f"file:{self.state_path.resolve().as_posix()}?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            return
 
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        self.events_path = self.log_dir / f"{self.state_path.stem}.events.jsonl"
 
-        if not self.readonly:
-            lock_path = Path(f"{self.state_path}.lock")
-            fd = lock_path.open("a+", encoding="utf-8")
-            try:
-                fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                fd.close()
-                raise LedgerOwnershipError(f"State lock already held: {lock_path}") from exc
-            self._lock_fd = fd
+        lock_path = Path(f"{self.state_path}.lock")
+        fd = lock_path.open("a+", encoding="utf-8")
+        try:
+            fcntl.flock(fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            fd.close()
+            raise LedgerOwnershipError(f"State lock already held: {lock_path}") from exc
+        self._lock_fd = fd
 
         self._conn = sqlite3.connect(str(self.state_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -106,7 +114,8 @@ class Hip3MmLedger:
                     maker_fills INTEGER NOT NULL,
                     taker_fills INTEGER NOT NULL,
                     halted INTEGER NOT NULL,
-                    halt_reason TEXT
+                    halt_reason TEXT,
+                    start_equity_usd TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS coin_positions (
@@ -118,6 +127,12 @@ class Hip3MmLedger:
                 );
                 """
             )
+            cols = {
+                str(r["name"])
+                for r in self._conn.execute("PRAGMA table_info(daily_state)").fetchall()
+            }
+            if "start_equity_usd" not in cols:
+                self._conn.execute("ALTER TABLE daily_state ADD COLUMN start_equity_usd TEXT")
 
     def close(self) -> None:
         if self._conn is not None:
@@ -158,7 +173,9 @@ class Hip3MmLedger:
                 taker_fills=0,
                 halted=False,
                 halt_reason=None,
+                start_equity_usd=None,
             )
+        seq_raw = row["start_equity_usd"] if "start_equity_usd" in row.keys() else None
         return DailyMmState(
             utc_day=str(row["utc_day"]),
             realized_pnl_usd=Decimal(row["realized_pnl_usd"]),
@@ -169,7 +186,23 @@ class Hip3MmLedger:
             taker_fills=int(row["taker_fills"]),
             halted=bool(row["halted"]),
             halt_reason=row["halt_reason"],
+            start_equity_usd=Decimal(seq_raw) if seq_raw is not None else None,
         )
+
+    def ensure_daily_start_equity(self, utc_day: str, equity_usd: Decimal) -> Decimal:
+        """Persist start_equity_usd for utc_day once (preserving baseline across same-day restarts)."""
+        assert self._conn is not None and not self.readonly
+        cur = self.get_or_init_daily(utc_day)
+        if cur.start_equity_usd is not None:
+            return cur.start_equity_usd
+        with self._conn:
+            self._conn.execute(
+                "UPDATE daily_state SET start_equity_usd=? WHERE utc_day=? AND start_equity_usd IS NULL",
+                (str(equity_usd), utc_day),
+            )
+        refreshed = self.get_or_init_daily(utc_day)
+        assert refreshed.start_equity_usd is not None
+        return refreshed.start_equity_usd
 
     def record_fill(
         self,

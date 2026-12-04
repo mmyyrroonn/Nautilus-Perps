@@ -57,7 +57,11 @@ def req_int(value: object, name: str, lo: int) -> int:
 
 @dataclass(frozen=True)
 class ClampedMmLimits:
-    """Normalized risk limits after applying hard module-level safety floors and ceilings."""
+    """Normalized risk limits after applying hard module-level safety floors and ceilings.
+
+    Note: max_order_notional_usd caps risk-increasing opening quotes (ro=False);
+    reduceOnly unwind and IOC flatten orders always target full |szi| to shed exposure quickly.
+    """
 
     max_order_notional_usd: Decimal
     max_coin_notional_usd: Decimal

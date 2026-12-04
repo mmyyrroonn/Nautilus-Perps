@@ -429,6 +429,9 @@ class KeepAliveInfoClient:
     def l2_book(self, coin: str) -> dict[str, Any]:
         return self.post_info({"type": "l2Book", "coin": coin})
 
+    def user_role(self, user: str) -> dict[str, Any]:
+        return self.post_info({"type": "userRole", "user": user})
+
     def user_abstraction(self, user: str) -> str:
         res = self.post_info({"type": "userAbstraction", "user": user})
         if isinstance(res, dict):
@@ -653,6 +656,34 @@ class WsMmExecClient:
         statuses_raw = (resp_obj or {}).get("data", {}).get("statuses", []) if isinstance(resp_obj, dict) else []
         parsed = tuple(parse_cancel_status(st) for st in statuses_raw)
         return CancelBatchOutcome(
+            ok=True,
+            top_status=top_status,
+            ack_ms=round(ack_ms, 2),
+            statuses=parsed,
+            raw_statuses=tuple(statuses_raw),
+            error=None,
+        )
+
+    async def send_orders(self, wires: list[dict[str, Any]]) -> OrderBatchOutcome:
+        if not wires:
+            return OrderBatchOutcome(True, "ok", 0.0, (), (), None)
+        action = build_order_action(wires)
+        msg, ack_ms = await self._post_action(action, retry_send_err=False)
+        top_status, resp_obj = extract_ws_post_payload(msg)
+        if top_status != "ok":
+            err_msg = str(resp_obj)
+            err_st = LegOrderStatus(Decimal("0"), Decimal("0"), None, "error", err_msg)
+            return OrderBatchOutcome(
+                ok=False,
+                top_status=top_status,
+                ack_ms=round(ack_ms, 2),
+                statuses=tuple(err_st for _ in wires),
+                raw_statuses=tuple([resp_obj]),
+                error=err_msg,
+            )
+        statuses_raw = (resp_obj or {}).get("data", {}).get("statuses", []) if isinstance(resp_obj, dict) else []
+        parsed = tuple(parse_order_status(st) for st in statuses_raw)
+        return OrderBatchOutcome(
             ok=True,
             top_status=top_status,
             ack_ms=round(ack_ms, 2),

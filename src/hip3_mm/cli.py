@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import time as dt_time
 from decimal import Decimal
 import json
@@ -39,9 +39,28 @@ def _serialize(obj: Any) -> Any:
     return obj
 
 
-def _run_status(config_path: Path) -> int:
-    plan = load_hip3_mm_plan(config_path)
-    ledger = Hip3MmLedger(plan.state_path, plan.log_dir, readonly=True)
+def _resolve_mode_plan(plan: Any, mode_override: str | None) -> tuple[Any, str]:
+    mode = mode_override or plan.mode
+    if mode_override == "live" and plan.mode == "paper":
+        raise Hip3MmConfigError("Refusing --mode live with a paper config; use a live config file")
+    if mode == "paper" and plan.mode == "live":
+        paper_state = plan.state_path.with_name(f"{plan.state_path.stem}.paper{plan.state_path.suffix}")
+        return replace(plan, mode="paper", state_path=paper_state), mode
+    return plan, mode
+
+
+def _run_status(config_path: Path, mode_override: str | None = None) -> int:
+    try:
+        plan = load_hip3_mm_plan(config_path)
+        plan, _ = _resolve_mode_plan(plan, mode_override)
+    except (Hip3MmConfigError, LimitValidationError) as exc:
+        print(f"[hip3_mm] ConfigError: {exc}", file=sys.stderr)
+        return 2
+    try:
+        ledger = Hip3MmLedger(plan.state_path, plan.log_dir, readonly=True)
+    except FileNotFoundError as exc:
+        print(f"[hip3_mm] StatusError: {exc}", file=sys.stderr)
+        return 2
     try:
         utc_day = utc_day_from_ms(int(time.time() * 1000))
         daily = ledger.get_or_init_daily(utc_day)
@@ -79,9 +98,17 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.status:
-        return _run_status(args.config)
+        return _run_status(args.config, args.mode)
 
-    mode = args.mode or plan.mode
+    try:
+        plan, mode = _resolve_mode_plan(plan, args.mode)
+    except Hip3MmConfigError as exc:
+        print(f"[hip3_mm] ConfigError: {exc}", file=sys.stderr)
+        return 2
+
+    if args.flatten and mode == "paper":
+        print("[hip3_mm] Refusing --flatten in paper mode", file=sys.stderr)
+        return 2
     if (mode == "live" or args.flatten) and not args.execute_live and not args.dry_run:
         if args.run or args.flatten:
             print("[hip3_mm] Refusing live/flatten execution without explicit --execute-live", file=sys.stderr)

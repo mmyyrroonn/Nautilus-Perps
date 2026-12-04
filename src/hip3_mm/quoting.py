@@ -51,7 +51,8 @@ class RestingOrder:
     sz: Decimal
     reduce_only: bool
     placed_ms: int
-    queued_ahead_sz: Decimal = Decimal("0")
+    queued_ahead_sz: Decimal | None = Decimal("0")
+    placed_exch_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -436,6 +437,7 @@ def evaluate_coin_quotes(
     xyz_freeze_until_ms: int | None,
     coin_cooldown_until_ms: int | None,
     growth_mode_lost_ms: int | None,
+    growth_mode_stale: bool = False,
     blackout_windows: Sequence[BlackoutWindow],
     limits: ClampedMmLimits,
     policy: Hip3MmPolicy,
@@ -506,6 +508,8 @@ def evaluate_coin_quotes(
         suppress_reason = "daily_halted"
     elif limits.require_growth_mode and not coin_meta.growth_mode_enabled:
         suppress_reason = "growth_mode_disabled"
+    elif limits.require_growth_mode and growth_mode_stale:
+        suppress_reason = "growth_mode_unconfirmed"
     elif session_phase != "active":
         suppress_reason = f"session_{session_phase}"
     elif coin_cooldown_until_ms is not None and now_ms < coin_cooldown_until_ms:
