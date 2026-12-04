@@ -1,6 +1,6 @@
-# Pure-io Growth Mode Coarse-Grid Market Making V2 — $450-$500 Micro-Live (Loss-Capped)
-# Built from V1 471-fill + 0x0c99a4 forensic data: wider grids, cost-protected decaying unwind,
-# pause-opens-while-positioned, xyz fair-value anchoring, and $10 cumulative total loss kill switch.
+# Pure-io Growth Mode Coarse-Grid Market Making V2.1 — $450-$500 Micro-Live (Loss-Capped)
+# Built from V1 471-fill + V2 116m live + 0x0c99a4 / peer on-chain data: wider io:OAI (10bp) & io:ANTH (11bp),
+# tighter 1m momentum pause (15bp), cost-protected decaying unwind, xyz fair-value anchoring, and $10 cumulative loss cap.
 schema_version = 1
 mode = "live"
 environment = "mainnet"
@@ -37,10 +37,10 @@ xyz_twin = ""
 base_order_notional_usd = "120"
 max_coin_notional_usd = "150"
 inventory_size_slope = "1.0"
-grid_step_bps = "5.5"
+grid_step_bps = "10.0"
 min_grid_ticks = 2
-min_half_spread_bps = "5.5"
-ro_false_behind_bbo_ticks = 1
+min_half_spread_bps = "10.0"
+ro_false_behind_bbo_ticks = 2
 disable_during_us_rth = false
 
 [[coins]]
@@ -49,9 +49,9 @@ xyz_twin = ""
 base_order_notional_usd = "100"
 max_coin_notional_usd = "130"
 inventory_size_slope = "1.0"
-grid_step_bps = "8.0"
+grid_step_bps = "11.0"
 min_grid_ticks = 2
-min_half_spread_bps = "8.0"
+min_half_spread_bps = "11.0"
 ro_false_behind_bbo_ticks = 2
 disable_during_us_rth = false
 
@@ -101,7 +101,7 @@ xyz_jump_window_secs = "2.0"
 xyz_jump_block_bps = "1.5"
 xyz_freeze_secs = "2.5"
 xyz_lead_block_bps = "1.0"
-vol_pause_1m_bps = "25.0"
+vol_pause_1m_bps = "15.0"
 vol_emergency_5m_bps = "70.0"
 max_hold_secs = 420
 slow_bleed_stop_usd = "2.5"

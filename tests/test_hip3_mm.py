@@ -2140,6 +2140,11 @@ def test_v2_config_loading_and_validation(tmp_path: Path) -> None:
     assert plan.policy.use_xyz_fair_anchor is True
     assert plan.policy.pause_opens_while_positioned is True
     assert plan.policy.exit_on_halt_when_flat is True
+    assert plan.policy.vol_pause_1m_bps == Decimal("15.0")
+    coin_map = {c.coin: c for c in plan.coins}
+    assert coin_map["io:OAI"].min_half_spread_bps == Decimal("10.0")
+    assert coin_map["io:OAI"].ro_false_behind_bbo_ticks == 2
+    assert coin_map["io:ANTH"].min_half_spread_bps == Decimal("11.0")
 
     # Invalid hold schedule rejected
     bad = tmp_path / "bad_v2.toml"
