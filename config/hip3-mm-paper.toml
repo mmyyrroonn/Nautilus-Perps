@@ -1,0 +1,109 @@
+# Pure-io Growth Mode Coarse-Grid Market Making — Paper Shadow Configuration ($500 Scale)
+schema_version = 1
+mode = "paper"
+environment = "mainnet"
+state_path = "reports/hip3_mm/paper.sqlite3"
+log_dir = "reports/hip3_mm"
+
+[[coins]]
+coin = "io:ANTH"
+xyz_twin = ""
+base_order_notional_usd = "400"
+max_coin_notional_usd = "600"
+inventory_size_slope = "0.5"
+grid_step_bps = "3.4"
+min_grid_ticks = 2
+min_half_spread_bps = "3.4"
+ro_false_behind_bbo_ticks = 1
+disable_during_us_rth = false
+
+[[coins]]
+coin = "io:SNDK"
+xyz_twin = "xyz:SNDK"
+base_order_notional_usd = "250"
+max_coin_notional_usd = "400"
+inventory_size_slope = "1.0"
+grid_step_bps = "2.0"
+min_grid_ticks = 2
+min_half_spread_bps = "2.0"
+ro_false_behind_bbo_ticks = 1
+disable_during_us_rth = true
+
+[[coins]]
+coin = "io:OAI"
+xyz_twin = ""
+base_order_notional_usd = "200"
+max_coin_notional_usd = "350"
+inventory_size_slope = "1.0"
+grid_step_bps = "5.0"
+min_grid_ticks = 2
+min_half_spread_bps = "5.0"
+ro_false_behind_bbo_ticks = 1
+disable_during_us_rth = false
+
+[[blackout_windows]]
+name = "us_macro_0830"
+start_et = "08:25"
+end_et = "08:45"
+weekdays = [0, 1, 2, 3, 4]
+
+[[blackout_windows]]
+name = "us_open_0930"
+start_et = "09:15"
+end_et = "09:45"
+weekdays = [0, 1, 2, 3, 4]
+
+[[blackout_windows]]
+name = "us_close_1600"
+start_et = "15:45"
+end_et = "16:15"
+weekdays = [0, 1, 2, 3, 4]
+
+[[blackout_windows]]
+name = "overnight_switch_1800"
+start_et = "17:45"
+end_et = "18:25"
+weekdays = [0, 1, 2, 3, 4]
+
+[[blackout_windows]]
+name = "post_afterhours_2000"
+start_et = "19:45"
+end_et = "20:15"
+weekdays = [0, 1, 2, 3, 4]
+
+[policy]
+min_refresh_ms = 400
+open_size_reprice_threshold = "0.15"
+unwind_size_reprice_threshold = "0.01"
+ro_true_improve_bbo = true
+wind_down_mins = 10
+xyz_jump_window_secs = "2.0"
+xyz_jump_block_bps = "2.0"
+xyz_freeze_secs = "2.0"
+xyz_lead_block_bps = "1.5"
+vol_pause_1m_bps = "35.0"
+vol_emergency_5m_bps = "100.0"
+max_hold_secs = 600
+slow_bleed_stop_usd = "4.0"
+coin_cooldown_secs = 900
+maker_fee_bps = "0.30"
+taker_fee_bps = "0.90"
+
+[risk]
+max_order_notional_usd = "500"
+max_coin_notional_usd = "700"
+max_gross_notional_usd = "1200"
+max_daily_loss_usd = "20"
+max_coin_stop_loss_usd = "8"
+target_leverage = 5
+min_start_equity_usd = "300"
+emergency_ioc_slippage_bps = "30.0"
+min_order_notional_usd = "11.0"
+require_growth_mode = true
+
+[runtime]
+reconcile_interval_secs = 15
+ctx_refresh_secs = 15
+quote_stale_secs = "10.0"
+heartbeat_secs = "20.0"
+duration_secs = 0

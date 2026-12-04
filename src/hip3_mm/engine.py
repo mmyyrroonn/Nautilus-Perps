@@ -1,0 +1,1347 @@
+"""Async runtime engine for pure-io Growth Mode coarse-grid + BBO-fronting market making."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from contextlib import suppress
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import secrets
+import sys
+import time
+from typing import Any
+
+from .config import CoinQuoteConfig, Hip3MmPlan
+from .ledger import Hip3MmLedger, utc_day_from_ms
+from .quoting import (
+    BboQuote,
+    CoinInventory,
+    CoinMeta,
+    DesiredQuote,
+    QuoteActionPlan,
+    RestingOrder,
+    evaluate_coin_quotes,
+    needs_order_replace,
+)
+from .wire import (
+    HL_WS_URL,
+    KeepAliveInfoClient,
+    WsMmExecClient,
+    build_order_wire,
+    format_hl_px,
+    format_hl_sz,
+    is_mm_cloid,
+    make_cloid,
+    ws_connect,
+)
+
+
+def discover_coins(info: KeepAliveInfoClient, plan: Hip3MmPlan) -> dict[str, CoinMeta]:
+    """Resolve io:* asset indices, tick/lot precision, and Growth Mode flags from HL /info."""
+    dexs = info.perp_dexs()
+    io_idx: int | None = None
+    has_xyz = False
+    for idx, d in enumerate(dexs):
+        if isinstance(d, dict):
+            name = d.get("name")
+            if name == "io":
+                io_idx = idx
+            elif name == "xyz":
+                has_xyz = True
+
+    if io_idx is None:
+        raise RuntimeError("Hyperliquid perpDexs missing 'io' deployer")
+
+    io_meta, _ = info.meta_and_asset_ctxs("io")
+    io_by_name: dict[str, tuple[int, dict[str, Any]]] = {}
+    for i, u in enumerate(io_meta.get("universe", [])):
+        io_by_name[str(u["name"])] = (i, u)
+
+    xyz_names: set[str] = set()
+    if any(c.xyz_twin for c in plan.coins):
+        if not has_xyz:
+            raise RuntimeError("Hyperliquid perpDexs missing 'xyz' needed for xyz_twin gating")
+        xyz_meta = info.meta("xyz")
+        xyz_names = {str(u["name"]) for u in xyz_meta.get("universe", [])}
+
+    out: dict[str, CoinMeta] = {}
+    for cfg in plan.coins:
+        if cfg.coin not in io_by_name:
+            raise RuntimeError(f"Configured coin not found in io meta: {cfg.coin}")
+        if cfg.xyz_twin and cfg.xyz_twin not in xyz_names:
+            raise RuntimeError(f"Configured xyz_twin not found in xyz meta: {cfg.xyz_twin}")
+
+        u_idx, u = io_by_name[cfg.coin]
+        gm_raw = u.get("growthMode")
+        gm_enabled = str(gm_raw or "").lower() == "enabled"
+        if plan.limits.require_growth_mode and not gm_enabled:
+            raise RuntimeError(
+                f"Refusing startup: {cfg.coin} growthMode={gm_raw!r} (must be 'enabled')"
+            )
+        out[cfg.coin] = CoinMeta(
+            coin=cfg.coin,
+            asset=100000 + io_idx * 10000 + u_idx,
+            sz_decimals=int(u["szDecimals"]),
+            only_isolated=bool(u.get("onlyIsolated", False)),
+            max_leverage=int(u.get("maxLeverage", 1)),
+            growth_mode_enabled=gm_enabled,
+            xyz_twin=cfg.xyz_twin,
+        )
+    return out
+
+
+def apply_fill_to_inventory(
+    inv: CoinInventory,
+    *,
+    side: str,
+    px: Decimal,
+    sz: Decimal,
+    ts_ms: int,
+    lot_step: Decimal,
+    start_pos_override: Decimal | None = None,
+) -> tuple[CoinInventory, Decimal]:
+    """Advance inventory state from a single fill and return (updated_inv, realized_pnl)."""
+    start_pos = start_pos_override if start_pos_override is not None else inv.szi
+    signed_delta = sz if side == "B" else -sz
+    new_szi = start_pos + signed_delta
+
+    if abs(start_pos) < lot_step or (start_pos > 0) == (signed_delta > 0):
+        closed_pnl = Decimal("0")
+        if abs(new_szi) < lot_step:
+            return CoinInventory(), Decimal("0")
+        new_entry = (abs(start_pos) * inv.entry_px + sz * px) / abs(new_szi)
+        new_opened = ts_ms if abs(start_pos) < lot_step else (inv.opened_ms or ts_ms)
+        return CoinInventory(szi=new_szi, entry_px=new_entry, opened_ms=new_opened), closed_pnl
+
+    closed_sz = min(abs(start_pos), sz)
+    if start_pos > 0:
+        closed_pnl = (px - inv.entry_px) * closed_sz
+    else:
+        closed_pnl = (inv.entry_px - px) * closed_sz
+
+    if abs(new_szi) < lot_step:
+        return CoinInventory(), closed_pnl
+    if (start_pos > 0) != (new_szi > 0):
+        return CoinInventory(szi=new_szi, entry_px=px, opened_ms=ts_ms), closed_pnl
+    return CoinInventory(szi=new_szi, entry_px=inv.entry_px, opened_ms=inv.opened_ms), closed_pnl
+
+
+class Hip3MmRuntime:
+    """Async market-making runtime supporting paper shadow simulation and mainnet live execution."""
+
+    def __init__(
+        self,
+        *,
+        plan: Hip3MmPlan,
+        info_client: KeepAliveInfoClient,
+        ledger: Hip3MmLedger,
+        account_address: str = "",
+        exec_client: WsMmExecClient | None = None,
+        execute_live: bool = False,
+    ) -> None:
+        self.plan = plan
+        self.info = info_client
+        self.ledger = ledger
+        self.account_address = account_address
+        self.exec_client = exec_client
+        self.execute_live = execute_live
+
+        self.coins_cfg: dict[str, CoinQuoteConfig] = {c.coin: c for c in plan.coins}
+        self.coins_meta: dict[str, CoinMeta] = {}
+        self.xyz_to_io_coins: dict[str, list[str]] = {}
+
+        self.quotes: dict[str, BboQuote] = {}
+        self.io_mid_hist: dict[str, deque[tuple[int, Decimal]]] = {}
+        self.xyz_mid_hist: dict[str, deque[tuple[int, Decimal]]] = {}
+        self.inventory: dict[str, CoinInventory] = {}
+        self.resting_orders: dict[str, dict[str, RestingOrder]] = {}
+        self.last_slot_attempt_ms: dict[tuple[str, str], int] = {}
+        self.xyz_freeze_until_ms: dict[str, int] = {}
+        self.coin_cooldown_until_ms: dict[str, int] = {}
+        self.growth_mode_lost_ms: dict[str, int] = {}
+
+        self.coin_locks: dict[str, asyncio.Lock] = {}
+        self.in_flight_tasks: set[asyncio.Task[None]] = set()
+        self.stop_event = asyncio.Event()
+        self._exec_in_flight = 0
+        self._exec_epoch = 0
+
+        self._cloid_seq = secrets.randbits(16) << 16
+        self._cloid_to_slot: dict[str, tuple[str, str]] = {}
+        self._cloid_ring: deque[str] = deque(maxlen=4096)
+        self._oid_to_slot: dict[int, tuple[str, str]] = {}
+        self._oid_ring: deque[int] = deque(maxlen=4096)
+        self._terminated_oids: set[int] = set()
+        self._terminated_ring: deque[int] = deque(maxlen=4096)
+
+        self._session_start_ms = int(time.time() * 1000)
+        self._last_fill_sync_ms = self._session_start_ms
+        self._last_coin_fill_ms: dict[str, int] = {}
+        self._last_flatten_attempt_ms: dict[str, int] = {}
+        self._paper_fill_seq = 0
+        self._paper_oid_seq = 1_000_000
+
+        self.abstraction = ""
+        self.start_equity_usd: Decimal | None = None
+        self.md_bbo_count = 0
+        self.md_trade_count = 0
+
+    def _log(self, msg: str) -> None:
+        ts = datetime.now(tz=timezone.utc).strftime("%H:%M:%S")
+        print(f"[{ts}] {msg}", file=sys.stdout, flush=True)
+
+    def _on_task_done(self, task: asyncio.Task[None]) -> None:
+        self.in_flight_tasks.discard(task)
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                self._log(f"[coin_task_err] {type(exc).__name__}: {exc}")
+
+    def _alloc_cloid(self, coin: str, slot: str, ts_ms: int) -> str:
+        self._cloid_seq += 1
+        cloid = make_cloid(coin, slot, self._cloid_seq, ts_ms=ts_ms)
+        low = cloid.lower()
+        if len(self._cloid_ring) == self._cloid_ring.maxlen:
+            old = self._cloid_ring.popleft()
+            self._cloid_to_slot.pop(old, None)
+        self._cloid_ring.append(low)
+        self._cloid_to_slot[low] = (coin, slot)
+        return cloid
+
+    def _remember_oid(self, oid: int, coin: str, slot: str) -> None:
+        if len(self._oid_ring) == self._oid_ring.maxlen:
+            old = self._oid_ring.popleft()
+            self._oid_to_slot.pop(old, None)
+        self._oid_ring.append(oid)
+        self._oid_to_slot[oid] = (coin, slot)
+
+    def _mark_terminated_oid(self, oid: int) -> None:
+        if len(self._terminated_ring) == self._terminated_ring.maxlen:
+            old = self._terminated_ring.popleft()
+            self._terminated_oids.discard(old)
+        self._terminated_ring.append(oid)
+        self._terminated_oids.add(oid)
+
+    def _init_universe(self) -> None:
+        self.coins_meta = discover_coins(self.info, self.plan)
+        self.xyz_to_io_coins.clear()
+        self.coin_locks.clear()
+        for coin, meta in self.coins_meta.items():
+            self.coin_locks[coin] = asyncio.Lock()
+            self.io_mid_hist.setdefault(coin, deque())
+            self.inventory.setdefault(coin, CoinInventory())
+            self.resting_orders.setdefault(coin, {})
+            if meta.xyz_twin:
+                self.xyz_to_io_coins.setdefault(meta.xyz_twin, []).append(coin)
+                self.xyz_mid_hist.setdefault(meta.xyz_twin, deque())
+
+    def fetch_exchange_snapshot(
+        self,
+    ) -> tuple[str, Decimal, dict[str, CoinInventory], list[dict[str, Any]]]:
+        """Return (userAbstraction, usable_equity_usd, io_positions_by_coin, open_orders_on_tracked_coins)."""
+        abstraction = self.info.user_abstraction(self.account_address)
+        spot_usdc = Decimal("0")
+        if abstraction == "unifiedAccount":
+            spot = self.info.spot_clearinghouse_state(self.account_address)
+            for b in spot.get("balances", []):
+                if b.get("coin") == "USDC":
+                    spot_usdc = Decimal(str(b.get("total", "0")))
+
+        st = self.info.clearinghouse_state(self.account_address, dex="io")
+        io_av = Decimal(str((st.get("marginSummary") or {}).get("accountValue", "0")))
+
+        tracked = set(self.coins_meta.keys())
+        positions: dict[str, CoinInventory] = {}
+        now_ms = int(time.time() * 1000)
+        for ap in st.get("assetPositions", []):
+            p = ap.get("position") or {}
+            coin = str(p.get("coin", ""))
+            if tracked and coin not in tracked:
+                continue
+            szi = Decimal(str(p.get("szi", "0")))
+            if szi != 0:
+                ep = Decimal(str(p.get("entryPx") or "0"))
+                upnl = Decimal(str(p.get("unrealizedPnl") or "0"))
+                prev = self.inventory.get(coin)
+                opened_ms = (
+                    prev.opened_ms
+                    if (prev is not None and prev.opened_ms is not None and (prev.szi > 0) == (szi > 0))
+                    else now_ms
+                )
+                positions[coin] = CoinInventory(
+                    szi=szi,
+                    entry_px=ep,
+                    opened_ms=opened_ms,
+                    unrealized_pnl=upnl,
+                )
+
+        open_orders = [
+            oo
+            for oo in self.info.frontend_open_orders(self.account_address, dex="io")
+            if (not tracked or str(oo.get("coin", "")) in tracked)
+        ]
+
+        usable_equity = (spot_usdc + io_av) if abstraction == "unifiedAccount" else io_av
+        return abstraction, usable_equity, positions, open_orders
+
+    def _refresh_growth_modes(self) -> list[str]:
+        """Refresh io universe Growth Mode status; returns coins that lost Growth Mode."""
+        meta, _ = self.info.meta_and_asset_ctxs("io")
+        gm_by_coin = {
+            str(u["name"]): (str(u.get("growthMode", "")).lower() == "enabled")
+            for u in meta.get("universe", [])
+        }
+        now_ms = int(time.time() * 1000)
+        lost: list[str] = []
+        for coin, cm in list(self.coins_meta.items()):
+            enabled = gm_by_coin.get(coin, False)
+            if cm.growth_mode_enabled != enabled:
+                self.coins_meta[coin] = CoinMeta(
+                    coin=cm.coin,
+                    asset=cm.asset,
+                    sz_decimals=cm.sz_decimals,
+                    only_isolated=cm.only_isolated,
+                    max_leverage=cm.max_leverage,
+                    growth_mode_enabled=enabled,
+                    xyz_twin=cm.xyz_twin,
+                )
+                if not enabled:
+                    self.growth_mode_lost_ms.setdefault(coin, now_ms)
+                    lost.append(coin)
+                    self.ledger.emit_event("growth_mode_lost", {"coin": coin})
+                    self._log(f"[WARN] {coin} lost Growth Mode! Suppressing new opens & winding down.")
+                else:
+                    self.growth_mode_lost_ms.pop(coin, None)
+                    self.ledger.emit_event("growth_mode_restored", {"coin": coin})
+        return lost
+
+    def _current_quote_fresh(
+        self,
+        coin: str,
+        max_age_s: float = 5.0,
+        *,
+        force_refresh: bool = False,
+    ) -> BboQuote:
+        q = self.quotes.get(coin)
+        if force_refresh or q is None or (time.time() * 1000.0 - q.local_ms) > max_age_s * 1000.0:
+            bk = self.info.l2_book(coin)
+            lv = bk.get("levels", [[], []])
+            if not lv[0] or not lv[1]:
+                raise RuntimeError(f"Empty l2Book on {coin}")
+            now_ms = int(time.time() * 1000)
+            q = BboQuote(
+                coin=coin,
+                l1_ms=int(bk.get("time", now_ms)),
+                local_ms=now_ms,
+                bid_px=Decimal(str(lv[0][0]["px"])),
+                bid_sz=Decimal(str(lv[0][0]["sz"])),
+                ask_px=Decimal(str(lv[1][0]["px"])),
+                ask_sz=Decimal(str(lv[1][0]["sz"])),
+            )
+            self.quotes[coin] = q
+        return q
+
+    async def preflight(
+        self,
+        *,
+        live_mode: bool,
+        allow_positions: bool = False,
+        for_flatten: bool = False,
+    ) -> None:
+        self._init_universe()
+        if not live_mode:
+            self._log(
+                f"[preflight] mode={self.plan.mode} coins={sorted(self.coins_meta)} growth_mode=enabled"
+            )
+            return
+
+        if not self.account_address or self.exec_client is None:
+            raise RuntimeError("Live mode requires HIP3_MM_ACCOUNT_ADDRESS and WsMmExecClient")
+
+        abstraction, usable_eq, exch_positions, open_orders = self.fetch_exchange_snapshot()
+        self.abstraction = abstraction
+
+        if abstraction not in ("unifiedAccount", "disabled", "default"):
+            if for_flatten:
+                self._log(f"[flatten] WARNING userAbstraction={abstraction!r}; continuing reduceOnly flatten")
+            else:
+                raise RuntimeError(
+                    f"Refusing live start: unsupported userAbstraction={abstraction!r} "
+                    "(expected 'unifiedAccount', 'disabled', or 'default')"
+                )
+
+        if for_flatten:
+            await self.exec_client.connect()
+            return
+
+        if usable_eq < self.plan.limits.min_start_equity_usd:
+            raise RuntimeError(
+                f"Refusing live start: usable equity ${usable_eq:.2f} < min_start_equity_usd ${self.plan.limits.min_start_equity_usd}"
+            )
+        self.start_equity_usd = usable_eq
+
+        if not allow_positions:
+            if open_orders:
+                coins = sorted({str(o.get("coin", "?")) for o in open_orders})
+                raise RuntimeError(
+                    f"Startup failed: {len(open_orders)} open orders already exist on tracked io coins {coins}"
+                )
+            if exch_positions:
+                pos_desc = {c: str(inv.szi) for c, inv in sorted(exch_positions.items())}
+                raise RuntimeError(
+                    f"Startup failed: existing positions on tracked io coins {pos_desc}; run --flatten first"
+                )
+
+        await self.exec_client.connect()
+
+        adjusted: list[str] = []
+        for coin, meta in sorted(self.coins_meta.items()):
+            desired_lev = min(self.plan.limits.target_leverage, meta.max_leverage)
+            desired_cross = not meta.only_isolated
+            aad = self.info.active_asset_data(self.account_address, coin)
+            lev_info = aad.get("leverage") or {}
+            cur_type = str(lev_info.get("type", ""))
+            cur_val = int(lev_info.get("value", 0) or 0)
+            cur_cross = (cur_type == "cross")
+            if cur_val != desired_lev or cur_cross != desired_cross:
+                ok, msg = await self.exec_client.update_leverage(
+                    meta.asset, is_cross=desired_cross, leverage=desired_lev
+                )
+                if not ok:
+                    raise RuntimeError(f"Failed updateLeverage({coin}, cross={desired_cross}, {desired_lev}x): {msg}")
+                adjusted.append(f"{coin}:{'cross' if desired_cross else 'iso'}:{cur_val}x->{desired_lev}x")
+
+        self._log(
+            f"[preflight] LIVE OK | acct={self.account_address} abstraction={abstraction} "
+            f"eq=${usable_eq:.2f} coins={sorted(self.coins_meta)} lev={adjusted or 'ok'}"
+        )
+        self.ledger.emit_event(
+            "preflight_ok",
+            {
+                "account": self.account_address,
+                "abstraction": abstraction,
+                "usable_eq": str(usable_eq),
+                "coins": sorted(self.coins_meta),
+                "lev_adjusted": adjusted,
+            },
+        )
+
+    def _portfolio_gross_usd(self) -> Decimal:
+        gross = Decimal("0")
+        for coin, inv in self.inventory.items():
+            if inv.szi == 0:
+                continue
+            q = self.quotes.get(coin)
+            px = q.mid_px if (q is not None and q.mid_px > 0) else inv.entry_px
+            gross += abs(inv.szi) * px
+        return gross
+
+    async def _cancel_all_live_mm_orders(self, *, only_coin: str | None = None) -> None:
+        if self.exec_client is None:
+            return
+        targets: list[tuple[str, str, int, int]] = []
+        coins = [only_coin] if only_coin else list(self.resting_orders.keys())
+        for c in coins:
+            meta = self.coins_meta.get(c)
+            if meta is None:
+                continue
+            for slot, ro in list(self.resting_orders.get(c, {}).items()):
+                targets.append((c, slot, meta.asset, ro.oid))
+        if not targets:
+            return
+        try:
+            out = await self.exec_client.cancel_orders([(asset, oid) for _, _, asset, oid in targets])
+            for (c, slot, _, oid), st in zip(targets, out.statuses):
+                if st.ok or (st.error and ("already" in st.error.lower() or "never" in st.error.lower())):
+                    cur = self.resting_orders.get(c, {}).get(slot)
+                    if cur is not None and cur.oid == oid:
+                        self.resting_orders[c].pop(slot, None)
+        except Exception as exc:
+            self._log(f"[cancel_all_err] {type(exc).__name__}: {exc}")
+
+    async def _emergency_flatten_coin_live(self, coin: str, reason: str, now_ms: int) -> None:
+        assert self.exec_client is not None
+        meta = self.coins_meta[coin]
+        await self._cancel_all_live_mm_orders(only_coin=coin)
+
+        prev_attempt = self._last_flatten_attempt_ms.get(coin)
+        if prev_attempt is not None and (now_ms - prev_attempt) < 1000:
+            return
+
+        inv = self.inventory.get(coin, CoinInventory())
+        lot_step = Decimal(10) ** (-meta.sz_decimals)
+        abs_szi = (abs(inv.szi) // lot_step) * lot_step
+        if abs_szi <= 0:
+            return
+
+        self._last_flatten_attempt_ms[coin] = now_ms
+        q = await asyncio.to_thread(self._current_quote_fresh, coin, 1.0, force_refresh=True)
+        is_buy = inv.szi < 0
+        slip = self.plan.limits.emergency_ioc_slippage_bps / Decimal("10000")
+        base = q.ask_px if is_buy else q.bid_px
+        lim = base * (Decimal("1") + slip) if is_buy else base * (Decimal("1") - slip)
+        cloid = self._alloc_cloid(coin, "flatten", now_ms)
+        wire = build_order_wire(
+            meta.asset,
+            is_buy,
+            format_hl_px(lim, meta.sz_decimals, round_up=is_buy),
+            format_hl_sz(abs_szi, meta.sz_decimals),
+            True,
+            "Ioc",
+            cloid=cloid,
+        )
+
+        self._exec_in_flight += 1
+        self._exec_epoch += 1
+        try:
+            out = await self.exec_client.send_orders([wire])
+        finally:
+            self._exec_in_flight -= 1
+            self._exec_epoch += 1
+
+        if out.ok and out.statuses:
+            st = out.statuses[0]
+            if st.status == "filled" and st.filled_sz > 0 and now_ms >= self._last_coin_fill_ms.get(coin, 0):
+                side = "B" if is_buy else "A"
+                new_inv, _ = apply_fill_to_inventory(
+                    inv, side=side, px=st.avg_px, sz=st.filled_sz, ts_ms=now_ms, lot_step=lot_step
+                )
+                self.inventory[coin] = new_inv
+                self.ledger.upsert_position(
+                    coin=coin,
+                    szi=new_inv.szi,
+                    entry_px=new_inv.entry_px,
+                    opened_ms=new_inv.opened_ms,
+                    updated_ms=now_ms,
+                )
+
+        if reason in ("coin_stop_loss", "slow_bleed_stop", "vol_5m_emergency"):
+            self.coin_cooldown_until_ms[coin] = now_ms + self.plan.policy.coin_cooldown_secs * 1000
+
+        self.ledger.emit_event(
+            "emergency_flatten",
+            {
+                "coin": coin,
+                "reason": reason,
+                "szi": str(inv.szi),
+                "ok": out.ok,
+                "raw_statuses": list(out.raw_statuses),
+            },
+        )
+        self._log(f"[EMERGENCY FLATTEN] {coin} reason={reason} szi={inv.szi} status={out.raw_statuses}")
+
+    async def _sync_coin_live(self, coin: str, plan_res: QuoteActionPlan, bbo: BboQuote, now_ms: int) -> None:
+        assert self.exec_client is not None
+        meta = self.coins_meta[coin]
+
+        if plan_res.emergency_flatten_reason is not None:
+            await self._emergency_flatten_coin_live(coin, plan_res.emergency_flatten_reason, now_ms)
+            return
+
+        cancels: list[tuple[str, int]] = []
+        places: list[DesiredQuote] = []
+        slots_order = ("unwind_ro", "bid_open", "ask_open")
+        for slot in slots_order:
+            des = None if (self.stop_event.is_set() and slot != "unwind_ro") else plan_res.desired_slots.get(slot)
+            rest = self.resting_orders[coin].get(slot)
+            thr = (
+                self.plan.policy.unwind_size_reprice_threshold
+                if slot == "unwind_ro"
+                else self.plan.policy.open_size_reprice_threshold
+            )
+            should_place, should_cancel = needs_order_replace(
+                desired=des,
+                resting=rest,
+                now_ms=now_ms,
+                min_refresh_ms=self.plan.policy.min_refresh_ms,
+                size_reprice_threshold=thr,
+                last_attempt_ms=self.last_slot_attempt_ms.get((coin, slot)),
+            )
+            if should_cancel and rest is not None:
+                cancels.append((slot, rest.oid))
+            if should_place and des is not None:
+                places.append(des)
+
+        if not cancels and not places:
+            return
+
+        self._exec_in_flight += 1
+        self._exec_epoch += 1
+        try:
+            if cancels:
+                c_out = await self.exec_client.cancel_orders([(meta.asset, oid) for _, oid in cancels])
+                for (slot, oid), st in zip(cancels, c_out.statuses):
+                    if st.ok or (
+                        st.error and ("already" in st.error.lower() or "never" in st.error.lower())
+                    ):
+                        cur = self.resting_orders[coin].get(slot)
+                        if cur is not None and cur.oid == oid:
+                            self.resting_orders[coin].pop(slot, None)
+
+            places_ready = [d for d in places if d.slot not in self.resting_orders[coin]]
+            if not places_ready:
+                return
+
+            wires: list[dict[str, Any]] = []
+            cloids: list[str] = []
+            for des in places_ready:
+                cloid = self._alloc_cloid(coin, des.slot, now_ms)
+                self.last_slot_attempt_ms[(coin, des.slot)] = now_ms
+                wires.append(
+                    build_order_wire(
+                        meta.asset,
+                        des.is_buy,
+                        format_hl_px(des.px, meta.sz_decimals, round_up=not des.is_buy),
+                        format_hl_sz(des.sz, meta.sz_decimals),
+                        des.reduce_only,
+                        "Alo",
+                        cloid=cloid,
+                    )
+                )
+                cloids.append(cloid)
+
+            o_out = await self.exec_client.send_orders(wires)
+            for des, cloid, st in zip(places_ready, cloids, o_out.statuses):
+                if st.status == "resting" and st.oid is not None:
+                    if st.oid not in self._terminated_oids:
+                        self.resting_orders[coin][des.slot] = RestingOrder(
+                            slot=des.slot,
+                            oid=st.oid,
+                            cloid=cloid,
+                            is_buy=des.is_buy,
+                            px=des.px,
+                            sz=des.sz,
+                            reduce_only=des.reduce_only,
+                            placed_ms=now_ms,
+                        )
+                        self._remember_oid(st.oid, coin, des.slot)
+                elif st.status == "error" and st.error and "alo" not in st.error.lower():
+                    self._log(f"[order_err] {coin} {des.slot}: {st.error}")
+        finally:
+            self._exec_in_flight -= 1
+            self._exec_epoch += 1
+
+    def _sync_coin_paper(self, coin: str, plan_res: QuoteActionPlan, bbo: BboQuote, now_ms: int) -> None:
+        meta = self.coins_meta[coin]
+        lot_step = Decimal(10) ** (-meta.sz_decimals)
+
+        if plan_res.emergency_flatten_reason is not None:
+            self.resting_orders[coin].clear()
+            inv = self.inventory.get(coin, CoinInventory())
+            abs_szi = (abs(inv.szi) // lot_step) * lot_step
+            if abs_szi > 0:
+                side = "B" if inv.szi < 0 else "A"
+                fill_px = bbo.ask_px if side == "B" else bbo.bid_px
+                new_inv, closed_pnl = apply_fill_to_inventory(
+                    inv, side=side, px=fill_px, sz=abs_szi, ts_ms=now_ms, lot_step=lot_step
+                )
+                fee = fill_px * abs_szi * self.plan.policy.taker_fee_bps / Decimal("10000")
+                self._paper_fill_seq += 1
+                self.ledger.record_fill(
+                    dedup_key=f"paper:{coin}:{self._paper_fill_seq}",
+                    ts_ms=now_ms,
+                    coin=coin,
+                    side=side,
+                    px=fill_px,
+                    sz=abs_szi,
+                    reduce_only=True,
+                    crossed=True,
+                    closed_pnl_usd=closed_pnl,
+                    fee_usd=fee,
+                    oid=None,
+                    cloid=None,
+                    slot="flatten",
+                    mode="paper",
+                )
+                self.inventory[coin] = new_inv
+                self.ledger.upsert_position(
+                    coin=coin, szi=new_inv.szi, entry_px=new_inv.entry_px, opened_ms=new_inv.opened_ms, updated_ms=now_ms
+                )
+            if plan_res.emergency_flatten_reason in ("coin_stop_loss", "slow_bleed_stop", "vol_5m_emergency"):
+                self.coin_cooldown_until_ms[coin] = now_ms + self.plan.policy.coin_cooldown_secs * 1000
+            return
+
+        for slot in ("unwind_ro", "bid_open", "ask_open"):
+            des = None if (self.stop_event.is_set() and slot != "unwind_ro") else plan_res.desired_slots.get(slot)
+            rest = self.resting_orders[coin].get(slot)
+            thr = (
+                self.plan.policy.unwind_size_reprice_threshold
+                if slot == "unwind_ro"
+                else self.plan.policy.open_size_reprice_threshold
+            )
+            should_place, should_cancel = needs_order_replace(
+                desired=des,
+                resting=rest,
+                now_ms=now_ms,
+                min_refresh_ms=self.plan.policy.min_refresh_ms,
+                size_reprice_threshold=thr,
+                last_attempt_ms=self.last_slot_attempt_ms.get((coin, slot)),
+            )
+            if should_cancel:
+                self.resting_orders[coin].pop(slot, None)
+            if should_place and des is not None:
+                self._paper_oid_seq += 1
+                if des.is_buy:
+                    q_ahead = Decimal("0") if des.px > bbo.bid_px else bbo.bid_sz
+                else:
+                    q_ahead = Decimal("0") if des.px < bbo.ask_px else bbo.ask_sz
+                cloid = self._alloc_cloid(coin, des.slot, now_ms)
+                self.last_slot_attempt_ms[(coin, des.slot)] = now_ms
+                self.resting_orders[coin][slot] = RestingOrder(
+                    slot=slot,
+                    oid=self._paper_oid_seq,
+                    cloid=cloid,
+                    is_buy=des.is_buy,
+                    px=des.px,
+                    sz=des.sz,
+                    reduce_only=des.reduce_only,
+                    placed_ms=now_ms,
+                    queued_ahead_sz=q_ahead,
+                )
+
+    def _on_paper_trade(self, coin: str, tr: dict[str, Any], now_ms: int) -> bool:
+        """Simulate queue-aware passive fills against live WS trades; returns True if filled."""
+        if coin not in self.coins_meta or not self.resting_orders.get(coin):
+            return False
+        meta = self.coins_meta[coin]
+        lot_step = Decimal(10) ** (-meta.sz_decimals)
+        t_px = Decimal(str(tr["px"]))
+        t_sz = Decimal(str(tr["sz"]))
+        t_side = str(tr.get("side", ""))
+        any_filled = False
+
+        for slot in ("unwind_ro", "bid_open", "ask_open"):
+            ro = self.resting_orders[coin].get(slot)
+            if ro is None or ro.sz < lot_step:
+                continue
+            inv = self.inventory.get(coin, CoinInventory())
+            if ro.reduce_only:
+                if abs(inv.szi) < lot_step or (inv.szi > 0 and ro.is_buy) or (inv.szi < 0 and not ro.is_buy):
+                    self.resting_orders[coin].pop(slot, None)
+                    continue
+
+            fill_sz = Decimal("0")
+            if ro.is_buy:
+                if t_px < ro.px:
+                    fill_sz = ro.sz
+                elif t_px == ro.px and t_side == "A":
+                    if ro.queued_ahead_sz >= t_sz:
+                        self.resting_orders[coin][slot] = RestingOrder(
+                            **{**ro.__dict__, "queued_ahead_sz": ro.queued_ahead_sz - t_sz}
+                        )
+                        continue
+                    rem = t_sz - ro.queued_ahead_sz
+                    fill_sz = min(ro.sz, rem)
+            else:
+                if t_px > ro.px:
+                    fill_sz = ro.sz
+                elif t_px == ro.px and t_side == "B":
+                    if ro.queued_ahead_sz >= t_sz:
+                        self.resting_orders[coin][slot] = RestingOrder(
+                            **{**ro.__dict__, "queued_ahead_sz": ro.queued_ahead_sz - t_sz}
+                        )
+                        continue
+                    rem = t_sz - ro.queued_ahead_sz
+                    fill_sz = min(ro.sz, rem)
+
+            fill_sz = (fill_sz // lot_step) * lot_step
+            if ro.reduce_only:
+                fill_sz = min(fill_sz, (abs(inv.szi) // lot_step) * lot_step)
+            if fill_sz < lot_step:
+                continue
+
+            any_filled = True
+            side = "B" if ro.is_buy else "A"
+            new_inv, closed_pnl = apply_fill_to_inventory(
+                inv, side=side, px=ro.px, sz=fill_sz, ts_ms=now_ms, lot_step=lot_step
+            )
+            fee = ro.px * fill_sz * self.plan.policy.maker_fee_bps / Decimal("10000")
+            self._paper_fill_seq += 1
+            self.ledger.record_fill(
+                dedup_key=f"paper:{coin}:{self._paper_fill_seq}",
+                ts_ms=now_ms,
+                coin=coin,
+                side=side,
+                px=ro.px,
+                sz=fill_sz,
+                reduce_only=ro.reduce_only,
+                crossed=False,
+                closed_pnl_usd=closed_pnl,
+                fee_usd=fee,
+                oid=ro.oid,
+                cloid=ro.cloid,
+                slot=slot,
+                mode="paper",
+            )
+            self.inventory[coin] = new_inv
+            self.ledger.upsert_position(
+                coin=coin, szi=new_inv.szi, entry_px=new_inv.entry_px, opened_ms=new_inv.opened_ms, updated_ms=now_ms
+            )
+
+            rem_sz = ro.sz - fill_sz
+            if rem_sz >= lot_step:
+                self.resting_orders[coin][slot] = RestingOrder(
+                    **{**ro.__dict__, "sz": rem_sz, "queued_ahead_sz": Decimal("0")}
+                )
+            else:
+                self.resting_orders[coin].pop(slot, None)
+
+            utc_day = utc_day_from_ms(now_ms)
+            daily = self.ledger.get_or_init_daily(utc_day)
+            if daily.realized_pnl_usd <= -self.plan.limits.max_daily_loss_usd and not daily.halted:
+                self.ledger.set_halted(utc_day, f"paper_daily_loss:{daily.realized_pnl_usd:.2f}")
+
+        return any_filled
+
+    async def _on_coin_update(self, coin: str) -> None:
+        lock = self.coin_locks.get(coin)
+        if lock is None or lock.locked():
+            return
+        async with lock:
+            bbo = self.quotes.get(coin)
+            meta = self.coins_meta.get(coin)
+            cfg = self.coins_cfg.get(coin)
+            if bbo is None or meta is None or cfg is None:
+                return
+
+            now_ms = int(time.time() * 1000)
+            now_utc = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
+            utc_day = utc_day_from_ms(now_ms)
+            daily = self.ledger.get_or_init_daily(utc_day)
+            xyz_bbo = self.quotes.get(meta.xyz_twin) if meta.xyz_twin else None
+            xyz_hist = self.xyz_mid_hist.get(meta.xyz_twin, ()) if meta.xyz_twin else ()
+
+            plan_res = evaluate_coin_quotes(
+                coin_meta=meta,
+                coin_cfg=cfg,
+                bbo=bbo,
+                xyz_bbo=xyz_bbo,
+                inventory=self.inventory.get(coin, CoinInventory()),
+                existing_orders=self.resting_orders.get(coin, {}),
+                portfolio_gross_usd=self._portfolio_gross_usd(),
+                io_mid_hist=self.io_mid_hist.get(coin, ()),
+                xyz_mid_hist=xyz_hist,
+                xyz_freeze_until_ms=self.xyz_freeze_until_ms.get(coin),
+                coin_cooldown_until_ms=self.coin_cooldown_until_ms.get(coin),
+                growth_mode_lost_ms=self.growth_mode_lost_ms.get(coin),
+                blackout_windows=self.plan.blackout_windows,
+                limits=self.plan.limits,
+                policy=self.plan.policy,
+                quote_stale_ms=int(self.plan.runtime.quote_stale_secs * Decimal("1000")),
+                now_ms=now_ms,
+                now_utc=now_utc,
+                halted=daily.halted,
+            )
+
+            if plan_res.new_xyz_freeze_until_ms is not None:
+                self.xyz_freeze_until_ms[coin] = plan_res.new_xyz_freeze_until_ms
+            else:
+                self.xyz_freeze_until_ms.pop(coin, None)
+
+            if self.execute_live:
+                await self._sync_coin_live(coin, plan_res, bbo, now_ms)
+            else:
+                self._sync_coin_paper(coin, plan_res, bbo, now_ms)
+
+    def _process_live_fill(self, f: dict[str, Any]) -> list[str]:
+        """Record a live HL fill (deduped) and update authoritative inventory; returns affected coins."""
+        coin = str(f.get("coin", ""))
+        if coin not in self.coins_meta:
+            return []
+        meta = self.coins_meta[coin]
+        lot_step = Decimal(10) ** (-meta.sz_decimals)
+        tid = f.get("tid")
+        ts_ms = int(f["time"])
+        dedup_key = f"{coin}:{tid}" if tid is not None else f"{coin}:{f.get('oid')}:{ts_ms}:{f.get('sz')}"
+        cloid = f.get("cloid")
+        oid = int(f["oid"]) if f.get("oid") is not None else None
+        slot = None
+        if isinstance(cloid, str) and cloid.lower() in self._cloid_to_slot:
+            slot = self._cloid_to_slot[cloid.lower()][1]
+        elif oid is not None and oid in self._oid_to_slot:
+            slot = self._oid_to_slot[oid][1]
+        else:
+            slot = "unwind_ro" if "Close" in str(f.get("dir", "")) else "open"
+
+        px = Decimal(str(f["px"]))
+        sz = Decimal(str(f["sz"]))
+        side = str(f["side"])
+        crossed = bool(f.get("crossed"))
+        closed_pnl = Decimal(str(f.get("closedPnl", "0")))
+        fee = Decimal(str(f.get("fee", "0")))
+
+        inserted = self.ledger.record_fill(
+            dedup_key=dedup_key,
+            ts_ms=ts_ms,
+            coin=coin,
+            side=side,
+            px=px,
+            sz=sz,
+            reduce_only=(slot in ("unwind_ro", "flatten")),
+            crossed=crossed,
+            closed_pnl_usd=closed_pnl,
+            fee_usd=fee,
+            oid=oid,
+            cloid=str(cloid) if cloid is not None else None,
+            slot=slot,
+            mode="live",
+        )
+        if not inserted:
+            return []
+
+        self._last_fill_sync_ms = max(self._last_fill_sync_ms, ts_ms)
+        if ts_ms >= self._last_coin_fill_ms.get(coin, 0):
+            self._last_coin_fill_ms[coin] = ts_ms
+            start_pos = Decimal(str(f["startPosition"]))
+            prev_inv = self.inventory.get(coin, CoinInventory())
+            new_inv, _ = apply_fill_to_inventory(
+                prev_inv,
+                side=side,
+                px=px,
+                sz=sz,
+                ts_ms=ts_ms,
+                lot_step=lot_step,
+                start_pos_override=start_pos,
+            )
+            self.inventory[coin] = new_inv
+            self.ledger.upsert_position(
+                coin=coin,
+                szi=new_inv.szi,
+                entry_px=new_inv.entry_px,
+                opened_ms=new_inv.opened_ms,
+                updated_ms=ts_ms,
+            )
+        utc_day = utc_day_from_ms(ts_ms)
+        daily = self.ledger.get_or_init_daily(utc_day)
+        if daily.realized_pnl_usd <= -self.plan.limits.max_daily_loss_usd and not daily.halted:
+            self.ledger.set_halted(utc_day, f"daily_realized_loss:{daily.realized_pnl_usd:.2f}")
+            self._log(f"[KILL] Daily realized PnL {daily.realized_pnl_usd:.2f} breached loss cap")
+        return [coin]
+
+    def _process_order_updates(self, updates: list[dict[str, Any]]) -> list[str]:
+        dirty: set[str] = set()
+        for item in updates:
+            o = item.get("order") or {}
+            coin = str(o.get("coin", ""))
+            if coin not in self.coins_meta:
+                continue
+            oid = int(o["oid"])
+            cloid = o.get("cloid")
+            status = str(item.get("status", ""))
+            slot: str | None = None
+            if oid in self._oid_to_slot:
+                slot = self._oid_to_slot[oid][1]
+            elif isinstance(cloid, str) and cloid.lower() in self._cloid_to_slot:
+                slot = self._cloid_to_slot[cloid.lower()][1]
+            else:
+                for sl, ro in self.resting_orders.get(coin, {}).items():
+                    if ro.oid == oid:
+                        slot = sl
+                        break
+
+            if status == "open":
+                if slot and slot in self.resting_orders.get(coin, {}):
+                    cur = self.resting_orders[coin][slot]
+                    if cur.oid == oid:
+                        rem_sz = Decimal(str(o["sz"]))
+                        self.resting_orders[coin][slot] = RestingOrder(**{**cur.__dict__, "sz": rem_sz})
+            else:
+                self._mark_terminated_oid(oid)
+                if slot and slot in self.resting_orders.get(coin, {}):
+                    cur = self.resting_orders[coin][slot]
+                    if cur.oid == oid:
+                        self.resting_orders[coin].pop(slot, None)
+                        dirty.add(coin)
+        return sorted(dirty)
+
+    async def _run_periodic_reconcile(self) -> None:
+        now_ms = int(time.time() * 1000)
+        utc_day = utc_day_from_ms(now_ms)
+        daily = self.ledger.get_or_init_daily(utc_day)
+        gross = self._portfolio_gross_usd()
+
+        if not self.execute_live:
+            pos_str = {c: str(inv.szi) for c, inv in self.inventory.items() if inv.szi != 0}
+            self._log(
+                f"[paper_hb] bbo={self.md_bbo_count} trades={self.md_trade_count} gross=${gross:.1f} "
+                f"mk_vol=${daily.maker_vol_usd:.0f} fills={daily.maker_fills}+{daily.taker_fills} "
+                f"pnl=${daily.realized_pnl_usd:+.4f} pos={pos_str}"
+            )
+            return
+
+        assert self.exec_client is not None
+        try:
+            epoch_before = self._exec_epoch
+            busy_before = self._exec_in_flight > 0 or any(lk.locked() for lk in self.coin_locks.values())
+            _, total_eq, exch_positions, open_orders = await asyncio.to_thread(self.fetch_exchange_snapshot)
+
+            if self.start_equity_usd is not None:
+                eq_delta = total_eq - self.start_equity_usd
+                if eq_delta <= -self.plan.limits.max_daily_loss_usd and not daily.halted:
+                    self.ledger.set_halted(utc_day, f"equity_loss:{eq_delta:.2f}")
+                    self._log(f"[KILL] Equity drawdown ${eq_delta:.2f} triggered daily halt")
+                    await self._cancel_all_live_mm_orders()
+                    for c in list(self.coins_meta):
+                        if self.inventory.get(c, CoinInventory()).szi != 0:
+                            self._schedule_coin_update(c)
+
+            # Backfill any fills missed during brief WS reconnects (deduped by tid)
+            since_ms = max(self._session_start_ms, self._last_fill_sync_ms - 5000)
+            missed = await asyncio.to_thread(self.info.user_fills_by_time, self.account_address, since_ms)
+            for f in sorted(missed, key=lambda x: (int(x["time"]), int(x.get("tid") or 0))):
+                self._process_live_fill(f)
+
+            busy_after = (
+                self._exec_in_flight > 0
+                or self._exec_epoch != epoch_before
+                or any(lk.locked() for lk in self.coin_locks.values())
+            )
+            rec_tag = ""
+            resync_coins: list[str] = []
+            if not busy_before and not busy_after:
+                # 1. Check open orders: halt on foreign orders, cancel orphan MM orders, drop missing local orders
+                local_oids = {
+                    ro.oid: (coin, slot)
+                    for coin, slots in self.resting_orders.items()
+                    for slot, ro in slots.items()
+                }
+                exch_oids: set[int] = set()
+                orphan_cancels: list[tuple[int, int]] = []
+                foreign_coins: list[str] = []
+                for oo in open_orders:
+                    coin = str(oo.get("coin", ""))
+                    if coin not in self.coins_meta:
+                        continue
+                    oid = int(oo["oid"])
+                    cloid = oo.get("cloid")
+                    exch_oids.add(oid)
+                    if not is_mm_cloid(cloid):
+                        foreign_coins.append(coin)
+                    elif oid not in local_oids:
+                        orphan_cancels.append((self.coins_meta[coin].asset, oid))
+
+                if foreign_coins:
+                    self.ledger.set_halted(utc_day, f"foreign_open_order:{sorted(set(foreign_coins))}")
+                    self._log(f"[HALT] Foreign open orders detected on {sorted(set(foreign_coins))}")
+                    await self._cancel_all_live_mm_orders()
+                elif orphan_cancels:
+                    await self.exec_client.cancel_orders(orphan_cancels)
+                    self.ledger.emit_event("orphan_cancels", {"count": len(orphan_cancels)})
+
+                for oid, (c, sl) in local_oids.items():
+                    if oid not in exch_oids:
+                        cur = self.resting_orders[c].get(sl)
+                        if cur is not None and cur.oid == oid:
+                            self.resting_orders[c].pop(sl, None)
+                            resync_coins.append(c)
+
+                # 2. Authoritative position reconciliation against clearinghouseState
+                for coin, meta in self.coins_meta.items():
+                    lot_step = Decimal(10) ** (-meta.sz_decimals)
+                    ex_inv = exch_positions.get(coin, CoinInventory())
+                    loc_inv = self.inventory.get(coin, CoinInventory())
+                    if abs(ex_inv.szi - loc_inv.szi) >= lot_step:
+                        self.inventory[coin] = ex_inv
+                        self.ledger.upsert_position(
+                            coin=coin,
+                            szi=ex_inv.szi,
+                            entry_px=ex_inv.entry_px,
+                            opened_ms=ex_inv.opened_ms,
+                            updated_ms=now_ms,
+                        )
+                        self.ledger.emit_event(
+                            "inventory_resync",
+                            {"coin": coin, "local_szi": str(loc_inv.szi), "exch_szi": str(ex_inv.szi)},
+                        )
+                        resync_coins.append(coin)
+            else:
+                rec_tag = " rec=skipped_in_flight"
+
+            daily = self.ledger.get_or_init_daily(utc_day)
+            pong_cnt = self.exec_client.pong_count if self.exec_client else 0
+            self._log(
+                f"[heartbeat] bbo={self.md_bbo_count} eq=${total_eq:.2f} gross=${self._portfolio_gross_usd():.1f} "
+                f"mk_vol=${daily.maker_vol_usd:.0f} pnl=${daily.realized_pnl_usd:+.4f} "
+                f"pongs={pong_cnt} halted={daily.halted}{rec_tag}"
+            )
+            for c in sorted(set(resync_coins)):
+                await self._on_coin_update(c)
+        except Exception as exc:
+            self._log(f"[reconcile_warn] {type(exc).__name__}: {exc}")
+
+    async def _periodic_loop(self) -> None:
+        last_ctx_mono = time.monotonic()
+        last_rec_mono = time.monotonic()
+        while not self.stop_event.is_set():
+            await asyncio.sleep(1.0)
+            now_m = time.monotonic()
+            if now_m - last_ctx_mono >= self.plan.runtime.ctx_refresh_secs:
+                last_ctx_mono = now_m
+                with suppress(Exception):
+                    lost = await asyncio.to_thread(self._refresh_growth_modes)
+                    for c in lost:
+                        await self._on_coin_update(c)
+            if now_m - last_rec_mono >= self.plan.runtime.reconcile_interval_secs:
+                last_rec_mono = now_m
+                await self._run_periodic_reconcile()
+
+    async def flatten_all(self, *, max_attempts: int = 3, retry_delay_s: float = 1.0) -> int:
+        """Cancel all tracked io orders and IOC-flatten all tracked io positions."""
+        if not self.execute_live:
+            raise RuntimeError("--flatten requires --execute-live")
+        attempts_limit = max(1, int(max_attempts))
+        slippage_schedule = (Decimal("0.004"), Decimal("0.010"), Decimal("0.025"))
+
+        try:
+            await self.preflight(live_mode=True, allow_positions=True, for_flatten=True)
+            assert self.exec_client is not None
+
+            _, _, exch_positions, open_orders = self.fetch_exchange_snapshot()
+            if open_orders:
+                cancels = [
+                    (self.coins_meta[str(o["coin"])].asset, int(o["oid"]))
+                    for o in open_orders
+                    if str(o.get("coin", "")) in self.coins_meta
+                ]
+                if cancels:
+                    c_out = await self.exec_client.cancel_orders(cancels)
+                    self._log(f"[flatten] canceled {len(cancels)} open orders: {c_out.raw_statuses}")
+
+            initial_sizes = {c: str(inv.szi) for c, inv in sorted(exch_positions.items())}
+            if not exch_positions:
+                self.ledger.emit_event(
+                    "flatten_result",
+                    {"clean": True, "attempts": 0, "initial_sizes": {}, "residual_sizes": {}},
+                )
+                self._log("[flatten] exchange already flat (0 open positions on tracked io coins)")
+                return 0
+
+            rem_positions = dict(exch_positions)
+            attempts_run = 0
+            for attempt in range(attempts_limit):
+                slip = slippage_schedule[min(attempt, len(slippage_schedule) - 1)]
+                for coin, inv in sorted(rem_positions.items()):
+                    meta = self.coins_meta[coin]
+                    lot_step = Decimal(10) ** (-meta.sz_decimals)
+                    abs_szi = (abs(inv.szi) // lot_step) * lot_step
+                    if abs_szi <= 0:
+                        continue
+                    try:
+                        q = self._current_quote_fresh(coin, force_refresh=True)
+                        is_buy = inv.szi < 0
+                        base = q.ask_px if is_buy else q.bid_px
+                        lim = base * (Decimal("1") + slip) if is_buy else base * (Decimal("1") - slip)
+                        wire = build_order_wire(
+                            meta.asset,
+                            is_buy,
+                            format_hl_px(lim, meta.sz_decimals, round_up=is_buy),
+                            format_hl_sz(abs_szi, meta.sz_decimals),
+                            True,
+                            "Ioc",
+                            cloid=self._alloc_cloid(coin, "flatten", int(time.time() * 1000)),
+                        )
+                        out = await self.exec_client.send_orders([wire])
+                        self._log(
+                            f"[flatten] attempt={attempt + 1} {coin} szi={inv.szi} -> {out.top_status} {out.raw_statuses}"
+                        )
+                    except Exception as exc:
+                        self._log(f"[flatten] attempt={attempt + 1} {coin} error={type(exc).__name__}: {exc}")
+
+                if retry_delay_s > 0:
+                    await asyncio.sleep(retry_delay_s)
+                _, _, rem_positions, _ = self.fetch_exchange_snapshot()
+                attempts_run = attempt + 1
+                if not rem_positions:
+                    break
+
+            res_sizes = {c: str(inv.szi) for c, inv in sorted(rem_positions.items())}
+            clean = len(rem_positions) == 0
+            self.ledger.emit_event(
+                "flatten_result",
+                {
+                    "clean": clean,
+                    "attempts": attempts_run,
+                    "initial_sizes": initial_sizes,
+                    "residual_sizes": res_sizes,
+                },
+            )
+            if not clean:
+                self._log(f"[flatten] WARNING residual positions remain after {attempts_run} attempt(s): {res_sizes}")
+                return 1
+            self._log(f"[flatten] cleanly flattened all tracked io positions in {attempts_run} attempt(s)")
+            return 0
+        finally:
+            if self.exec_client is not None:
+                await self.exec_client.close()
+
+    def _schedule_coin_update(self, coin: str) -> None:
+        task = asyncio.create_task(self._on_coin_update(coin))
+        self.in_flight_tasks.add(task)
+        task.add_done_callback(self._on_task_done)
+
+    async def run(self, duration_secs: int | None = None) -> int:
+        eff_duration = duration_secs if duration_secs is not None else self.plan.runtime.duration_secs
+        await self.preflight(live_mode=self.execute_live, allow_positions=False)
+
+        periodic_task = asyncio.create_task(self._periodic_loop())
+        t_start = time.monotonic()
+
+        async def _duration_watchdog() -> None:
+            if eff_duration > 0:
+                await asyncio.sleep(eff_duration)
+                self.stop_event.set()
+
+        watchdog_task = asyncio.create_task(_duration_watchdog())
+        backoff = 1.0
+
+        sub_coins = sorted(set(self.coins_meta.keys()) | set(self.xyz_to_io_coins.keys()))
+
+        try:
+            while not self.stop_event.is_set():
+                try:
+                    async with ws_connect(HL_WS_URL, ping_interval=20, ping_timeout=20, max_size=None) as ws_md:
+                        backoff = 1.0
+                        last_md_ping = time.monotonic()
+                        for coin in sub_coins:
+                            await ws_md.send(
+                                json.dumps({"method": "subscribe", "subscription": {"type": "bbo", "coin": coin}})
+                            )
+                        if not self.execute_live:
+                            for coin in sorted(self.coins_meta.keys()):
+                                await ws_md.send(
+                                    json.dumps({"method": "subscribe", "subscription": {"type": "trades", "coin": coin}})
+                                )
+                        else:
+                            await ws_md.send(
+                                json.dumps(
+                                    {
+                                        "method": "subscribe",
+                                        "subscription": {
+                                            "type": "orderUpdates",
+                                            "user": self.account_address,
+                                        },
+                                    }
+                                )
+                            )
+                            await ws_md.send(
+                                json.dumps(
+                                    {
+                                        "method": "subscribe",
+                                        "subscription": {
+                                            "type": "userFills",
+                                            "user": self.account_address,
+                                            "aggregateByTime": False,
+                                        },
+                                    }
+                                )
+                            )
+
+                        while not self.stop_event.is_set():
+                            now_md = time.monotonic()
+                            if now_md - last_md_ping >= float(self.plan.runtime.heartbeat_secs):
+                                await ws_md.send(json.dumps({"method": "ping"}))
+                                last_md_ping = now_md
+                            try:
+                                raw = await asyncio.wait_for(ws_md.recv(), timeout=2.0)
+                            except asyncio.TimeoutError:
+                                continue
+
+                            local_ms = int(time.time() * 1000)
+                            msg = json.loads(raw)
+                            ch = msg.get("channel")
+                            data = msg.get("data")
+
+                            if ch == "bbo" and isinstance(data, dict):
+                                coin = str(data.get("coin", ""))
+                                if coin not in self.coins_meta and coin not in self.xyz_to_io_coins:
+                                    continue
+                                bb = data.get("bbo") or []
+                                b0 = bb[0] if len(bb) > 0 and isinstance(bb[0], dict) else None
+                                a0 = bb[1] if len(bb) > 1 and isinstance(bb[1], dict) else None
+                                if b0 is None or a0 is None:
+                                    continue
+                                q = BboQuote(
+                                    coin=coin,
+                                    l1_ms=int(data["time"]),
+                                    local_ms=local_ms,
+                                    bid_px=Decimal(str(b0["px"])),
+                                    bid_sz=Decimal(str(b0["sz"])),
+                                    ask_px=Decimal(str(a0["px"])),
+                                    ask_sz=Decimal(str(a0["sz"])),
+                                )
+                                self.quotes[coin] = q
+                                self.md_bbo_count += 1
+                                if coin in self.io_mid_hist:
+                                    dq = self.io_mid_hist[coin]
+                                    dq.append((local_ms, q.mid_px))
+                                    cutoff = local_ms - 310_000
+                                    while dq and dq[0][0] < cutoff:
+                                        dq.popleft()
+                                    self._schedule_coin_update(coin)
+                                if coin in self.xyz_mid_hist:
+                                    xdq = self.xyz_mid_hist[coin]
+                                    xdq.append((local_ms, q.mid_px))
+                                    xcut = local_ms - 30_000
+                                    while xdq and xdq[0][0] < xcut:
+                                        xdq.popleft()
+                                    for io_c in self.xyz_to_io_coins.get(coin, ()):
+                                        self._schedule_coin_update(io_c)
+
+                            elif ch == "trades" and not self.execute_live and isinstance(data, list):
+                                affected: set[str] = set()
+                                for tr in data:
+                                    if isinstance(tr, dict):
+                                        self.md_trade_count += 1
+                                        tc = str(tr.get("coin", ""))
+                                        if self._on_paper_trade(tc, tr, local_ms):
+                                            affected.add(tc)
+                                for c in sorted(affected):
+                                    self._schedule_coin_update(c)
+
+                            elif ch == "userFills" and self.execute_live and isinstance(data, dict):
+                                if data.get("isSnapshot"):
+                                    continue
+                                dirty_f: set[str] = set()
+                                for f in data.get("fills", []):
+                                    if isinstance(f, dict):
+                                        dirty_f.update(self._process_live_fill(f))
+                                for c in sorted(dirty_f):
+                                    self._schedule_coin_update(c)
+
+                            elif ch == "orderUpdates" and self.execute_live and isinstance(data, list):
+                                for c in self._process_order_updates(data):
+                                    self._schedule_coin_update(c)
+
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    if self.stop_event.is_set():
+                        break
+                    self._log(f"[ws_md_reconnect] {type(exc).__name__}: {exc}; sleeping {backoff:.1f}s")
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2.0, 15.0)
+        finally:
+            self.stop_event.set()
+            periodic_task.cancel()
+            watchdog_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await periodic_task
+            with suppress(asyncio.CancelledError, Exception):
+                await watchdog_task
+            if self.in_flight_tasks:
+                await asyncio.gather(*list(self.in_flight_tasks), return_exceptions=True)
+            if self.execute_live and self.exec_client is not None:
+                await self._cancel_all_live_mm_orders()
+            if self.exec_client is not None:
+                await self.exec_client.close()
+            elapsed = time.monotonic() - t_start
+            utc_day = utc_day_from_ms(int(time.time() * 1000))
+            daily = self.ledger.get_or_init_daily(utc_day)
+            self._log(
+                f"[shutdown] elapsed={elapsed:.1f}s bbo={self.md_bbo_count} "
+                f"mk_vol=${daily.maker_vol_usd:.0f} fills={daily.maker_fills}+{daily.taker_fills} "
+                f"daily_pnl=${daily.realized_pnl_usd:+.4f} halted={daily.halted}"
+            )
+        return 0
