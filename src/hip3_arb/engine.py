@@ -229,6 +229,15 @@ def evaluate_entry(
             if direction == "buy_thin"
             else ((xyz_prev_mid_1s - xyz_mid) / xyz_prev_mid_1s * Decimal("10000"))
         )
+        if fav_move_bps <= -plan.policy.adverse_xyz_1s_block_bps:
+            return EntryDecision(
+                False,
+                "adverse_xyz_momentum",
+                direction=direction,
+                edge_bps=edge_bps,
+                req_edge_bps=req_edge,
+                net_funding_bps_h=net_fund,
+            )
         if fav_move_bps >= plan.policy.lead_lag_xyz_1s_bps:
             req_edge = max(HARD_MIN_ENTRY_EDGE_BPS, req_edge - plan.policy.lead_lag_boost_bps)
             lead_lag_boosted = True
@@ -300,9 +309,13 @@ def evaluate_exit(
     else:
         neg_since = None
 
-    hold_h = Decimal(now_ms - pos.opened_ms) / Decimal("3600000")
+    hold_secs = Decimal(now_ms - pos.opened_ms) / Decimal("1000")
+    hold_h = hold_secs / Decimal("3600")
 
-    if exec_close_bps >= -plan.policy.close_cost_bps:
+    if exec_close_bps >= plan.policy.fast_profit_exit_bps:
+        return ExitDecision(True, "fast_profit", exec_close_bps, net_fund, Decimal("1")), neg_since
+
+    if hold_secs >= Decimal(plan.policy.min_hold_secs) and exec_close_bps >= -plan.policy.close_cost_bps:
         return ExitDecision(True, "converged", exec_close_bps, net_fund, Decimal("1")), neg_since
 
     if (
@@ -322,6 +335,28 @@ def evaluate_exit(
     return ExitDecision(False, "hold", exec_close_bps, net_fund), neg_since
 
 
+def build_single_leg_wire(
+    *,
+    asset: int,
+    sz_dec: int,
+    is_buy: bool,
+    qty: Decimal,
+    quote: BboQuote,
+    slippage_bps: Decimal,
+    reduce_only: bool,
+) -> dict[str, Any]:
+    """Build one Hyperliquid IOC OrderWire anchored to live BBO touch price."""
+    base = quote.ask_px if is_buy else quote.bid_px
+    lim_raw = (
+        base * (Decimal("1") + slippage_bps / Decimal("10000"))
+        if is_buy
+        else base * (Decimal("1") - slippage_bps / Decimal("10000"))
+    )
+    px_str = format_hl_px(lim_raw, sz_dec, round_up=is_buy)
+    sz_str = format_hl_sz(qty, sz_dec)
+    return build_order_wire(asset, is_buy, px_str, sz_str, reduce_only, "Ioc")
+
+
 def build_pair_order_wires(
     *,
     pair_meta: PairMeta,
@@ -337,29 +372,25 @@ def build_pair_order_wires(
     # Entry buy_thin => buy thin, sell xyz. Exit buy_thin => sell thin, buy xyz.
     thin_is_buy = (direction == "buy_thin") if not is_exit else (direction == "sell_thin")
     xyz_is_buy = not thin_is_buy
-
-    thin_base = thin_quote.ask_px if thin_is_buy else thin_quote.bid_px
-    xyz_base = xyz_quote.ask_px if xyz_is_buy else xyz_quote.bid_px
-
-    thin_lim_raw = (
-        thin_base * (Decimal("1") + thin_slippage_bps / Decimal("10000"))
-        if thin_is_buy
-        else thin_base * (Decimal("1") - thin_slippage_bps / Decimal("10000"))
-    )
-    xyz_lim_raw = (
-        xyz_base * (Decimal("1") + xyz_slippage_bps / Decimal("10000"))
-        if xyz_is_buy
-        else xyz_base * (Decimal("1") - xyz_slippage_bps / Decimal("10000"))
-    )
-
-    thin_px_str = format_hl_px(thin_lim_raw, pair_meta.thin_sz_dec, round_up=thin_is_buy)
-    xyz_px_str = format_hl_px(xyz_lim_raw, pair_meta.xyz_sz_dec, round_up=xyz_is_buy)
-    thin_sz_str = format_hl_sz(qty, pair_meta.thin_sz_dec)
-    xyz_sz_str = format_hl_sz(qty, pair_meta.xyz_sz_dec)
-
     return [
-        build_order_wire(pair_meta.thin_asset, thin_is_buy, thin_px_str, thin_sz_str, is_exit, "Ioc"),
-        build_order_wire(pair_meta.xyz_asset, xyz_is_buy, xyz_px_str, xyz_sz_str, is_exit, "Ioc"),
+        build_single_leg_wire(
+            asset=pair_meta.thin_asset,
+            sz_dec=pair_meta.thin_sz_dec,
+            is_buy=thin_is_buy,
+            qty=qty,
+            quote=thin_quote,
+            slippage_bps=thin_slippage_bps,
+            reduce_only=is_exit,
+        ),
+        build_single_leg_wire(
+            asset=pair_meta.xyz_asset,
+            sz_dec=pair_meta.xyz_sz_dec,
+            is_buy=xyz_is_buy,
+            qty=qty,
+            quote=xyz_quote,
+            slippage_bps=xyz_slippage_bps,
+            reduce_only=is_exit,
+        ),
     ]
 
 
@@ -482,6 +513,7 @@ class Hip3ArbRuntime:
         self.ctxs: dict[str, AssetCtx] = {}
         self.xyz_mid_hist: dict[str, deque[tuple[int, Decimal]]] = {}
         self.last_pair_action_ms: dict[str, int] = {}
+        self.last_exit_attempt_ms: dict[int, int] = {}
         self.pair_locks: dict[str, asyncio.Lock] = {}
         self.in_flight_tasks: set[asyncio.Task[None]] = set()
         self.stop_event = asyncio.Event()
@@ -512,25 +544,25 @@ class Hip3ArbRuntime:
 
         exchange_sizes: dict[str, Decimal] = {}
         open_orders: list[dict[str, Any]] = []
-        perp_av_sum = Decimal("0")
+        total_upnl = Decimal("0")
         tracked_coins = set(self.sz_decimals_by_coin.keys())
 
         for dex in ("xyz", "para", "io"):
             st = self.info.clearinghouse_state(self.account_address, dex=dex)
-            ms = st.get("marginSummary") or {}
-            perp_av_sum += Decimal(str(ms.get("accountValue", "0")))
             for ap in st.get("assetPositions", []):
                 p = ap.get("position") or {}
                 c = str(p.get("coin", ""))
                 szi = Decimal(str(p.get("szi", "0")))
-                if szi != 0 and (not tracked_coins or c in tracked_coins):
-                    exchange_sizes[c] = szi
+                if szi != 0:
+                    total_upnl += Decimal(str(p.get("unrealizedPnl", "0")))
+                    if not tracked_coins or c in tracked_coins:
+                        exchange_sizes[c] = szi
             for oo in self.info.open_orders(self.account_address, dex=dex):
                 c = str(oo.get("coin", ""))
                 if not tracked_coins or c in tracked_coins:
                     open_orders.append(oo)
 
-        return spot_usdc, exchange_sizes, open_orders, spot_usdc + perp_av_sum
+        return spot_usdc, exchange_sizes, open_orders, spot_usdc + total_upnl
 
     def _init_universe(self) -> None:
         self.pairs = discover_pairs(self.info, self.plan)
@@ -836,6 +868,8 @@ class Hip3ArbRuntime:
             for attempt in range(2):
                 if rem_thin < common_step:
                     break
+                if not is_exit and rem_thin * ref_px < Decimal("10.1"):
+                    break
                 tq = self._current_quote_fresh(pair_meta.thin_coin)
                 xq = self._current_quote_fresh(pair_meta.xyz_coin)
                 e_b, e_s = compute_executable_edges(tq, xq)
@@ -933,6 +967,7 @@ class Hip3ArbRuntime:
         self.last_pair_action_ms[pair_meta.pair] = now_ms
         utc_day = utc_day_from_ms(now_ms)
         assert decision.direction is not None
+        use_bulk = decision.edge_bps >= self.plan.policy.bulk_entry_edge_bps
 
         if not self.execute_live:
             # Paper shadow: simulate ~700ms L1 transit delay and re-evaluate live BBO
@@ -943,8 +978,19 @@ class Hip3ArbRuntime:
                 return
             eb, es = compute_executable_edges(tq, xq)
             edge_l1 = eb if decision.direction == "buy_thin" else es
-            if edge_l1 < Decimal("4.0"):
-                self.ledger.emit_event("paper_miss", {"pair": pair_meta.pair, "edge_sig": str(decision.edge_bps), "edge_l1": str(edge_l1)})
+            min_l1 = (
+                Decimal("4.0")
+                if use_bulk
+                else max(
+                    Decimal("4.0"),
+                    decision.edge_bps - self.plan.policy.serial_thin_entry_slippage_bps - Decimal("1.0"),
+                )
+            )
+            if edge_l1 < min_l1:
+                self.ledger.emit_event(
+                    "paper_miss",
+                    {"pair": pair_meta.pair, "edge_sig": str(decision.edge_bps), "edge_l1": str(edge_l1)},
+                )
                 return
             t_px = tq.ask_px if decision.direction == "buy_thin" else tq.bid_px
             x_px = xq.bid_px if decision.direction == "buy_thin" else xq.ask_px
@@ -963,7 +1009,11 @@ class Hip3ArbRuntime:
                 opened_ms=int(time.time() * 1000),
             )
             self.ledger.record_daily_trade(utc_day, opened=1)
-            self._log(f"[PAPER OPEN] {pair_meta.pair} {decision.direction} qty={decision.qty} edge_sig={decision.edge_bps:.2f}bp -> edge_l1={edge_l1:.2f}bp")
+            mode_tag = "BULK" if use_bulk else "SERIAL"
+            self._log(
+                f"[PAPER OPEN_{mode_tag}] {pair_meta.pair} {decision.direction} qty={decision.qty} "
+                f"sig={decision.edge_bps:.2f}bp -> edge_l1={edge_l1:.2f}bp"
+            )
             return
 
         assert self.exec_client is not None
@@ -972,38 +1022,121 @@ class Hip3ArbRuntime:
         try:
             tq = self.quotes[pair_meta.thin_coin]
             xq = self.quotes[pair_meta.xyz_coin]
-            wires = build_pair_order_wires(
-                pair_meta=pair_meta,
-                direction=decision.direction,
-                is_exit=False,
-                qty=decision.qty,
-                thin_quote=tq,
-                xyz_quote=xq,
-                thin_slippage_bps=self.plan.limits.thin_ioc_slippage_bps,
-                xyz_slippage_bps=self.plan.limits.xyz_ioc_slippage_bps,
-            )
-            out = await self.exec_client.send_bulk_orders(wires)
-            thin_fill, xyz_fill = _safe_leg(out, 0), _safe_leg(out, 1)
-            self.ledger.record_execution(
-                ts_ms=int(time.time() * 1000),
-                pair=pair_meta.pair,
-                action="OPEN",
-                direction=decision.direction,
-                target_qty=decision.qty,
-                thin_filled_qty=thin_fill.filled_sz,
-                thin_avg_px=thin_fill.avg_px,
-                xyz_filled_qty=xyz_fill.filled_sz,
-                xyz_avg_px=xyz_fill.avg_px,
-                ack_ms=out.ack_ms,
-                thin_oid=thin_fill.oid,
-                xyz_oid=xyz_fill.oid,
-                raw_statuses=out.raw_statuses,
-                outcome=f"{thin_fill.status}+{xyz_fill.status}",
-            )
+            thin_is_buy = decision.direction == "buy_thin"
+            xyz_is_buy = not thin_is_buy
 
-            if thin_fill.filled_sz == 0 and xyz_fill.filled_sz == 0:
-                self._log(f"[LIVE ENTRY MISS] {pair_meta.pair} both_rejected ack={out.ack_ms}ms edge={decision.edge_bps:.2f}bp")
-                return
+            if use_bulk:
+                mode_tag = "BULK"
+                wires = build_pair_order_wires(
+                    pair_meta=pair_meta,
+                    direction=decision.direction,
+                    is_exit=False,
+                    qty=decision.qty,
+                    thin_quote=tq,
+                    xyz_quote=xq,
+                    thin_slippage_bps=self.plan.limits.thin_ioc_slippage_bps,
+                    xyz_slippage_bps=self.plan.limits.xyz_ioc_slippage_bps,
+                )
+                out = await self.exec_client.send_bulk_orders(wires)
+                thin_fill, xyz_fill = _safe_leg(out, 0), _safe_leg(out, 1)
+                total_ack = out.ack_ms
+                self.ledger.record_execution(
+                    ts_ms=int(time.time() * 1000),
+                    pair=pair_meta.pair,
+                    action="OPEN_BULK",
+                    direction=decision.direction,
+                    target_qty=decision.qty,
+                    thin_filled_qty=thin_fill.filled_sz,
+                    thin_avg_px=thin_fill.avg_px,
+                    xyz_filled_qty=xyz_fill.filled_sz,
+                    xyz_avg_px=xyz_fill.avg_px,
+                    ack_ms=total_ack,
+                    thin_oid=thin_fill.oid,
+                    xyz_oid=xyz_fill.oid,
+                    raw_statuses=out.raw_statuses,
+                    outcome=f"{thin_fill.status}+{xyz_fill.status}",
+                )
+                if thin_fill.filled_sz == 0 and xyz_fill.filled_sz == 0:
+                    self._log(
+                        f"[LIVE ENTRY MISS_BULK] {pair_meta.pair} both_rejected "
+                        f"ack={total_ack}ms sig={decision.edge_bps:.2f}bp"
+                    )
+                    return
+            else:
+                mode_tag = "SERIAL"
+                thin_wire = build_single_leg_wire(
+                    asset=pair_meta.thin_asset,
+                    sz_dec=pair_meta.thin_sz_dec,
+                    is_buy=thin_is_buy,
+                    qty=decision.qty,
+                    quote=tq,
+                    slippage_bps=self.plan.policy.serial_thin_entry_slippage_bps,
+                    reduce_only=False,
+                )
+                out_thin = await self.exec_client.send_bulk_orders([thin_wire])
+                thin_fill = _safe_leg(out_thin, 0)
+                if thin_fill.filled_sz <= 0:
+                    self.ledger.record_execution(
+                        ts_ms=int(time.time() * 1000),
+                        pair=pair_meta.pair,
+                        action="OPEN_SERIAL_THIN_MISS",
+                        direction=decision.direction,
+                        target_qty=decision.qty,
+                        thin_filled_qty=Decimal("0"),
+                        thin_avg_px=Decimal("0"),
+                        xyz_filled_qty=Decimal("0"),
+                        xyz_avg_px=Decimal("0"),
+                        ack_ms=out_thin.ack_ms,
+                        thin_oid=thin_fill.oid,
+                        xyz_oid=None,
+                        raw_statuses=out_thin.raw_statuses,
+                        outcome=thin_fill.status,
+                    )
+                    self._log(
+                        f"[LIVE ENTRY MISS_SERIAL] {pair_meta.pair} thin_rejected "
+                        f"sig={decision.edge_bps:.2f}bp ack={out_thin.ack_ms}ms"
+                    )
+                    return
+
+                xyz_step = Decimal(10) ** (-pair_meta.xyz_sz_dec)
+                hedge_qty = (thin_fill.filled_sz // xyz_step) * xyz_step
+                xq_now = self._current_quote_fresh(pair_meta.xyz_coin)
+                xyz_ref = xq_now.ask_px if xyz_is_buy else xq_now.bid_px
+                if hedge_qty > 0 and hedge_qty * xyz_ref >= Decimal("10.1"):
+                    xyz_wire = build_single_leg_wire(
+                        asset=pair_meta.xyz_asset,
+                        sz_dec=pair_meta.xyz_sz_dec,
+                        is_buy=xyz_is_buy,
+                        qty=hedge_qty,
+                        quote=xq_now,
+                        slippage_bps=self.plan.policy.serial_xyz_hedge_slippage_bps,
+                        reduce_only=False,
+                    )
+                    out_xyz = await self.exec_client.send_bulk_orders([xyz_wire])
+                    xyz_fill = _safe_leg(out_xyz, 0)
+                    total_ack = round(out_thin.ack_ms + out_xyz.ack_ms, 2)
+                    combined_statuses = tuple(out_thin.raw_statuses) + tuple(out_xyz.raw_statuses)
+                else:
+                    xyz_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "error", "below_min_notional_hedge")
+                    total_ack = out_thin.ack_ms
+                    combined_statuses = out_thin.raw_statuses
+
+                self.ledger.record_execution(
+                    ts_ms=int(time.time() * 1000),
+                    pair=pair_meta.pair,
+                    action="OPEN_SERIAL",
+                    direction=decision.direction,
+                    target_qty=decision.qty,
+                    thin_filled_qty=thin_fill.filled_sz,
+                    thin_avg_px=thin_fill.avg_px,
+                    xyz_filled_qty=xyz_fill.filled_sz,
+                    xyz_avg_px=xyz_fill.avg_px,
+                    ack_ms=total_ack,
+                    thin_oid=thin_fill.oid,
+                    xyz_oid=xyz_fill.oid,
+                    raw_statuses=combined_statuses,
+                    outcome=f"{thin_fill.status}+{xyz_fill.status}",
+                )
 
             t_qty, t_px, x_qty, x_px = await self._recover_mismatch(
                 pair_meta=pair_meta,
@@ -1015,32 +1148,106 @@ class Hip3ArbRuntime:
             )
             if t_qty > 0 or x_qty > 0:
                 common_q = min(t_qty, x_qty)
-                exec_edge = decision.edge_bps
-                if t_px > 0 and x_px > 0:
-                    exec_edge = (
-                        ((x_px - t_px) / t_px * Decimal("10000"))
-                        if decision.direction == "buy_thin"
-                        else ((t_px - x_px) / x_px * Decimal("10000"))
+                common_step = Decimal(10) ** (-min(pair_meta.thin_sz_dec, pair_meta.xyz_sz_dec))
+                if common_q > 0:
+                    exec_edge = decision.edge_bps
+                    if t_px > 0 and x_px > 0:
+                        exec_edge = (
+                            ((x_px - t_px) / t_px * Decimal("10000"))
+                            if thin_is_buy
+                            else ((t_px - x_px) / x_px * Decimal("10000"))
+                        )
+                    self.ledger.add_open_position(
+                        pair=pair_meta.pair,
+                        group_name=pair_meta.group,
+                        thin_coin=pair_meta.thin_coin,
+                        xyz_coin=pair_meta.xyz_coin,
+                        direction=decision.direction,
+                        qty=common_q,
+                        thin_qty=t_qty,
+                        xyz_qty=x_qty,
+                        thin_entry_px=t_px,
+                        xyz_entry_px=x_px,
+                        entry_edge_bps=exec_edge,
+                        opened_ms=int(time.time() * 1000),
                     )
-                self.ledger.add_open_position(
-                    pair=pair_meta.pair,
-                    group_name=pair_meta.group,
-                    thin_coin=pair_meta.thin_coin,
-                    xyz_coin=pair_meta.xyz_coin,
-                    direction=decision.direction,
-                    qty=common_q,
-                    thin_qty=t_qty,
-                    xyz_qty=x_qty,
-                    thin_entry_px=t_px,
-                    xyz_entry_px=x_px,
-                    entry_edge_bps=exec_edge,
-                    opened_ms=int(time.time() * 1000),
-                )
-                self.ledger.record_daily_trade(utc_day, opened=1)
-                self._log(
-                    f"[LIVE OPEN] {pair_meta.pair} {decision.direction} thin={t_qty}@{t_px} xyz={x_qty}@{x_px} "
-                    f"edge={exec_edge:.2f}bp ack={out.ack_ms}ms"
-                )
+                    self.ledger.record_daily_trade(utc_day, opened=1)
+                    self._log(
+                        f"[LIVE OPEN_{mode_tag}] {pair_meta.pair} {decision.direction} "
+                        f"thin={t_qty}@{t_px} xyz={x_qty}@{x_px} "
+                        f"sig={decision.edge_bps:.2f}bp -> exec={exec_edge:.2f}bp ack={total_ack}ms"
+                    )
+                elif max(t_qty, x_qty) <= common_step:
+                    if t_qty > 0:
+                        rem_coin, rem_asset, rem_dec, rem_qty, rem_close_buy = (
+                            pair_meta.thin_coin,
+                            pair_meta.thin_asset,
+                            pair_meta.thin_sz_dec,
+                            t_qty,
+                            not thin_is_buy,
+                        )
+                    else:
+                        rem_coin, rem_asset, rem_dec, rem_qty, rem_close_buy = (
+                            pair_meta.xyz_coin,
+                            pair_meta.xyz_asset,
+                            pair_meta.xyz_sz_dec,
+                            x_qty,
+                            not xyz_is_buy,
+                        )
+                    rem_q = self._current_quote_fresh(rem_coin)
+                    dust_wire = build_single_leg_wire(
+                        asset=rem_asset,
+                        sz_dec=rem_dec,
+                        is_buy=rem_close_buy,
+                        qty=rem_qty,
+                        quote=rem_q,
+                        slippage_bps=Decimal("40.0"),
+                        reduce_only=True,
+                    )
+                    dust_out = await self.exec_client.send_bulk_orders([dust_wire])
+                    dust_leg = _safe_leg(dust_out, 0)
+                    self.ledger.record_execution(
+                        ts_ms=int(time.time() * 1000),
+                        pair=pair_meta.pair,
+                        action="DUST_SWEEP",
+                        direction=decision.direction,
+                        target_qty=rem_qty,
+                        thin_filled_qty=dust_leg.filled_sz if t_qty > 0 else Decimal("0"),
+                        thin_avg_px=dust_leg.avg_px if t_qty > 0 else Decimal("0"),
+                        xyz_filled_qty=dust_leg.filled_sz if x_qty > 0 else Decimal("0"),
+                        xyz_avg_px=dust_leg.avg_px if x_qty > 0 else Decimal("0"),
+                        ack_ms=dust_out.ack_ms,
+                        thin_oid=dust_leg.oid if t_qty > 0 else None,
+                        xyz_oid=dust_leg.oid if x_qty > 0 else None,
+                        raw_statuses=dust_out.raw_statuses,
+                        outcome=dust_leg.status,
+                    )
+                    self.ledger.emit_event(
+                        "dust_sweep",
+                        {"pair": pair_meta.pair, "coin": rem_coin, "qty": str(rem_qty), "status": dust_leg.status},
+                    )
+                    self._log(f"[LIVE DUST_SWEEP] {pair_meta.pair} {rem_coin} qty={rem_qty} -> {dust_leg.status}")
+                else:
+                    self.ledger.add_open_position(
+                        pair=pair_meta.pair,
+                        group_name=pair_meta.group,
+                        thin_coin=pair_meta.thin_coin,
+                        xyz_coin=pair_meta.xyz_coin,
+                        direction=decision.direction,
+                        qty=Decimal("0"),
+                        thin_qty=t_qty,
+                        xyz_qty=x_qty,
+                        thin_entry_px=t_px,
+                        xyz_entry_px=x_px,
+                        entry_edge_bps=decision.edge_bps,
+                        opened_ms=int(time.time() * 1000),
+                    )
+                    ds = self.ledger.get_or_init_daily(utc_day)
+                    if not ds.halted:
+                        self.ledger.set_halted(
+                            utc_day,
+                            f"unresolved_unhedged:{pair_meta.pair}:qty={max(t_qty, x_qty)}",
+                        )
         finally:
             self._exec_in_flight -= 1
             self._exec_epoch += 1
@@ -1048,6 +1255,7 @@ class Hip3ArbRuntime:
     async def execute_exit(self, pair_meta: PairMeta, pos: PositionRecord, exit_dec: ExitDecision) -> None:
         now_ms = int(time.time() * 1000)
         self.last_pair_action_ms[pair_meta.pair] = now_ms
+        self.last_exit_attempt_ms[pos.id] = now_ms
         utc_day = utc_day_from_ms(now_ms)
         close_qty = min(pos.thin_qty, pos.xyz_qty)
         if close_qty <= 0:
@@ -1084,10 +1292,11 @@ class Hip3ArbRuntime:
                 est_fee_usd=est_fee,
                 close_reason=exit_dec.reason,
             )
+            self.last_exit_attempt_ms.pop(pos.id, None)
             self.ledger.record_daily_trade(utc_day, closed=1, pnl_usd=net_pnl, fee_usd=est_fee)
             self._log(
                 f"[PAPER CLOSE] {pair_meta.pair} ({exit_dec.reason}) qty={close_qty} "
-                f"close_edge={close_l1:.2f}bp net_pnl=${net_pnl:+.4f}"
+                f"sig={exit_dec.exec_close_bps:.2f}bp -> close_edge={close_l1:.2f}bp net_pnl=${net_pnl:+.4f}"
             )
             return
 
@@ -1097,37 +1306,82 @@ class Hip3ArbRuntime:
         try:
             tq = self.quotes[pair_meta.thin_coin]
             xq = self.quotes[pair_meta.xyz_coin]
-            wires = build_pair_order_wires(
-                pair_meta=pair_meta,
-                direction=pos.direction,
-                is_exit=True,
+            thin_exit_buy = pos.direction == "sell_thin"
+            xyz_exit_buy = not thin_exit_buy
+
+            # Thin-first tight reduceOnly serial exit: reject means keep hedged position untouched
+            thin_wire = build_single_leg_wire(
+                asset=pair_meta.thin_asset,
+                sz_dec=pair_meta.thin_sz_dec,
+                is_buy=thin_exit_buy,
                 qty=close_qty,
-                thin_quote=tq,
-                xyz_quote=xq,
-                thin_slippage_bps=self.plan.limits.thin_ioc_slippage_bps * exit_dec.slippage_scale,
-                xyz_slippage_bps=self.plan.limits.xyz_ioc_slippage_bps * exit_dec.slippage_scale,
+                quote=tq,
+                slippage_bps=self.plan.policy.serial_thin_exit_slippage_bps * exit_dec.slippage_scale,
+                reduce_only=True,
             )
-            out = await self.exec_client.send_bulk_orders(wires)
-            thin_fill, xyz_fill = _safe_leg(out, 0), _safe_leg(out, 1)
+            out_thin = await self.exec_client.send_bulk_orders([thin_wire])
+            thin_fill = _safe_leg(out_thin, 0)
+            if thin_fill.filled_sz <= 0:
+                self.ledger.record_execution(
+                    ts_ms=int(time.time() * 1000),
+                    pair=pair_meta.pair,
+                    action="CLOSE_SERIAL_THIN_MISS",
+                    direction=pos.direction,
+                    target_qty=close_qty,
+                    thin_filled_qty=Decimal("0"),
+                    thin_avg_px=Decimal("0"),
+                    xyz_filled_qty=Decimal("0"),
+                    xyz_avg_px=Decimal("0"),
+                    ack_ms=out_thin.ack_ms,
+                    thin_oid=thin_fill.oid,
+                    xyz_oid=None,
+                    raw_statuses=out_thin.raw_statuses,
+                    outcome=thin_fill.status,
+                )
+                self._log(
+                    f"[LIVE EXIT MISS_SERIAL] {pair_meta.pair} ({exit_dec.reason}) thin_rejected "
+                    f"sig={exit_dec.exec_close_bps:.2f}bp ack={out_thin.ack_ms}ms"
+                )
+                return
+
+            xyz_step = Decimal(10) ** (-pair_meta.xyz_sz_dec)
+            hedge_close_qty = min(pos.xyz_qty, (thin_fill.filled_sz // xyz_step) * xyz_step)
+            xq_now = self._current_quote_fresh(pair_meta.xyz_coin)
+            if hedge_close_qty > 0:
+                xyz_wire = build_single_leg_wire(
+                    asset=pair_meta.xyz_asset,
+                    sz_dec=pair_meta.xyz_sz_dec,
+                    is_buy=xyz_exit_buy,
+                    qty=hedge_close_qty,
+                    quote=xq_now,
+                    slippage_bps=self.plan.policy.serial_xyz_hedge_slippage_bps * exit_dec.slippage_scale,
+                    reduce_only=True,
+                )
+                out_xyz = await self.exec_client.send_bulk_orders([xyz_wire])
+                xyz_fill = _safe_leg(out_xyz, 0)
+                total_ack = round(out_thin.ack_ms + out_xyz.ack_ms, 2)
+                combined_statuses = tuple(out_thin.raw_statuses) + tuple(out_xyz.raw_statuses)
+            else:
+                xyz_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "error", "zero_hedge_close_qty")
+                total_ack = out_thin.ack_ms
+                combined_statuses = out_thin.raw_statuses
+
             self.ledger.record_execution(
                 ts_ms=int(time.time() * 1000),
                 pair=pair_meta.pair,
-                action="CLOSE",
+                action="CLOSE_SERIAL",
                 direction=pos.direction,
                 target_qty=close_qty,
                 thin_filled_qty=thin_fill.filled_sz,
                 thin_avg_px=thin_fill.avg_px,
                 xyz_filled_qty=xyz_fill.filled_sz,
                 xyz_avg_px=xyz_fill.avg_px,
-                ack_ms=out.ack_ms,
+                ack_ms=total_ack,
                 thin_oid=thin_fill.oid,
                 xyz_oid=xyz_fill.oid,
-                raw_statuses=out.raw_statuses,
+                raw_statuses=combined_statuses,
                 outcome=f"{thin_fill.status}+{xyz_fill.status}",
             )
-            if thin_fill.filled_sz == 0 and xyz_fill.filled_sz == 0:
-                self._log(f"[LIVE EXIT MISS] {pair_meta.pair} both_rejected ack={out.ack_ms}ms")
-                return
 
             t_qty, t_px, x_qty, x_px = await self._recover_mismatch(
                 pair_meta=pair_meta,
@@ -1156,6 +1410,7 @@ class Hip3ArbRuntime:
                         est_fee_usd=est_fee,
                         close_reason=exit_dec.reason,
                     )
+                    self.last_exit_attempt_ms.pop(pos.id, None)
                     closed_inc = 1
                 else:
                     self.ledger.partial_reduce_position(
@@ -1166,8 +1421,8 @@ class Hip3ArbRuntime:
                     closed_inc = 0
                 self.ledger.record_daily_trade(utc_day, closed=closed_inc, pnl_usd=net_pnl, fee_usd=est_fee)
                 self._log(
-                    f"[LIVE CLOSE] {pair_meta.pair} ({exit_dec.reason}) qty={closed_q}/{close_qty} "
-                    f"close_edge={close_edge:.2f}bp net_pnl=${net_pnl:+.4f} ack={out.ack_ms}ms"
+                    f"[LIVE CLOSE_SERIAL] {pair_meta.pair} ({exit_dec.reason}) qty={closed_q}/{close_qty} "
+                    f"sig={exit_dec.exec_close_bps:.2f}bp -> exec={close_edge:.2f}bp net_pnl=${net_pnl:+.4f} ack={total_ack}ms"
                 )
             elif t_qty > 0 or x_qty > 0:
                 self.ledger.partial_reduce_position(
@@ -1176,7 +1431,7 @@ class Hip3ArbRuntime:
                     reduced_xyz_qty=x_qty,
                 )
                 self._log(
-                    f"[LIVE EXIT PARTIAL] {pair_meta.pair} ({exit_dec.reason}) thin={t_qty} xyz={x_qty} ack={out.ack_ms}ms"
+                    f"[LIVE EXIT PARTIAL] {pair_meta.pair} ({exit_dec.reason}) thin={t_qty} xyz={x_qty} ack={total_ack}ms"
                 )
         finally:
             self._exec_in_flight -= 1
@@ -1202,6 +1457,9 @@ class Hip3ArbRuntime:
 
             # 1. Evaluate exits on any open lot for this pair first
             for pos in pair_pos:
+                last_ex = self.last_exit_attempt_ms.get(pos.id)
+                if last_ex is not None and (now_ms - last_ex) < 3000:
+                    continue
                 exit_dec, neg_since = evaluate_exit(
                     pos=pos,
                     thin_quote=tq,
