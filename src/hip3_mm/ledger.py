@@ -343,12 +343,12 @@ class Hip3MmLedger:
                 (reason, utc_day),
             )
 
-    def get_meta_int(self, key: str) -> int | None:
+    def get_meta_str(self, key: str) -> str | None:
         assert self._conn is not None
         row = self._conn.execute("SELECT value FROM runtime_meta WHERE key=?", (key,)).fetchone()
-        return int(row["value"]) if row is not None else None
+        return str(row["value"]) if row is not None else None
 
-    def set_meta_int(self, key: str, value: int) -> None:
+    def set_meta_str(self, key: str, value: str) -> None:
         assert self._conn is not None and not self.readonly
         with self._conn:
             self._conn.execute(
@@ -356,7 +356,55 @@ class Hip3MmLedger:
                 INSERT INTO runtime_meta (key, value) VALUES (?, ?)
                 ON CONFLICT(key) DO UPDATE SET value=excluded.value
                 """,
-                (key, str(int(value))),
+                (key, str(value)),
+            )
+
+    def get_meta_int(self, key: str) -> int | None:
+        val = self.get_meta_str(key)
+        return int(val) if val is not None else None
+
+    def set_meta_int(self, key: str, value: int) -> None:
+        self.set_meta_str(key, str(int(value)))
+
+    def get_total_start_equity(self) -> Decimal | None:
+        val = self.get_meta_str("total_start_equity_usd")
+        return Decimal(val) if val is not None else None
+
+    def ensure_total_start_equity(self, equity_usd: Decimal) -> Decimal:
+        assert self._conn is not None and not self.readonly
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO runtime_meta (key, value) VALUES ('total_start_equity_usd', ?)",
+                (str(equity_usd),),
+            )
+        val = self.get_meta_str("total_start_equity_usd")
+        assert val is not None
+        return Decimal(val)
+
+    def get_total_realized_pnl_usd(self, mode: str = "live") -> Decimal:
+        assert self._conn is not None
+        rows = self._conn.execute(
+            "SELECT closed_pnl_usd, fee_usd FROM fills WHERE mode=?", (mode,)
+        ).fetchall()
+        total = Decimal("0")
+        for r in rows:
+            total += Decimal(r["closed_pnl_usd"]) - Decimal(r["fee_usd"])
+        return total
+
+    def is_total_halted(self) -> tuple[bool, str | None]:
+        halted = self.get_meta_str("total_halted") == "1"
+        reason = self.get_meta_str("total_halt_reason")
+        return halted, reason
+
+    def set_total_halted(self, reason: str) -> None:
+        assert self._conn is not None and not self.readonly
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO runtime_meta (key, value) VALUES ('total_halted', '1')"
+            )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO runtime_meta (key, value) VALUES ('total_halt_reason', ?)",
+                (reason,),
             )
 
     def emit_event(self, event_type: str, payload: dict[str, Any]) -> None:

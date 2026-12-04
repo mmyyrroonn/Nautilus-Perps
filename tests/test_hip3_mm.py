@@ -2088,3 +2088,327 @@ def test_round3_md_disconnect_blocks_in_flight_reopen_until_fresh_bbo(tmp_path: 
 
     asyncio.run(_run())
     ledger.close()
+
+
+# ---------------------------------------------------------------------------
+# V2 strategy & $10 cumulative loss cap tests
+# ---------------------------------------------------------------------------
+
+
+class _V2StubInfo(_StubInfo):
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.l2_books["io:NVDA"] = ("144.82", "144.84")
+
+    def meta(self, dex: str | None = None) -> dict[str, Any]:
+        if dex == "xyz":
+            return {
+                "universe": [
+                    {"name": "xyz:SNDK", "szDecimals": 4},
+                    {"name": "xyz:NVDA", "szDecimals": 3},
+                ]
+            }
+        return super().meta(dex)
+
+    def meta_and_asset_ctxs(self, dex: str | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        meta, ctxs = super().meta_and_asset_ctxs(dex)
+        if dex == "io":
+            meta["universe"].append(
+                {
+                    "name": "io:NVDA",
+                    "szDecimals": 3,
+                    "maxLeverage": 25,
+                    "onlyIsolated": False,
+                    "growthMode": self.growth_mode,
+                }
+            )
+            ctxs.append({})
+        return meta, ctxs
+
+
+def test_v2_config_loading_and_validation(tmp_path: Path) -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-v2.toml")
+    assert [c.coin for c in plan.coins] == ["io:NVDA", "io:SNDK", "io:OAI", "io:ANTH"]
+    assert plan.limits.max_total_loss_usd == Decimal("10")
+    assert plan.limits.max_daily_loss_usd == Decimal("10")
+    assert plan.limits.max_coin_stop_loss_usd == Decimal("4")
+    assert plan.limits.max_gross_notional_usd == Decimal("450")
+    assert plan.policy.ro_true_improve_bbo is False
+    assert plan.policy.unwind_min_profit_bps == Decimal("2.5")
+    assert plan.policy.unwind_profit_hold_secs == 60
+    assert plan.policy.unwind_breakeven_hold_secs == 150
+    assert plan.policy.use_xyz_fair_anchor is True
+    assert plan.policy.pause_opens_while_positioned is True
+    assert plan.policy.exit_on_halt_when_flat is True
+
+    # Invalid hold schedule rejected
+    bad = tmp_path / "bad_v2.toml"
+    txt = (REPO_ROOT / "config" / "hip3-mm-500-v2.toml").read_text()
+    bad.write_text(txt.replace("unwind_breakeven_hold_secs = 150", "unwind_breakeven_hold_secs = 30"))
+    with pytest.raises(Hip3MmConfigError, match="unwind_breakeven_hold_secs"):
+        load_hip3_mm_plan(bad)
+
+    # max_daily_loss_usd clamps down to max_total_loss_usd
+    clamped = clamp_mm_limits(
+        max_order_notional_usd="150",
+        max_coin_notional_usd="200",
+        max_gross_notional_usd="450",
+        max_daily_loss_usd="20",
+        max_total_loss_usd="10",
+        max_coin_stop_loss_usd="15",
+        target_leverage=5,
+        min_start_equity_usd="300",
+        min_refresh_ms=400,
+        emergency_ioc_slippage_bps="30.0",
+    )
+    assert clamped.max_total_loss_usd == Decimal("10")
+    assert clamped.max_daily_loss_usd == Decimal("10")
+    assert clamped.max_coin_stop_loss_usd == Decimal("10")
+
+
+def test_v2_cost_protected_decaying_unwind_long_and_short() -> None:
+    anth_meta = _make_anth_meta(growth_mode=True)
+    sndk_meta = _make_sndk_meta(growth_mode=True)
+    t0 = 1_000_000
+
+    # Long underwater: entry 2000.0, BBO 1998.0 / 1998.2
+    long_inv = CoinInventory(szi=Decimal("0.100"), entry_px=Decimal("2000.0"), opened_ms=t0)
+    bbo_uw = BboQuote("io:ANTH", t0, t0, Decimal("1998.0"), Decimal("1"), Decimal("1998.2"), Decimal("1"))
+
+    q_prof = compute_unwind_quote(
+        coin_meta=anth_meta,
+        bbo=bbo_uw,
+        inventory=long_inv,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 10_000,
+        unwind_min_profit_bps=Decimal("2.5"),
+        unwind_profit_hold_secs=60,
+        unwind_breakeven_hold_secs=150,
+    )
+    assert q_prof is not None and q_prof.px == Decimal("2000.5") and q_prof.px > bbo_uw.bid_px
+
+    q_be = compute_unwind_quote(
+        coin_meta=anth_meta,
+        bbo=bbo_uw,
+        inventory=long_inv,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 60_000,
+        unwind_min_profit_bps=Decimal("2.5"),
+        unwind_profit_hold_secs=60,
+        unwind_breakeven_hold_secs=150,
+    )
+    assert q_be is not None and q_be.px == Decimal("2000.0")
+
+    q_bbo = compute_unwind_quote(
+        coin_meta=anth_meta,
+        bbo=bbo_uw,
+        inventory=long_inv,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 150_000,
+        unwind_min_profit_bps=Decimal("2.5"),
+        unwind_profit_hold_secs=60,
+        unwind_breakeven_hold_secs=150,
+    )
+    assert q_bbo is not None and q_bbo.px == Decimal("1998.2")
+
+    # Long already in profit (ask 2002.2 >= 2000.5) takes profit at BBO ask immediately at +5s
+    bbo_win = BboQuote("io:ANTH", t0, t0, Decimal("2002.0"), Decimal("1"), Decimal("2002.2"), Decimal("1"))
+    q_take = compute_unwind_quote(
+        coin_meta=anth_meta,
+        bbo=bbo_win,
+        inventory=long_inv,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 5_000,
+        unwind_min_profit_bps=Decimal("2.5"),
+        unwind_profit_hold_secs=60,
+        unwind_breakeven_hold_secs=150,
+    )
+    assert q_take is not None and q_take.px == Decimal("2002.2")
+
+    # Short underwater: entry 100.00, BBO 100.20 / 100.22
+    short_inv = CoinInventory(szi=Decimal("-1.0000"), entry_px=Decimal("100.00"), opened_ms=t0)
+    bbo_s_uw = BboQuote("io:SNDK", t0, t0, Decimal("100.20"), Decimal("5"), Decimal("100.22"), Decimal("5"))
+    qs_prof = compute_unwind_quote(
+        coin_meta=sndk_meta,
+        bbo=bbo_s_uw,
+        inventory=short_inv,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 10_000,
+        unwind_min_profit_bps=Decimal("2.5"),
+        unwind_profit_hold_secs=60,
+        unwind_breakeven_hold_secs=150,
+    )
+    assert qs_prof is not None and qs_prof.px == Decimal("99.97") and qs_prof.px < bbo_s_uw.ask_px
+
+    qs_be = compute_unwind_quote(
+        coin_meta=sndk_meta,
+        bbo=bbo_s_uw,
+        inventory=short_inv,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 60_000,
+        unwind_min_profit_bps=Decimal("2.5"),
+        unwind_profit_hold_secs=60,
+        unwind_breakeven_hold_secs=150,
+    )
+    assert qs_be is not None and qs_be.px == Decimal("100.0")
+
+    qs_bbo = compute_unwind_quote(
+        coin_meta=sndk_meta,
+        bbo=bbo_s_uw,
+        inventory=short_inv,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 150_000,
+        unwind_min_profit_bps=Decimal("2.5"),
+        unwind_profit_hold_secs=60,
+        unwind_breakeven_hold_secs=150,
+    )
+    assert qs_bbo is not None and qs_bbo.px == Decimal("100.2")
+
+
+def test_v2_xyz_fair_anchor_and_pause_opens_while_positioned() -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-v2.toml")
+    sndk_meta = _make_sndk_meta(growth_mode=True)
+    sndk_cfg = next(c for c in plan.coins if c.coin == "io:SNDK")
+
+    io_bbo = BboQuote("io:SNDK", 1_000_000, 1_000_000, Decimal("99.99"), Decimal("10"), Decimal("100.01"), Decimal("10"))
+    # xyz dropped to 99.80 -> bid_open must anchor off min(100.00, 99.80)=99.80 (<= 99.76), ask_open off 100.00 (>= 100.04)
+    q_unanchored = compute_grid_open_quotes(
+        coin_meta=sndk_meta,
+        coin_cfg=sndk_cfg,
+        bbo=io_bbo,
+        inventory=CoinInventory(),
+        portfolio_gross_usd=Decimal("0"),
+        max_gross_notional_usd=plan.limits.max_gross_notional_usd,
+        min_order_notional_usd=plan.limits.min_order_notional_usd,
+        use_xyz_fair_anchor=False,
+    )
+    q_anchored = compute_grid_open_quotes(
+        coin_meta=sndk_meta,
+        coin_cfg=sndk_cfg,
+        bbo=io_bbo,
+        inventory=CoinInventory(),
+        portfolio_gross_usd=Decimal("0"),
+        max_gross_notional_usd=plan.limits.max_gross_notional_usd,
+        min_order_notional_usd=plan.limits.min_order_notional_usd,
+        xyz_mid_px=Decimal("99.80"),
+        use_xyz_fair_anchor=True,
+    )
+    assert q_anchored["bid_open"].px < q_unanchored["bid_open"].px
+    assert q_anchored["bid_open"].px <= Decimal("99.80") * (Decimal("1") - Decimal("4.0") / Decimal("10000"))
+    assert q_anchored["ask_open"].px == q_unanchored["ask_open"].px
+
+    # pause_opens_while_positioned suppresses BOTH bid_open and ask_open while keeping unwind_ro
+    now_ms = int(datetime(2026, 12, 3, 5, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    xyz_bbo = BboQuote("xyz:SNDK", now_ms, now_ms, Decimal("99.79"), Decimal("10"), Decimal("99.81"), Decimal("10"))
+    io_live = BboQuote("io:SNDK", now_ms, now_ms, Decimal("99.99"), Decimal("10"), Decimal("100.01"), Decimal("10"))
+    res_pos = evaluate_coin_quotes(
+        coin_meta=sndk_meta,
+        coin_cfg=sndk_cfg,
+        bbo=io_live,
+        xyz_bbo=xyz_bbo,
+        inventory=CoinInventory(szi=Decimal("1.0000"), entry_px=Decimal("100.00"), opened_ms=now_ms - 5000),
+        existing_orders={},
+        portfolio_gross_usd=Decimal("100"),
+        io_mid_hist=[(now_ms - 1000, Decimal("100.00"))],
+        xyz_mid_hist=[(now_ms - 1000, Decimal("99.80"))],
+        xyz_freeze_until_ms=None,
+        coin_cooldown_until_ms=None,
+        growth_mode_lost_ms=None,
+        blackout_windows=plan.blackout_windows,
+        limits=plan.limits,
+        policy=plan.policy,
+        quote_stale_ms=10_000,
+        now_ms=now_ms,
+        now_utc=datetime(2026, 12, 3, 5, 0, tzinfo=timezone.utc),
+        halted=False,
+    )
+    assert res_pos.suppress_open_reason == "positioned_unwind_only"
+    assert set(res_pos.desired_slots.keys()) == {"unwind_ro"}
+
+
+def test_v2_cumulative_total_loss_halt_cross_day_and_exit_when_flat(tmp_path: Path, capsys: Any) -> None:
+    cfg_p = tmp_path / "v2.toml"
+    raw = (REPO_ROOT / "config" / "hip3-mm-500-v2.toml").read_text()
+    db = tmp_path / "v2.sqlite3"
+    logs = tmp_path / "logs"
+    raw = raw.replace('state_path = "reports/hip3_mm/live_500_v2.sqlite3"', f'state_path = "{db}"')
+    raw = raw.replace('log_dir = "reports/hip3_mm"', f'log_dir = "{logs}"')
+    cfg_p.write_text(raw)
+
+    plan = load_hip3_mm_plan(cfg_p)
+    ledger = Hip3MmLedger(db, logs)
+    info = _V2StubInfo(abstraction="disabled", io_av="489.5")
+    exec_cli = _StubExec()
+    rt = Hip3MmRuntime(plan=plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=exec_cli, execute_live=True)
+    rt._init_universe()
+
+    day1_ms = int(datetime(2026, 12, 3, 10, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    day2_ms = int(datetime(2026, 12, 4, 10, 0, tzinfo=timezone.utc).timestamp() * 1000)
+
+    # Day 1 loses $6 -> not daily halted and not total halted (< $10)
+    rt._process_live_fill({
+        "coin": "io:ANTH", "px": "2000.0", "sz": "0.1", "side": "A",
+        "time": day1_ms, "startPosition": "0.1", "dir": "Close Long",
+        "closedPnl": "-6.0", "fee": "0.0", "tid": 30001, "oid": 40001,
+    })
+    assert ledger.is_total_halted() == (False, None)
+
+    # Day 2 loses $4.5 -> daily PnL is only -$4.5 (>-10), BUT cumulative is -$10.5 <= -$10 -> total halt!
+    rt._process_live_fill({
+        "coin": "io:ANTH", "px": "2000.0", "sz": "0.1", "side": "A",
+        "time": day2_ms, "startPosition": "0.1", "dir": "Close Long",
+        "closedPnl": "-4.5", "fee": "0.0", "tid": 30002, "oid": 40002,
+    })
+    th, reason = ledger.is_total_halted()
+    assert th is True and reason is not None and "total_realized_loss" in reason
+
+    # Since flat & 0 resting orders, _maybe_stop_if_halted_and_flat stops runtime automatically
+    assert not rt.stop_event.is_set()
+    rt._maybe_stop_if_halted_and_flat("2026-12-04")
+    assert rt.stop_event.is_set()
+
+    # --status reports total section accurately
+    capsys.readouterr()
+    assert cli.main(["--config", str(cfg_p), "--status"]) == 0
+    status_out = json.loads(capsys.readouterr().out)
+    assert status_out["total"]["halted"] is True
+    assert Decimal(status_out["total"]["realized_pnl_usd"]) == Decimal("-10.5")
+
+    # Restarting even with equity back above baseline REFUSES preflight because total_halted is sticky!
+    rt2 = Hip3MmRuntime(
+        plan=plan,
+        info_client=_V2StubInfo(abstraction="disabled", io_av="550.0"),
+        ledger=ledger,
+        account_address="0xabc",
+        exec_client=_StubExec(),
+        execute_live=True,
+    )
+    with pytest.raises(RuntimeError, match="cumulative loss halt active"):
+        asyncio.run(rt2.preflight(live_mode=True))
+    # But flatten still works
+    asyncio.run(rt2.preflight(live_mode=True, allow_positions=True, for_flatten=True))
+    ledger.close()
+
+    # Also test equity drawdown triggering total halt across UTC day boundary
+    db_eq = tmp_path / "v2_eq.sqlite3"
+    l_eq = Hip3MmLedger(db_eq, logs)
+    l_eq.ensure_total_start_equity(Decimal("480.0"))
+    rt_eq = Hip3MmRuntime(
+        plan=plan,
+        info_client=_V2StubInfo(abstraction="disabled", io_av="469.5"),
+        ledger=l_eq,
+        account_address="0xabc",
+        exec_client=_StubExec(),
+        execute_live=True,
+    )
+    with pytest.raises(RuntimeError, match="breaches max_total_loss_usd"):
+        asyncio.run(rt_eq.preflight(live_mode=True))
+    assert l_eq.is_total_halted()[0] is True
+    l_eq.close()

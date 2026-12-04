@@ -315,6 +315,7 @@ class Hip3MmRuntime:
 
         self.abstraction = ""
         self.start_equity_usd: Decimal | None = None
+        self.total_start_equity_usd: Decimal | None = None
         self.md_bbo_count = 0
         self.md_trade_count = 0
 
@@ -590,6 +591,10 @@ class Hip3MmRuntime:
             raise RuntimeError(
                 f"Refusing live start: UTC day {today} already halted ({daily.halt_reason})"
             )
+        total_halted, total_reason = self.ledger.is_total_halted()
+        if total_halted:
+            raise RuntimeError(f"Refusing live start: cumulative loss halt active ({total_reason})")
+
         self.start_equity_usd = self.ledger.ensure_daily_start_equity(today, usable_eq)
         eq_delta = usable_eq - self.start_equity_usd
         if eq_delta <= -self.plan.limits.max_daily_loss_usd:
@@ -598,6 +603,24 @@ class Hip3MmRuntime:
             raise RuntimeError(
                 f"Refusing live start: daily equity drawdown ${eq_delta:.2f} "
                 f"(vs ${self.start_equity_usd:.2f}) breaches max_daily_loss_usd ${self.plan.limits.max_daily_loss_usd}"
+            )
+
+        self.total_start_equity_usd = self.ledger.ensure_total_start_equity(usable_eq)
+        total_eq_delta = usable_eq - self.total_start_equity_usd
+        if total_eq_delta <= -self.plan.limits.max_total_loss_usd:
+            reason = f"total_equity_loss:{total_eq_delta:.2f}"
+            self.ledger.set_total_halted(reason)
+            raise RuntimeError(
+                f"Refusing live start: cumulative equity drawdown ${total_eq_delta:.2f} "
+                f"(vs ${self.total_start_equity_usd:.2f}) breaches max_total_loss_usd ${self.plan.limits.max_total_loss_usd}"
+            )
+        total_realized = self.ledger.get_total_realized_pnl_usd("live")
+        if total_realized <= -self.plan.limits.max_total_loss_usd:
+            reason = f"total_realized_loss:{total_realized:.2f}"
+            self.ledger.set_total_halted(reason)
+            raise RuntimeError(
+                f"Refusing live start: cumulative realized PnL ${total_realized:.2f} "
+                f"breaches max_total_loss_usd ${self.plan.limits.max_total_loss_usd}"
             )
 
         if not allow_positions:
@@ -718,6 +741,7 @@ class Hip3MmRuntime:
         cfg = self.coins_cfg[coin]
         now_utc = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
         daily = self.ledger.get_or_init_daily(utc_day_from_ms(now_ms))
+        total_halted, _ = self.ledger.is_total_halted()
         xyz_bbo = self.quotes.get(meta.xyz_twin) if meta.xyz_twin else None
         xyz_hist = self.xyz_mid_hist.get(meta.xyz_twin, ()) if meta.xyz_twin else ()
         gm_stale = (now_ms - self._last_growth_mode_ok_ms) > self._gm_max_age_ms()
@@ -748,7 +772,7 @@ class Hip3MmRuntime:
             quote_stale_ms=int(self.plan.runtime.quote_stale_secs * Decimal("1000")),
             now_ms=now_ms,
             now_utc=now_utc,
-            halted=daily.halted,
+            halted=(daily.halted or total_halted),
         )
 
     async def _cancel_all_live_mm_orders(
@@ -1017,8 +1041,10 @@ class Hip3MmRuntime:
                             reduce_only=des.reduce_only,
                             placed_ms=now_ms,
                         )
-                elif st.status == "error" and st.error and "alo" not in st.error.lower():
-                    self._log(f"[order_err] {coin} {des.slot}: {st.error}")
+                elif st.status == "error" and st.error:
+                    err_l = st.error.lower()
+                    if "alo" not in err_l and "post only" not in err_l:
+                        self._log(f"[order_err] {coin} {des.slot}: {st.error}")
         finally:
             self._exec_in_flight -= 1
             self._exec_epoch += 1
@@ -1328,9 +1354,24 @@ class Hip3MmRuntime:
             )
         utc_day = utc_day_from_ms(ts_ms)
         daily = self.ledger.get_or_init_daily(utc_day)
+        new_halt = False
         if daily.realized_pnl_usd <= -self.plan.limits.max_daily_loss_usd and not daily.halted:
             self.ledger.set_halted(utc_day, f"daily_realized_loss:{daily.realized_pnl_usd:.2f}")
             self._log(f"[KILL] Daily realized PnL {daily.realized_pnl_usd:.2f} breached loss cap")
+            new_halt = True
+        total_realized = self.ledger.get_total_realized_pnl_usd("live")
+        if total_realized <= -self.plan.limits.max_total_loss_usd and not self.ledger.is_total_halted()[0]:
+            self.ledger.set_total_halted(f"total_realized_loss:{total_realized:.2f}")
+            self._log(
+                f"[KILL] Cumulative realized PnL {total_realized:.2f} breached total loss cap "
+                f"-{self.plan.limits.max_total_loss_usd}"
+            )
+            new_halt = True
+        if new_halt:
+            with suppress(RuntimeError):
+                asyncio.get_running_loop()
+                for c in self.coins_meta:
+                    self._schedule_coin_update(c)
         return [coin]
 
     def _absorb_prior_reserves(self, coin: str, gap: Decimal, lot_step: Decimal) -> None:
@@ -1524,9 +1565,20 @@ class Hip3MmRuntime:
             day_base = self.ledger.ensure_daily_start_equity(utc_day, total_eq)
             self.start_equity_usd = day_base
             eq_delta = total_eq - day_base
-            if eq_delta <= -self.plan.limits.max_daily_loss_usd and not daily.halted:
+            daily_breached = eq_delta <= -self.plan.limits.max_daily_loss_usd and not daily.halted
+            if daily_breached:
                 self.ledger.set_halted(utc_day, f"equity_loss:{eq_delta:.2f}")
                 self._log(f"[KILL] Equity drawdown ${eq_delta:.2f} (vs ${day_base:.2f}) triggered daily halt")
+
+            total_base = self.ledger.ensure_total_start_equity(total_eq)
+            self.total_start_equity_usd = total_base
+            total_eq_delta = total_eq - total_base
+            total_breached = total_eq_delta <= -self.plan.limits.max_total_loss_usd and not self.ledger.is_total_halted()[0]
+            if total_breached:
+                self.ledger.set_total_halted(f"total_equity_loss:{total_eq_delta:.2f}")
+                self._log(f"[KILL] Cumulative equity drawdown ${total_eq_delta:.2f} (vs ${total_base:.2f}) triggered total halt")
+
+            if daily_breached or total_breached:
                 await self._cancel_all_live_mm_orders()
                 for c in list(self.coins_meta):
                     if self.inventory.get(c, CoinInventory()).szi != 0:
@@ -1680,16 +1732,38 @@ class Hip3MmRuntime:
                 rec_tag = " rec=skipped_in_flight"
 
             daily = self.ledger.get_or_init_daily(utc_day)
+            total_halted_now, _ = self.ledger.is_total_halted()
             pong_cnt = self.exec_client.pong_count if self.exec_client else 0
             self._log(
                 f"[heartbeat] bbo={self.md_bbo_count} eq=${total_eq:.2f} gross=${self._portfolio_gross_usd():.1f} "
                 f"mk_vol=${daily.maker_vol_usd:.0f} pnl=${daily.realized_pnl_usd:+.4f} "
-                f"pongs={pong_cnt} halted={daily.halted}{rec_tag}"
+                f"pongs={pong_cnt} halted={daily.halted or total_halted_now}{rec_tag}"
             )
             for c in sorted(set(resync_coins)):
                 await self._on_coin_update(c)
+            self._maybe_stop_if_halted_and_flat(utc_day)
         except Exception as exc:
             self._log(f"[reconcile_warn] {type(exc).__name__}: {exc}")
+
+    def _maybe_stop_if_halted_and_flat(self, utc_day: str) -> None:
+        if not self.plan.policy.exit_on_halt_when_flat or self.stop_event.is_set():
+            return
+        is_halted = self.ledger.get_or_init_daily(utc_day).halted or self.ledger.is_total_halted()[0]
+        if not is_halted or self._exec_in_flight > 0:
+            return
+        for coin, meta in self.coins_meta.items():
+            lot_step = Decimal(10) ** (-meta.sz_decimals)
+            eff_szi = self.inventory.get(coin, CoinInventory()).szi + self._pending_fill_delta_szi(coin)
+            if abs(eff_szi) >= lot_step:
+                return
+            if (
+                self.resting_orders.get(coin)
+                or self.pending_slots.get(coin)
+                or self._ambiguous_cancel_reserves.get(coin)
+            ):
+                return
+        self._log("[KILL_EXIT] Halted and flat (0 positions, 0 open orders) — stopping process for review.")
+        self.stop_event.set()
 
     async def _sleep_or_stop(self, secs: float) -> None:
         with suppress(asyncio.TimeoutError):
@@ -1701,10 +1775,12 @@ class Hip3MmRuntime:
             await self._sleep_or_stop(1.0)
             if self.stop_event.is_set():
                 break
-            # Drive stale-quote, blackout, Growth Mode expiry, and slow-bleed checks without REST stalls.
+            # Drive stale-quote, blackout, Growth Mode expiry, unwind decay, and halt exit checks without REST stalls.
             now_ms = int(time.time() * 1000)
+            utc_day = utc_day_from_ms(now_ms)
             now_utc = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
             gm_stale = (now_ms - self._last_growth_mode_ok_ms) > self._gm_max_age_ms()
+            is_halted = self.ledger.get_or_init_daily(utc_day).halted or self.ledger.is_total_halted()[0]
             for coin, meta in list(self.coins_meta.items()):
                 q = self.quotes.get(coin)
                 if q is None:
@@ -1722,10 +1798,28 @@ class Hip3MmRuntime:
                     and inv.opened_ms is not None
                     and (now_ms - inv.opened_ms) >= self.plan.policy.max_hold_secs * 1000
                 )
-                if (has_orders and (quote_stale or phase != "active" or gm_stale or not meta.growth_mode_enabled)) or (
-                    has_pos and (phase == "blackout" or gm_stale or not meta.growth_mode_enabled or slow_bleed_due)
+                unwind_step_due = (
+                    has_pos
+                    and inv.opened_ms is not None
+                    and self.plan.policy.unwind_breakeven_hold_secs > 0
+                    and (now_ms - inv.opened_ms) >= self.plan.policy.unwind_profit_hold_secs * 1000
+                )
+                if (
+                    has_orders
+                    and (quote_stale or phase != "active" or gm_stale or not meta.growth_mode_enabled or is_halted)
+                ) or (
+                    has_pos
+                    and (
+                        phase == "blackout"
+                        or gm_stale
+                        or not meta.growth_mode_enabled
+                        or slow_bleed_due
+                        or is_halted
+                        or unwind_step_due
+                    )
                 ):
                     self._schedule_coin_update(coin)
+            self._maybe_stop_if_halted_and_flat(utc_day)
 
     async def _ctx_refresh_loop(self) -> None:
         while not self.stop_event.is_set():
