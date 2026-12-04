@@ -153,6 +153,11 @@ class Hip3ArbLedger:
                     halted INTEGER NOT NULL,
                     halt_reason TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS runtime_flags (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
 
@@ -309,6 +314,44 @@ class Hip3ArbLedger:
         assert row is not None
         return self._row_to_pos(row)
 
+    def update_open_position_legs(
+        self,
+        pos_id: int,
+        *,
+        qty: Decimal,
+        thin_qty: Decimal,
+        xyz_qty: Decimal,
+        thin_entry_px: Decimal,
+        xyz_entry_px: Decimal,
+        entry_edge_bps: Decimal,
+    ) -> PositionRecord:
+        assert self._conn is not None and not self.readonly
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE positions
+                SET qty=?, thin_qty=?, xyz_qty=?, thin_entry_px=?, xyz_entry_px=?, entry_edge_bps=?
+                WHERE id=? AND status='OPEN'
+                """,
+                (
+                    str(qty),
+                    str(thin_qty),
+                    str(xyz_qty),
+                    str(thin_entry_px),
+                    str(xyz_entry_px),
+                    str(entry_edge_bps),
+                    int(pos_id),
+                ),
+            )
+            row = self._conn.execute("SELECT * FROM positions WHERE id=?", (int(pos_id),)).fetchone()
+        assert row is not None
+        return self._row_to_pos(row)
+
+    def delete_open_position(self, pos_id: int) -> None:
+        assert self._conn is not None and not self.readonly
+        with self._conn:
+            self._conn.execute("DELETE FROM positions WHERE id=? AND status='OPEN'", (int(pos_id),))
+
     def partial_reduce_position(
         self,
         pos_id: int,
@@ -331,18 +374,59 @@ class Hip3ArbLedger:
         assert updated is not None
         return self._row_to_pos(updated)
 
-    def mark_all_open_flattened(self, reason: str, closed_ms: int) -> int:
+    def mark_all_open_flattened(
+        self,
+        reason: str,
+        closed_ms: int,
+        *,
+        only_ids: set[int] | None = None,
+    ) -> int:
+        assert self._conn is not None and not self.readonly
+        if only_ids is not None and not only_ids:
+            return 0
+        with self._conn:
+            if only_ids is None:
+                cur = self._conn.execute(
+                    """
+                    UPDATE positions
+                    SET status='CLOSED', close_reason=?, closed_ms=?
+                    WHERE status='OPEN'
+                    """,
+                    (reason, int(closed_ms)),
+                )
+            else:
+                sorted_ids = sorted(int(pid) for pid in only_ids)
+                placeholders = ",".join("?" for _ in sorted_ids)
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE positions
+                    SET status='CLOSED', close_reason=?, closed_ms=?
+                    WHERE status='OPEN' AND id IN ({placeholders})
+                    """,
+                    (reason, int(closed_ms), *sorted_ids),
+                )
+        return int(cur.rowcount)
+
+    def reconciliation_lock(self) -> str | None:
+        assert self._conn is not None
+        row = self._conn.execute("SELECT value FROM runtime_flags WHERE key='reconciliation_lock'").fetchone()
+        return str(row["value"]) if row is not None else None
+
+    def set_reconciliation_lock(self, reason: str) -> None:
         assert self._conn is not None and not self.readonly
         with self._conn:
-            cur = self._conn.execute(
+            self._conn.execute(
                 """
-                UPDATE positions
-                SET status='CLOSED', close_reason=?, closed_ms=?
-                WHERE status='OPEN'
+                INSERT INTO runtime_flags (key, value) VALUES ('reconciliation_lock', ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
                 """,
-                (reason, int(closed_ms)),
+                (reason,),
             )
-        return int(cur.rowcount)
+
+    def clear_reconciliation_lock(self) -> None:
+        assert self._conn is not None and not self.readonly
+        with self._conn:
+            self._conn.execute("DELETE FROM runtime_flags WHERE key='reconciliation_lock'")
 
     def record_execution(
         self,

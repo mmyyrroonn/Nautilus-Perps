@@ -532,28 +532,7 @@ class WsExecClient:
             except Exception:
                 self._pending.pop(rid, None)
                 self._ws = None
-                self.reconnect_count += 1
-                await self.connect()
-                ws = self._ws
-                assert ws is not None
-                nonce = self._next_nonce()
-                rid = self._next_req_id()
-                sig = sign_l1_action(self._acct, action, nonce)
-                frame = json.dumps(
-                    {
-                        "method": "post",
-                        "id": rid,
-                        "request": {
-                            "type": "action",
-                            "payload": {"action": action, "nonce": nonce, "signature": sig},
-                        },
-                    },
-                    separators=(",", ":"),
-                )
-                fut = asyncio.get_running_loop().create_future()
-                self._pending[rid] = fut
-                t0 = time.perf_counter()
-                await ws.send(frame)
+                raise
 
         try:
             msg, t_arr = await asyncio.wait_for(fut, timeout=self._ack_timeout_secs)
