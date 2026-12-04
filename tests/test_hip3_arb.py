@@ -569,8 +569,16 @@ def test_runtime_preflight_execution_recovery_and_flatten(tmp_path: Path):
 
             info.exchange_sizes = {"para:ANTH": "0.24", "xyz:ANT": "-0.24"}
             exec_cli.responses = [
-                BulkOrderOutcome(True, "ok", 680.0, (LegFillResult(Decimal("0.24"), Decimal("100.0"), 301, "filled"),), ()),
-                BulkOrderOutcome(True, "ok", 680.0, (LegFillResult(Decimal("0.24"), Decimal("100.05"), 302, "filled"),), ()),
+                BulkOrderOutcome(
+                    True,
+                    "ok",
+                    680.0,
+                    (
+                        LegFillResult(Decimal("0.24"), Decimal("100.0"), 301, "filled"),
+                        LegFillResult(Decimal("0.24"), Decimal("100.14"), 302, "filled"),
+                    ),
+                    ({"filled": {}}, {"filled": {}}),
+                ),
             ]
             # Simulate exchange becoming flat after flatten orders
             orig_fetch = rt.fetch_exchange_snapshot
@@ -584,9 +592,17 @@ def test_runtime_preflight_execution_recovery_and_flatten(tmp_path: Path):
                 return orig_fetch()
 
             rt.fetch_exchange_snapshot = _fetch_flatten  # type: ignore[method-assign]
-            rc = await rt.flatten_all()
+            rc = await rt.flatten_all(retry_delay_s=0.0)
             assert rc == 0
             assert len(ledger.open_positions()) == 0
+            assert exec_cli.connected is False
+            flat_batch = exec_cli.sent_batches[-1]
+            assert len(flat_batch) == 2
+            assert {w["a"]: (w["b"], w["r"]) for w in flat_batch} == {
+                pm.thin_asset: (False, True),
+                pm.xyz_asset: (True, True),
+            }
+            assert ledger.recent_executions(1)[0]["action"] == "FLATTEN_1"
 
         asyncio.run(_run_cases())
 
@@ -827,3 +843,329 @@ def test_periodic_reconcile_skips_during_in_flight_execution(tmp_path: Path):
         asyncio.run(_case_race())
     finally:
         ledger.close()
+
+
+def test_flatten_residual_preserves_sqlite_and_widens_slippage(tmp_path: Path):
+    plan = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "flat_res"))
+    ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
+    try:
+        ledger.add_open_position(
+            pair="ANTH_SHARE",
+            group_name="para",
+            thin_coin="para:ANTH",
+            xyz_coin="xyz:ANT",
+            direction="buy_thin",
+            qty=Decimal("0.24"),
+            thin_qty=Decimal("0.24"),
+            xyz_qty=Decimal("0.24"),
+            thin_entry_px=Decimal("100.0"),
+            xyz_entry_px=Decimal("100.15"),
+            entry_edge_bps=Decimal("15.0"),
+            opened_ms=int(time.time() * 1000),
+        )
+        info = _FakeInfo()
+        info.exchange_sizes = {"para:ANTH": "0.24"}
+        err_leg = LegFillResult(Decimal("0"), Decimal("0"), None, "error", "iocRejected")
+        exec_cli = _FakeExec(
+            responses=[BulkOrderOutcome(True, "ok", 680.0, (err_leg,), ({"error": "ioc"},)) for _ in range(3)]
+        )
+        rt = Hip3ArbRuntime(
+            plan=plan,
+            info_client=info,
+            ledger=ledger,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_cli,
+            execute_live=True,
+        )
+
+        rc = asyncio.run(rt.flatten_all(max_attempts=3, retry_delay_s=0.0))
+        assert rc == 1
+        assert len(ledger.open_positions()) == 1
+        assert exec_cli.connected is False
+        assert len(exec_cli.sent_batches) == 3
+
+        # Long para:ANTH -> selling with widening slippage (0.4% -> 1.0% -> 2.5%), so limit px strictly drops
+        prices = [Decimal(b[0]["p"]) for b in exec_cli.sent_batches]
+        assert prices[0] > prices[1] > prices[2]
+
+        events = [json.loads(line) for line in ledger.events_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        flat_ev = [e for e in events if e["kind"] == "flatten_result"][-1]
+        assert flat_ev["clean"] is False
+        assert flat_ev["attempts"] == 3
+        assert flat_ev["sqlite_closed_rows"] == 0
+        assert flat_ev["residual_sizes"] == {"para:ANTH": "0.24"}
+    finally:
+        ledger.close()
+
+
+def test_flatten_emergency_bypasses_preflight_gates(tmp_path: Path):
+    plan = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "flat_emerg"))
+    ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
+    try:
+        ledger.add_open_position(
+            pair="ANTH_SHARE",
+            group_name="para",
+            thin_coin="para:ANTH",
+            xyz_coin="xyz:ANT",
+            direction="buy_thin",
+            qty=Decimal("0.24"),
+            thin_qty=Decimal("0.24"),
+            xyz_qty=Decimal("0.24"),
+            thin_entry_px=Decimal("100.0"),
+            xyz_entry_px=Decimal("100.15"),
+            entry_edge_bps=Decimal("15.0"),
+            opened_ms=int(time.time() * 1000),
+        )
+        info = _FakeInfo(abstraction="disabled", usdc="10.0", iso_lev=10)
+        info.exchange_sizes = {"para:ANTH": "0.24", "xyz:ANT": "-0.24"}
+
+        class _NoLevExec(_FakeExec):
+            async def update_leverage(self, asset: int, *, is_cross: bool, leverage: int) -> tuple[bool, str]:
+                raise AssertionError("must not adjust leverage during flatten")
+
+        exec_cli = _NoLevExec(
+            responses=[
+                BulkOrderOutcome(
+                    True,
+                    "ok",
+                    650.0,
+                    (
+                        LegFillResult(Decimal("0.24"), Decimal("100.0"), 401, "filled"),
+                        LegFillResult(Decimal("0.24"), Decimal("100.14"), 402, "filled"),
+                    ),
+                    ({"filled": {}}, {"filled": {}}),
+                )
+            ]
+        )
+        rt = Hip3ArbRuntime(
+            plan=plan,
+            info_client=info,
+            ledger=ledger,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_cli,
+            execute_live=True,
+        )
+        orig_fetch = rt.fetch_exchange_snapshot
+        calls = 0
+
+        def _fetch():
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                info.exchange_sizes = {}
+            return orig_fetch()
+
+        rt.fetch_exchange_snapshot = _fetch  # type: ignore[method-assign]
+        rc = asyncio.run(rt.flatten_all(retry_delay_s=0.0))
+        assert rc == 0
+        assert len(ledger.open_positions()) == 0
+        assert exec_cli.connected is False
+    finally:
+        ledger.close()
+
+
+def test_flatten_retry_refreshes_l2_quote(tmp_path: Path):
+    plan = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "flat_l2"))
+    ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
+    try:
+        class _CountingInfo(_FakeInfo):
+            def __init__(self):
+                super().__init__()
+                self.l2_calls = 0
+
+            def l2_book(self, coin: str):
+                self.l2_calls += 1
+                bid = "100.0" if self.l2_calls == 1 else "90.0"
+                return {
+                    "time": int(time.time() * 1000),
+                    "levels": [[{"px": bid, "sz": "2"}], [{"px": "101.0", "sz": "2"}]],
+                }
+
+        info = _CountingInfo()
+        info.exchange_sizes = {"para:ANTH": "0.24"}
+        exec_cli = _FakeExec(
+            responses=[
+                BulkOrderOutcome(True, "ok", 680.0, (LegFillResult(Decimal("0"), Decimal("0"), None, "error", "ioc"),), ()),
+                BulkOrderOutcome(True, "ok", 680.0, (LegFillResult(Decimal("0.24"), Decimal("89.5"), 501, "filled"),), ()),
+            ]
+        )
+        rt = Hip3ArbRuntime(
+            plan=plan,
+            info_client=info,
+            ledger=ledger,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_cli,
+            execute_live=True,
+        )
+        now_ms = int(time.time() * 1000)
+        # Fresh cached quote must be bypassed by force_refresh=True on every flatten attempt
+        rt.quotes["para:ANTH"] = BboQuote("para:ANTH", now_ms, now_ms, Decimal("105.0"), Decimal("2"), Decimal("105.5"), Decimal("2"))
+
+        orig_fetch = rt.fetch_exchange_snapshot
+        calls = 0
+
+        def _fetch():
+            nonlocal calls
+            calls += 1
+            if calls >= 3:
+                info.exchange_sizes = {}
+            return orig_fetch()
+
+        rt.fetch_exchange_snapshot = _fetch  # type: ignore[method-assign]
+        rc = asyncio.run(rt.flatten_all(max_attempts=3, retry_delay_s=0.0))
+        assert rc == 0
+        assert info.l2_calls == 2
+        assert len(exec_cli.sent_batches) == 2
+        assert exec_cli.sent_batches[0][0]["p"] == format_hl_px(Decimal("100.0") * Decimal("0.996"), 2, round_up=False)
+        assert exec_cli.sent_batches[1][0]["p"] == format_hl_px(Decimal("90.0") * Decimal("0.990"), 2, round_up=False)
+    finally:
+        ledger.close()
+
+
+def test_flatten_paired_batching_isolation_and_untracked_warning(tmp_path: Path):
+    raw = (REPO_ROOT / "config" / "hip3-arb-500-live.toml").read_text(encoding="utf-8")
+    raw = raw.replace('state_path = "reports/hip3_arb/live_500.sqlite3"', f'state_path = "{tmp_path / "iso.sqlite3"}"')
+    raw = raw.replace('log_dir = "reports/hip3_arb"', f'log_dir = "{tmp_path / "iso_logs"}"')
+    raw = raw.replace(
+        'para_pairs = ["ANTH_SHARE", "NET", "IREN", "TTWO", "AVGO", "RDDT", "LRCX", "AAOI", "CRWD"]',
+        'para_pairs = ["ANTH_SHARE"]',
+    )
+    raw = raw.replace('io_pairs = ["SNDK", "NBIS", "DRAM", "MU", "AAPL"]', 'io_pairs = ["SNDK"]')
+    raw = raw.replace('pair_clip_overrides_usd = { TTWO = "20", LRCX = "20", CRWD = "20" }', "pair_clip_overrides_usd = {}")
+    cfg_p = tmp_path / "iso.toml"
+    cfg_p.write_text(raw, encoding="utf-8")
+    plan = load_hip3_arb_plan(cfg_p)
+    ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
+
+    try:
+        class _TwoPairInfo(_FakeInfo):
+            def meta(self, dex: str | None = None):
+                if dex == "xyz":
+                    return {
+                        "universe": [
+                            {"name": "xyz:ANT", "szDecimals": 2, "onlyIsolated": False},
+                            {"name": "xyz:SNDK", "szDecimals": 2, "onlyIsolated": False},
+                            {"name": "xyz:OTHER", "szDecimals": 2, "onlyIsolated": False},
+                        ]
+                    }
+                return super().meta(dex)
+
+            def l2_book(self, coin: str):
+                if coin == "io:SNDK":
+                    raise RuntimeError("Empty l2Book on io:SNDK")
+                return super().l2_book(coin)
+
+        info = _TwoPairInfo()
+        info.exchange_sizes = {
+            "para:ANTH": "0.24",
+            "xyz:ANT": "-0.24",
+            "io:SNDK": "0.50",
+            "xyz:SNDK": "-0.50",
+            "xyz:OTHER": "1.0",
+        }
+        exec_cli = _FakeExec(
+            responses=[
+                BulkOrderOutcome(
+                    True,
+                    "ok",
+                    650.0,
+                    (
+                        LegFillResult(Decimal("0.24"), Decimal("100.0"), 601, "filled"),
+                        LegFillResult(Decimal("0.24"), Decimal("100.14"), 602, "filled"),
+                    ),
+                    ({"filled": {}}, {"filled": {}}),
+                ),
+                BulkOrderOutcome(
+                    True,
+                    "ok",
+                    650.0,
+                    (LegFillResult(Decimal("0.50"), Decimal("100.15"), 603, "filled"),),
+                    ({"filled": {}},),
+                ),
+            ]
+        )
+        rt = Hip3ArbRuntime(
+            plan=plan,
+            info_client=info,
+            ledger=ledger,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_cli,
+            execute_live=True,
+        )
+        orig_fetch = rt.fetch_exchange_snapshot
+        calls = 0
+
+        def _fetch():
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                info.exchange_sizes = {"io:SNDK": "0.50", "xyz:OTHER": "1.0"}
+            return orig_fetch()
+
+        rt.fetch_exchange_snapshot = _fetch  # type: ignore[method-assign]
+        rc = asyncio.run(rt.flatten_all(max_attempts=1, retry_delay_s=0.0))
+        assert rc == 1
+        assert len(exec_cli.sent_batches) == 2
+        # Batch 1: ANTH_SHARE paired (2 legs)
+        assert len(exec_cli.sent_batches[0]) == 2
+        # Batch 2: io:SNDK l2_book threw, yet xyz:SNDK still sent cleanly and xyz:OTHER never touched
+        assert len(exec_cli.sent_batches[1]) == 1
+        assert exec_cli.sent_batches[1][0]["a"] == rt.asset_by_coin["xyz:SNDK"]
+        all_assets = {w["a"] for b in exec_cli.sent_batches for w in b}
+        assert 110002 not in all_assets  # xyz:OTHER asset index
+
+        events = [json.loads(line) for line in ledger.events_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        flat_ev = [e for e in events if e["kind"] == "flatten_result"][-1]
+        assert flat_ev["untracked_positions"] == {"xyz:OTHER": "1.0"}
+        assert flat_ev["residual_sizes"] == {"io:SNDK": "0.50"}
+    finally:
+        ledger.close()
+
+
+def test_cli_flatten_execute_live_on_paper_config(tmp_path: Path, monkeypatch):
+    raw = (REPO_ROOT / "config" / "hip3-arb-paper.toml").read_text(encoding="utf-8")
+    raw = raw.replace('state_path = "reports/hip3_arb/paper.sqlite3"', f'state_path = "{tmp_path / "p.sqlite3"}"')
+    raw = raw.replace('log_dir = "reports/hip3_arb"', f'log_dir = "{tmp_path / "p_logs"}"')
+    raw = raw.replace(
+        'para_pairs = ["ANTH_SHARE", "NET", "IREN", "TTWO", "AVGO", "RDDT", "LRCX", "AAOI", "CRWD"]',
+        'para_pairs = ["ANTH_SHARE"]',
+    )
+    raw = raw.replace('io_pairs = ["SNDK", "NBIS", "DRAM", "MU", "AAPL"]', "io_pairs = []")
+    raw = raw.replace('pair_clip_overrides_usd = { TTWO = "20", LRCX = "20", CRWD = "20" }', "pair_clip_overrides_usd = {}")
+    cfg_p = tmp_path / "paper_flat.toml"
+    cfg_p.write_text(raw, encoding="utf-8")
+
+    class _CliFakeInfo(_FakeInfo):
+        def __init__(self):
+            super().__init__()
+            self.exchange_sizes = {"para:ANTH": "0.24"}
+
+        def close(self):
+            pass
+
+    fake_info = _CliFakeInfo()
+    sent: list[list[dict[str, Any]]] = []
+
+    class _CliFakeExec(_FakeExec):
+        def __init__(self, pk: str, *, heartbeat_secs: float = 20.0):
+            super().__init__(
+                responses=[
+                    BulkOrderOutcome(True, "ok", 650.0, (LegFillResult(Decimal("0.24"), Decimal("100.0"), 701, "filled"),), ())
+                ]
+            )
+
+        async def send_bulk_orders(self, wires: list[dict[str, Any]]) -> BulkOrderOutcome:
+            out = await super().send_bulk_orders(wires)
+            sent.extend(self.sent_batches[-1:])
+            fake_info.exchange_sizes = {}
+            return out
+
+    monkeypatch.setattr(cli, "KeepAliveInfoClient", lambda: fake_info)
+    monkeypatch.setattr(cli, "WsExecClient", _CliFakeExec)
+    monkeypatch.setenv("HYPERLIQUID_PK", TEST_PK)
+    monkeypatch.setenv("HYPERLIQUID_ACCOUNT_ADDRESS", "0x" + "22" * 20)
+
+    rc = cli.main(["--config", str(cfg_p), "--flatten", "--execute-live"])
+    assert rc == 0
+    assert len(sent) == 1
+    assert sent[0][0]["r"] is True

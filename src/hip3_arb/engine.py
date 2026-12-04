@@ -569,9 +569,16 @@ class Hip3ArbRuntime:
                     fetched_ms=now_ms,
                 )
 
-    async def preflight(self, *, live_mode: bool, allow_positions: bool = False) -> None:
+    async def preflight(
+        self,
+        *,
+        live_mode: bool,
+        allow_positions: bool = False,
+        for_flatten: bool = False,
+    ) -> None:
         self._init_universe()
-        self.refresh_asset_ctxs()
+        if not for_flatten:
+            self.refresh_asset_ctxs()
         if not live_mode:
             self._log(f"[preflight] mode={self.plan.mode} pairs={len(self.pairs)} universe_ok")
             return
@@ -581,7 +588,17 @@ class Hip3ArbRuntime:
 
         abstraction = self.info.user_abstraction(self.account_address)
         if abstraction != "unifiedAccount":
-            raise RuntimeError(f"Refusing live start: userAbstraction={abstraction!r} != 'unifiedAccount'")
+            if for_flatten:
+                self._log(
+                    f"[flatten] WARNING userAbstraction={abstraction!r} != 'unifiedAccount'; "
+                    "continuing reduceOnly flatten"
+                )
+            else:
+                raise RuntimeError(f"Refusing live start: userAbstraction={abstraction!r} != 'unifiedAccount'")
+
+        if for_flatten:
+            await self.exec_client.connect()
+            return
 
         spot_usdc, exch_sizes, open_orders, total_eq = self.fetch_exchange_snapshot()
         if spot_usdc < self.plan.limits.min_start_usdc:
@@ -630,9 +647,15 @@ class Hip3ArbRuntime:
             {"spot_usdc": str(spot_usdc), "total_eq": str(total_eq), "pairs": len(self.pairs), "adjusted": adjusted},
         )
 
-    def _current_quote_fresh(self, coin: str, max_age_s: float = 5.0) -> BboQuote:
+    def _current_quote_fresh(
+        self,
+        coin: str,
+        max_age_s: float = 5.0,
+        *,
+        force_refresh: bool = False,
+    ) -> BboQuote:
         q = self.quotes.get(coin)
-        if q is None or (time.time() * 1000.0 - q.local_ms) > max_age_s * 1000.0:
+        if force_refresh or q is None or (time.time() * 1000.0 - q.local_ms) > max_age_s * 1000.0:
             bk = self.info.l2_book(coin)
             lv = bk.get("levels", [[], []])
             if not lv[0] or not lv[1]:
@@ -1220,44 +1243,212 @@ class Hip3ArbRuntime:
             if dec.approved:
                 await self.execute_entry(pair_meta, dec)
 
-    async def flatten_all(self) -> int:
+    def _find_untracked_dex_positions(self) -> dict[str, Decimal]:
+        tracked_coins = set(self.sz_decimals_by_coin.keys())
+        untracked: dict[str, Decimal] = {}
+        for dex in ("xyz", "para", "io"):
+            st = self.info.clearinghouse_state(self.account_address, dex=dex)
+            for ap in st.get("assetPositions", []):
+                p = ap.get("position") or {}
+                c = str(p.get("coin", ""))
+                szi = Decimal(str(p.get("szi", "0")))
+                if szi != 0 and c not in tracked_coins:
+                    untracked[c] = szi
+        return untracked
+
+    async def flatten_all(self, *, max_attempts: int = 3, retry_delay_s: float = 1.0) -> int:
         """Close all open positions on tracked HIP-3 coins using reduceOnly IOC orders."""
         if not self.execute_live:
             raise RuntimeError("--flatten requires --execute-live")
-        await self.preflight(live_mode=True, allow_positions=True)
-        assert self.exec_client is not None
-        _, exch_sizes, _, _ = self.fetch_exchange_snapshot()
-        if not exch_sizes:
-            n = self.ledger.mark_all_open_flattened("manual_flatten_clean", int(time.time() * 1000))
-            self._log(f"[flatten] exchange already flat; marked {n} sqlite rows closed")
-            return 0
+        attempts_limit = max(1, int(max_attempts))
+        slippage_schedule = (Decimal("0.004"), Decimal("0.010"), Decimal("0.025"))
 
-        for coin, szi in sorted(exch_sizes.items()):
-            q = self._current_quote_fresh(coin)
-            asset = self.asset_by_coin[coin]
-            sz_dec = self.sz_decimals_by_coin[coin]
-            is_buy = szi < 0
-            base = q.ask_px if is_buy else q.bid_px
-            lim = base * Decimal("1.004") if is_buy else base * Decimal("0.996")
-            wire = build_order_wire(
-                asset,
-                is_buy,
-                format_hl_px(lim, sz_dec, round_up=is_buy),
-                format_hl_sz(abs(szi), sz_dec),
-                True,
-                "Ioc",
+        try:
+            await self.preflight(live_mode=True, allow_positions=True, for_flatten=True)
+            assert self.exec_client is not None
+
+            untracked: dict[str, Decimal] = {}
+            try:
+                untracked = self._find_untracked_dex_positions()
+                if untracked:
+                    self._log(
+                        f"[flatten] WARNING untracked positions on tracked dexes (not closed automatically): {untracked}"
+                    )
+            except Exception as exc:
+                self._log(f"[flatten] WARNING failed checking untracked dex positions: {type(exc).__name__}: {exc}")
+
+            _, exch_sizes, open_orders, _ = self.fetch_exchange_snapshot()
+            if open_orders:
+                oo_coins = sorted({str(o.get("coin", "?")) for o in open_orders})
+                self._log(f"[flatten] WARNING open orders on tracked dexes ({len(open_orders)}): {oo_coins}")
+            initial_sizes = dict(exch_sizes)
+
+            if not exch_sizes:
+                n = self.ledger.mark_all_open_flattened("manual_flatten_clean", int(time.time() * 1000))
+                self.ledger.emit_event(
+                    "flatten_result",
+                    {
+                        "clean": True,
+                        "attempts": 0,
+                        "initial_sizes": {},
+                        "residual_sizes": {},
+                        "untracked_positions": {k: str(v) for k, v in sorted(untracked.items())},
+                        "open_orders_count": len(open_orders),
+                        "sqlite_closed_rows": n,
+                    },
+                )
+                self._log(f"[flatten] exchange already flat; marked {n} sqlite rows closed")
+                return 0
+
+            rem_sizes = dict(exch_sizes)
+            attempts_run = 0
+            for attempt in range(attempts_limit):
+                slip = slippage_schedule[min(attempt, len(slippage_schedule) - 1)]
+                unassigned = set(rem_sizes.keys())
+                batches: list[tuple[str, list[tuple[str, Decimal, bool]]]] = []
+                for pm in self.pairs:
+                    if pm.thin_coin in unassigned and pm.xyz_coin in unassigned:
+                        unassigned.remove(pm.thin_coin)
+                        unassigned.remove(pm.xyz_coin)
+                        batches.append(
+                            (
+                                pm.pair,
+                                [
+                                    (pm.thin_coin, rem_sizes[pm.thin_coin], True),
+                                    (pm.xyz_coin, rem_sizes[pm.xyz_coin], False),
+                                ],
+                            )
+                        )
+                for coin in sorted(unassigned):
+                    linked_pairs = self.coin_to_pairs.get(coin, ())
+                    pair_name = linked_pairs[0].pair if linked_pairs else coin
+                    is_thin = any(pm.thin_coin == coin for pm in linked_pairs)
+                    batches.append((pair_name, [(coin, rem_sizes[coin], is_thin)]))
+
+                for pair_name, batch_legs in batches:
+                    wires: list[dict[str, Any]] = []
+                    sent_legs: list[tuple[str, Decimal, bool]] = []
+                    for coin, szi, is_thin in batch_legs:
+                        try:
+                            q = self._current_quote_fresh(coin, force_refresh=True)
+                            asset = self.asset_by_coin[coin]
+                            sz_dec = self.sz_decimals_by_coin[coin]
+                            is_buy = szi < 0
+                            base = q.ask_px if is_buy else q.bid_px
+                            lim = base * (Decimal("1") + slip) if is_buy else base * (Decimal("1") - slip)
+                            wire = build_order_wire(
+                                asset,
+                                is_buy,
+                                format_hl_px(lim, sz_dec, round_up=is_buy),
+                                format_hl_sz(abs(szi), sz_dec),
+                                True,
+                                "Ioc",
+                            )
+                        except Exception as exc:
+                            self._log(
+                                f"[flatten] attempt={attempt + 1} {coin} szi={szi} build_error={type(exc).__name__}: {exc}"
+                            )
+                            continue
+                        wires.append(wire)
+                        sent_legs.append((coin, szi, is_thin))
+
+                    if not wires:
+                        continue
+
+                    try:
+                        out = await self.exec_client.send_bulk_orders(wires)
+                    except Exception as exc:
+                        self._log(
+                            f"[flatten] attempt={attempt + 1} {pair_name} send_error={type(exc).__name__}: {exc}"
+                        )
+                        continue
+
+                    legs_desc = ",".join(f"{c}={sz}" for c, sz, _ in sent_legs)
+                    self._log(
+                        f"[flatten] attempt={attempt + 1} {pair_name} legs=[{legs_desc}] -> "
+                        f"{out.top_status} {out.raw_statuses}"
+                    )
+
+                    thin_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "none")
+                    xyz_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "none")
+                    outcomes: list[str] = []
+                    for idx, (_, _, is_thin) in enumerate(sent_legs):
+                        leg_res = _safe_leg(out, idx)
+                        outcomes.append(leg_res.status)
+                        if is_thin:
+                            thin_fill = leg_res
+                        else:
+                            xyz_fill = leg_res
+
+                    if len(sent_legs) == 2:
+                        direction = "flatten_pair"
+                    else:
+                        direction = "flatten_buy" if sent_legs[0][1] < 0 else "flatten_sell"
+
+                    self.ledger.record_execution(
+                        ts_ms=int(time.time() * 1000),
+                        pair=pair_name,
+                        action=f"FLATTEN_{attempt + 1}",
+                        direction=direction,
+                        target_qty=max(abs(sz) for _, sz, _ in sent_legs),
+                        thin_filled_qty=thin_fill.filled_sz,
+                        thin_avg_px=thin_fill.avg_px,
+                        xyz_filled_qty=xyz_fill.filled_sz,
+                        xyz_avg_px=xyz_fill.avg_px,
+                        ack_ms=out.ack_ms,
+                        thin_oid=thin_fill.oid,
+                        xyz_oid=xyz_fill.oid,
+                        raw_statuses=out.raw_statuses,
+                        outcome="+".join(outcomes),
+                    )
+
+                if retry_delay_s > 0:
+                    await asyncio.sleep(retry_delay_s)
+                _, rem_sizes, open_orders, _ = self.fetch_exchange_snapshot()
+                attempts_run = attempt + 1
+                if not rem_sizes:
+                    break
+
+            if rem_sizes:
+                self.ledger.emit_event(
+                    "flatten_result",
+                    {
+                        "clean": False,
+                        "attempts": attempts_run,
+                        "initial_sizes": {k: str(v) for k, v in sorted(initial_sizes.items())},
+                        "residual_sizes": {k: str(v) for k, v in sorted(rem_sizes.items())},
+                        "untracked_positions": {k: str(v) for k, v in sorted(untracked.items())},
+                        "open_orders_count": len(open_orders),
+                        "sqlite_closed_rows": 0,
+                    },
+                )
+                self._log(
+                    f"[flatten] WARNING residual positions remain after {attempts_run} attempt(s): {rem_sizes}; "
+                    "sqlite OPEN rows preserved"
+                )
+                return 1
+
+            n = self.ledger.mark_all_open_flattened("manual_flatten", int(time.time() * 1000))
+            self.ledger.emit_event(
+                "flatten_result",
+                {
+                    "clean": True,
+                    "attempts": attempts_run,
+                    "initial_sizes": {k: str(v) for k, v in sorted(initial_sizes.items())},
+                    "residual_sizes": {},
+                    "untracked_positions": {k: str(v) for k, v in sorted(untracked.items())},
+                    "open_orders_count": len(open_orders),
+                    "sqlite_closed_rows": n,
+                },
             )
-            out = await self.exec_client.send_bulk_orders([wire])
-            self._log(f"[flatten] {coin} szi={szi} -> {out.top_status} {out.raw_statuses}")
-
-        await asyncio.sleep(1.0)
-        _, rem_sizes, _, _ = self.fetch_exchange_snapshot()
-        self.ledger.mark_all_open_flattened("manual_flatten", int(time.time() * 1000))
-        if rem_sizes:
-            self._log(f"[flatten] WARNING residual positions remain: {rem_sizes}")
-            return 1
-        self._log("[flatten] exchange positions cleanly flattened (0 open)")
-        return 0
+            self._log(
+                f"[flatten] exchange positions cleanly flattened (0 open) in {attempts_run} attempt(s); "
+                f"marked {n} sqlite rows closed"
+            )
+            return 0
+        finally:
+            if self.exec_client is not None:
+                await self.exec_client.close()
 
     async def _run_periodic_reconcile(self) -> None:
         now_ms = int(time.time() * 1000)
