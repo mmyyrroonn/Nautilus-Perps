@@ -288,6 +288,7 @@ class Hip3MmRuntime:
         self.in_flight_tasks: set[asyncio.Task[None]] = set()
         self.stop_event = asyncio.Event()
         self._quoting_active = False
+        self._reconnect_sync_needed = False
         self._reconcile_lock = asyncio.Lock()
         self._last_halt_reconcile_ms = 0
         self._exec_in_flight = 0
@@ -604,10 +605,6 @@ class Hip3MmRuntime:
             await self.exec_client.connect()
             return
 
-        saved_sync = self.ledger.get_meta_int("last_live_fill_sync_ms")
-        if saved_sync is not None:
-            await self._sync_live_fills(max(0, saved_sync - 5000))
-
         today = utc_day_from_ms(int(time.time() * 1000))
         daily = self.ledger.get_or_init_daily(today)
         daily_was_halted = daily.halted
@@ -615,26 +612,35 @@ class Hip3MmRuntime:
         total_was_halted, total_was_reason = self.ledger.is_total_halted()
         existing_day_base = daily.start_equity_usd
         existing_total_base = self.ledger.get_total_start_equity()
-        total_realized = self.ledger.get_total_realized_pnl_usd("live")
 
-        # Evaluate/latch breaches against any existing baselines before min-equity or daily raises.
+        # Persist observed equity breaches against existing baselines before fill-history I/O can time out.
         if (
             existing_total_base is not None
             and (usable_eq - existing_total_base) <= -self.plan.limits.max_total_loss_usd
             and not self.ledger.is_total_halted()[0]
         ):
             self.ledger.set_total_halted(f"total_equity_loss:{usable_eq - existing_total_base:.2f}")
-        if total_realized <= -self.plan.limits.max_total_loss_usd and not self.ledger.is_total_halted()[0]:
-            self.ledger.set_total_halted(f"total_realized_loss:{total_realized:.2f}")
         if (
             existing_day_base is not None
             and (usable_eq - existing_day_base) <= -self.plan.limits.max_daily_loss_usd
             and not daily.halted
         ):
             self.ledger.set_halted(today, f"equity_loss:{usable_eq - existing_day_base:.2f}")
+
+        saved_sync = self.ledger.get_meta_int("last_live_fill_sync_ms")
+        if saved_sync is not None:
+            total_before_sync = self.ledger.is_total_halted()[0]
+            await self._sync_live_fills(max(0, saved_sync - 5000))
+            if not total_before_sync and self.ledger.is_total_halted()[0]:
+                total_was_halted, total_was_reason = self.ledger.is_total_halted()
+
+        daily = self.ledger.get_or_init_daily(today)
+        total_realized = self.ledger.get_total_realized_pnl_usd("live")
+        if total_realized <= -self.plan.limits.max_total_loss_usd and not self.ledger.is_total_halted()[0]:
+            self.ledger.set_total_halted(f"total_realized_loss:{total_realized:.2f}")
         if (
             daily.realized_pnl_usd <= -self.plan.limits.max_daily_loss_usd
-            and not self.ledger.get_or_init_daily(today).halted
+            and not daily.halted
         ):
             self.ledger.set_halted(today, f"daily_realized_loss:{daily.realized_pnl_usd:.2f}")
 
@@ -800,8 +806,10 @@ class Hip3MmRuntime:
         xyz_bbo = self.quotes.get(meta.xyz_twin) if meta.xyz_twin else None
         xyz_hist = self.xyz_mid_hist.get(meta.xyz_twin, ()) if meta.xyz_twin else ()
         gm_stale = (now_ms - self._last_growth_mode_ok_ms) > self._gm_max_age_ms()
-        md_unavailable = (coin in self._md_blocked_coins) or (
-            bool(meta.xyz_twin) and meta.xyz_twin in self._md_blocked_coins
+        md_unavailable = (
+            (coin in self._md_blocked_coins)
+            or (bool(meta.xyz_twin) and meta.xyz_twin in self._md_blocked_coins)
+            or self._reconnect_sync_needed
         )
         pend_delta = self._pending_fill_delta_szi(coin)
         eff_szi = self.inventory.get(coin, CoinInventory()).szi + pend_delta
@@ -1655,6 +1663,7 @@ class Hip3MmRuntime:
                 # Fetch fills off-thread and apply SQLite/inventory mutations strictly on the event loop.
                 since_ms = max(0, self._last_rest_fill_sync_ms - 5000)
                 await self._sync_live_fills(since_ms)
+                self._reconnect_sync_needed = False
 
                 busy_after = (
                     self._exec_in_flight > 0
@@ -2221,6 +2230,14 @@ class Hip3MmRuntime:
                                     }
                                 )
                             )
+                            if self._reconnect_sync_needed:
+                                try:
+                                    await self._sync_live_fills(max(0, self._last_rest_fill_sync_ms - 5000))
+                                    self._reconnect_sync_needed = False
+                                except Exception as exc:
+                                    self._log(
+                                        f"[reconnect_fill_sync_warn] {type(exc).__name__}: {exc}; keeping opens blocked until reconcile"
+                                    )
 
                         while not self.stop_event.is_set():
                             now_md = time.monotonic()
@@ -2306,6 +2323,8 @@ class Hip3MmRuntime:
                         break
                     self._log(f"[ws_md_reconnect] {type(exc).__name__}: {exc}; canceling opens & sleeping {backoff:.1f}s")
                     await self._handle_md_disconnect(sub_coins)
+                    if self.execute_live:
+                        self._reconnect_sync_needed = True
                     await asyncio.sleep(backoff)
                     backoff = min(backoff * 2.0, 15.0)
         finally:

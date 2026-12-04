@@ -2761,3 +2761,111 @@ def test_v2_out_of_order_partial_fill_does_not_poison_entry_px(tmp_path: Path) -
     assert "unwind_ro" in p_restored.desired_slots
     assert p_restored.desired_slots["unwind_ro"].px >= Decimal("2000.5")
     ledger.close()
+
+
+def test_v2_preflight_equity_breach_persists_even_if_fill_sync_times_out(tmp_path: Path) -> None:
+    cfg_p = tmp_path / "v2.toml"
+    raw = (REPO_ROOT / "config" / "hip3-mm-500-v2.toml").read_text()
+    db = tmp_path / "eq_timeout.sqlite3"
+    logs = tmp_path / "logs"
+    raw = raw.replace('state_path = "reports/hip3_mm/live_500_v2.sqlite3"', f'state_path = "{db}"')
+    raw = raw.replace('log_dir = "reports/hip3_mm"', f'log_dir = "{logs}"')
+    cfg_p.write_text(raw)
+
+    plan = load_hip3_mm_plan(cfg_p)
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    now_ms = int(time.time() * 1000)
+    ledger = Hip3MmLedger(db, logs)
+    ledger.ensure_daily_start_equity(today, Decimal("500.0"))
+    ledger.ensure_total_start_equity(Decimal("500.0"))
+    ledger.set_meta_int("last_live_fill_sync_ms", now_ms - 30_000)
+
+    info = _V2StubInfo(abstraction="disabled", io_av="489.0")
+
+    def _timeout_fills(user: str, start_time: int) -> list[dict[str, Any]]:
+        raise TimeoutError("fills timeout")
+
+    info.user_fills_by_time = _timeout_fills  # type: ignore[method-assign]
+    rt1 = Hip3MmRuntime(plan=plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+    with pytest.raises(TimeoutError):
+        asyncio.run(rt1.preflight(live_mode=True))
+    assert ledger.get_or_init_daily(today).halted is True
+    assert ledger.is_total_halted()[0] is True
+
+    rt2 = Hip3MmRuntime(plan=plan, info_client=_V2StubInfo(abstraction="disabled", io_av="500.0"), ledger=ledger, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+    with pytest.raises(RuntimeError, match="already halted"):
+        asyncio.run(rt2.preflight(live_mode=True))
+    ledger.close()
+
+
+def test_v2_ws_reconnect_syncs_missed_fills_before_opening_quotes(tmp_path: Path, monkeypatch: Any) -> None:
+    cfg_p = tmp_path / "v2.toml"
+    raw = (REPO_ROOT / "config" / "hip3-mm-500-v2.toml").read_text()
+    db = tmp_path / "ws_reconn.sqlite3"
+    logs = tmp_path / "logs"
+    raw = raw.replace('state_path = "reports/hip3_mm/live_500_v2.sqlite3"', f'state_path = "{db}"')
+    raw = raw.replace('log_dir = "reports/hip3_mm"', f'log_dir = "{logs}"')
+    cfg_p.write_text(raw)
+
+    plan = load_hip3_mm_plan(cfg_p)
+    ledger = Hip3MmLedger(db, logs)
+    info = _V2StubInfo(abstraction="disabled", io_av="495.0")
+    exec_cli = _StubExec()
+    rt = Hip3MmRuntime(plan=plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=exec_cli, execute_live=True)
+
+    now_ms = int(time.time() * 1000)
+    ws_conn_calls = 0
+
+    class _FakeWs:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.sent = 0
+
+        async def __aenter__(self) -> "_FakeWs":
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+        async def send(self, msg: str) -> None:
+            return None
+
+        async def recv(self) -> str:
+            self.sent += 1
+            if self.idx == 1:
+                if self.sent == 1:
+                    # Missed fill arrives during disconnect, breaching -$10 cumulative cap
+                    info.fills = [{
+                        "coin": "io:ANTH", "px": "2000.0", "sz": "0.05", "side": "A",
+                        "time": now_ms, "startPosition": "0.05", "dir": "Close Long",
+                        "closedPnl": "-10.01", "fee": "0.0", "tid": 99501, "oid": 99501, "crossed": False,
+                    }]
+                    raise ConnectionError("ws dropped")
+            if self.idx == 2:
+                if self.sent == 1:
+                    return json.dumps({
+                        "channel": "bbo",
+                        "data": {
+                            "coin": "io:ANTH",
+                            "time": now_ms + 100,
+                            "bbo": [{"px": "2000.0", "sz": "1"}, {"px": "2000.2", "sz": "1"}],
+                        },
+                    })
+                await asyncio.sleep(0.02)
+                rt.stop_event.set()
+            return "{}"
+
+    def _fake_ws_connect(*args: Any, **kwargs: Any) -> _FakeWs:
+        nonlocal ws_conn_calls
+        ws_conn_calls += 1
+        return _FakeWs(ws_conn_calls)
+
+    monkeypatch.setattr("src.hip3_mm.engine.ws_connect", _fake_ws_connect)
+    asyncio.run(rt.run(duration_secs=5))
+
+    assert ws_conn_calls == 2
+    assert ledger.is_total_halted()[0] is True
+    # Must NOT have sent ANY non-reduce-only opening order after reconnect BBO!
+    non_ro_opens = [w for batch in exec_cli.sent_orders for w in batch if not w["r"]]
+    assert non_ro_opens == []
+    ledger.close()
