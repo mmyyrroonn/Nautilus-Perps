@@ -1016,6 +1016,7 @@ def test_live_flatten_and_cli_security_guards(tmp_path: Path, monkeypatch: pytes
     assert cli.main(["--config", live_cfg, "--flatten"]) == 2
 
     # CLI refuses to fall back to HYPERLIQUID_PK / HYPERLIQUID_ACCOUNT_ADDRESS
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HYPERLIQUID_PK", TEST_PK)
     monkeypatch.setenv("HYPERLIQUID_ACCOUNT_ADDRESS", "0xdeadbeef")
     monkeypatch.delenv("HIP3_MM_PK", raising=False)
