@@ -343,7 +343,9 @@ def compute_unwind_quote(
         return None
 
     min_edge_bps: Decimal | None = None
-    if inventory.entry_px > 0 and (unwind_profit_hold_secs > 0 or unwind_breakeven_hold_secs > 0):
+    if unwind_profit_hold_secs > 0 or unwind_breakeven_hold_secs > 0:
+        if inventory.entry_px <= 0:
+            return None
         elapsed_s = (
             (now_ms - inventory.opened_ms) / 1000.0
             if (now_ms is not None and inventory.opened_ms is not None)
@@ -470,6 +472,7 @@ def evaluate_coin_quotes(
     growth_mode_lost_ms: int | None,
     growth_mode_stale: bool = False,
     pending_fill_delta_szi: Decimal = Decimal("0"),
+    pending_entry_px: Decimal = Decimal("0"),
     md_unavailable: bool = False,
     ambiguous_cancel_pending: bool = False,
     blackout_windows: Sequence[BlackoutWindow],
@@ -488,7 +491,11 @@ def evaluate_coin_quotes(
         same_dir_existing = abs(inventory.szi) >= lot_step and (eff_szi > 0) == (inventory.szi > 0)
         eff_inv = CoinInventory(
             szi=eff_szi,
-            entry_px=inventory.entry_px if same_dir_existing else Decimal("0"),
+            entry_px=(
+                inventory.entry_px
+                if same_dir_existing
+                else (pending_entry_px if pending_entry_px > 0 else Decimal("0"))
+            ),
             opened_ms=inventory.opened_ms if same_dir_existing else None,
             unrealized_pnl=inventory.unrealized_pnl,
         )

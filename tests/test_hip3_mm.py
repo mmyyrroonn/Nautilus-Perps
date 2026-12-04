@@ -2369,9 +2369,12 @@ def test_v2_cumulative_total_loss_halt_cross_day_and_exit_when_flat(tmp_path: Pa
     th, reason = ledger.is_total_halted()
     assert th is True and reason is not None and "total_realized_loss" in reason
 
-    # Since flat & 0 resting orders, _maybe_stop_if_halted_and_flat stops runtime automatically
+    # Without exchange snapshot confirmation, live runtime refuses local-only [KILL_EXIT];
+    # once _run_periodic_reconcile() confirms exchange has 0 positions and 0 open orders, it stops.
     assert not rt.stop_event.is_set()
     rt._maybe_stop_if_halted_and_flat("2026-12-04")
+    assert not rt.stop_event.is_set()
+    asyncio.run(rt._run_periodic_reconcile())
     assert rt.stop_event.is_set()
 
     # --status reports total section accurately
@@ -2412,3 +2415,229 @@ def test_v2_cumulative_total_loss_halt_cross_day_and_exit_when_flat(tmp_path: Pa
         asyncio.run(rt_eq.preflight(live_mode=True))
     assert l_eq.is_total_halted()[0] is True
     l_eq.close()
+
+
+def test_v2_flatten_backfill_does_not_schedule_opens(tmp_path: Path) -> None:
+    cfg_p = tmp_path / "v2.toml"
+    raw = (REPO_ROOT / "config" / "hip3-mm-500-v2.toml").read_text()
+    db = tmp_path / "flat_v2.sqlite3"
+    logs = tmp_path / "logs"
+    raw = raw.replace('state_path = "reports/hip3_mm/live_500_v2.sqlite3"', f'state_path = "{db}"')
+    raw = raw.replace('log_dir = "reports/hip3_mm"', f'log_dir = "{logs}"')
+    cfg_p.write_text(raw)
+
+    plan = load_hip3_mm_plan(cfg_p)
+    ledger = Hip3MmLedger(db, logs)
+    info = _V2StubInfo(
+        abstraction="disabled",
+        io_av="490.0",
+        positions=[{"position": {"coin": "io:ANTH", "szi": "0.05", "entryPx": "2000.0", "unrealizedPnl": "-1.0"}}],
+    )
+    now_ms = int(time.time() * 1000)
+    prev_day_ms = now_ms - 48 * 3600 * 1000
+    exec_cli = _StubExec()
+    orig_send = exec_cli.send_orders
+    orig_close = exec_cli.close
+
+    async def _send_close(wires: list[dict[str, Any]]) -> OrderBatchOutcome:
+        out = await orig_send(wires)
+        info.positions.clear()
+        return out
+
+    async def _yielding_close() -> None:
+        await asyncio.sleep(0)
+        await orig_close()
+
+    exec_cli.send_orders = _send_close  # type: ignore[method-assign]
+    exec_cli.close = _yielding_close  # type: ignore[method-assign]
+    info.fills = [{
+        "coin": "io:ANTH", "px": "2000.0", "sz": "0.05", "side": "A",
+        "time": prev_day_ms, "startPosition": "0.05", "dir": "Close Long",
+        "closedPnl": "-10.5", "fee": "0.0", "tid": 51001, "oid": 51001, "crossed": True,
+    }]
+    ledger.set_meta_int("last_live_fill_sync_ms", prev_day_ms - 5000)
+
+    rt = Hip3MmRuntime(plan=plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=exec_cli, execute_live=True)
+    assert asyncio.run(rt.flatten_all(max_attempts=1, retry_delay_s=0.0)) == 0
+    # Only the single reduce-only IOC flatten order may have been sent; ZERO Alo opens may follow.
+    assert len(exec_cli.sent_orders) == 1
+    assert all(w["t"] == {"limit": {"tif": "Ioc"}} and w["r"] is True for batch in exec_cli.sent_orders for w in batch)
+    ledger.close()
+
+
+def test_v2_kill_exit_requires_clean_exchange_and_rejects_foreign_or_position(tmp_path: Path) -> None:
+    cfg_p = tmp_path / "v2.toml"
+    raw = (REPO_ROOT / "config" / "hip3-mm-500-v2.toml").read_text()
+    db = tmp_path / "kill_exch.sqlite3"
+    logs = tmp_path / "logs"
+    raw = raw.replace('state_path = "reports/hip3_mm/live_500_v2.sqlite3"', f'state_path = "{db}"')
+    raw = raw.replace('log_dir = "reports/hip3_mm"', f'log_dir = "{logs}"')
+    cfg_p.write_text(raw)
+
+    plan = load_hip3_mm_plan(cfg_p)
+    ledger = Hip3MmLedger(db, logs)
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    ledger.set_total_halted("total_realized_loss:-10.10")
+
+    # 1. Foreign open order on exchange must NOT allow [KILL_EXIT] even though local resting_orders is empty
+    info_foreign = _V2StubInfo(
+        abstraction="disabled",
+        io_av="490.0",
+        open_orders=[{"coin": "io:ANTH", "oid": 77777, "cloid": None}],
+    )
+    rt1 = Hip3MmRuntime(plan=plan, info_client=info_foreign, ledger=ledger, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+    rt1._init_universe()
+    asyncio.run(rt1._run_periodic_reconcile())
+    assert rt1.stop_event.is_set() is False
+
+    # 2. Residual exchange position must NOT allow [KILL_EXIT] even though local inventory starts empty
+    info_pos = _V2StubInfo(
+        abstraction="disabled",
+        io_av="490.0",
+        positions=[{"position": {"coin": "io:ANTH", "szi": "0.05", "entryPx": "2000.0", "unrealizedPnl": "0.0"}}],
+    )
+    rt2 = Hip3MmRuntime(plan=plan, info_client=info_pos, ledger=ledger, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+    rt2._init_universe()
+    rt2.quotes["io:ANTH"] = BboQuote("io:ANTH", int(time.time() * 1000), int(time.time() * 1000), Decimal("2000"), Decimal("1"), Decimal("2000.2"), Decimal("1"))
+    asyncio.run(rt2._run_periodic_reconcile())
+    assert rt2.stop_event.is_set() is False
+
+    # 3. Clean exchange with 0 positions & 0 open orders DOES allow [KILL_EXIT]
+    info_clean = _V2StubInfo(abstraction="disabled", io_av="490.0")
+    rt3 = Hip3MmRuntime(plan=plan, info_client=info_clean, ledger=ledger, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+    rt3._init_universe()
+    asyncio.run(rt3._run_periodic_reconcile())
+    assert rt3.stop_event.is_set() is True
+    assert ledger.get_or_init_daily(today).halted is True
+    ledger.close()
+
+
+def test_v2_simultaneous_daily_and_total_breach_latches_total_halt(tmp_path: Path) -> None:
+    cfg_p = tmp_path / "v2.toml"
+    raw = (REPO_ROOT / "config" / "hip3-mm-500-v2.toml").read_text()
+    db = tmp_path / "sim_halt.sqlite3"
+    logs = tmp_path / "logs"
+    raw = raw.replace('state_path = "reports/hip3_mm/live_500_v2.sqlite3"', f'state_path = "{db}"')
+    raw = raw.replace('log_dir = "reports/hip3_mm"', f'log_dir = "{logs}"')
+    cfg_p.write_text(raw)
+
+    plan = load_hip3_mm_plan(cfg_p)
+    ledger = Hip3MmLedger(db, logs)
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    ledger.ensure_daily_start_equity(today, Decimal("500.0"))
+    ledger.ensure_total_start_equity(Decimal("500.0"))
+
+    rt = Hip3MmRuntime(
+        plan=plan,
+        info_client=_V2StubInfo(abstraction="disabled", io_av="489.0"),
+        ledger=ledger,
+        account_address="0xabc",
+        exec_client=_StubExec(),
+        execute_live=True,
+    )
+    with pytest.raises(RuntimeError, match="breaches max_daily_loss_usd"):
+        asyncio.run(rt.preflight(live_mode=True))
+    # Crucial: sticky cumulative halt MUST also have been latched before daily check raised!
+    assert ledger.get_or_init_daily(today).halted is True
+    assert ledger.is_total_halted()[0] is True
+    ledger.close()
+
+
+def test_v2_pending_order_update_protects_unwind_before_user_fills(tmp_path: Path) -> None:
+    cfg_p = tmp_path / "v2.toml"
+    raw = (REPO_ROOT / "config" / "hip3-mm-500-v2.toml").read_text()
+    db = tmp_path / "pend_unwind.sqlite3"
+    logs = tmp_path / "logs"
+    raw = raw.replace('state_path = "reports/hip3_mm/live_500_v2.sqlite3"', f'state_path = "{db}"')
+    raw = raw.replace('log_dir = "reports/hip3_mm"', f'log_dir = "{logs}"')
+    cfg_p.write_text(raw)
+
+    plan = load_hip3_mm_plan(cfg_p)
+    ledger = Hip3MmLedger(db, logs)
+    rt = Hip3MmRuntime(
+        plan=plan,
+        info_client=_V2StubInfo(abstraction="disabled", io_av="500.0"),
+        ledger=ledger,
+        account_address="0xabc",
+        exec_client=_StubExec(),
+        execute_live=True,
+    )
+    rt._init_universe()
+    now_ms = int(time.time() * 1000)
+    rt._last_growth_mode_ok_ms = now_ms
+    rt._md_blocked_coins.clear()
+
+    # OrderUpdate("filled") arrives BEFORE userFills for bid at 2000.0, while book has already moved to 1998.0/1998.2
+    cloid = make_cloid("io:ANTH", "bid_open", now_ms)
+    rt._cloid_meta[cloid.lower()] = (True, Decimal("0.050"), Decimal("2000.0"))
+    rt._process_order_updates([{
+        "order": {"coin": "io:ANTH", "oid": 88801, "cloid": cloid, "sz": "0.0"},
+        "status": "filled",
+    }])
+    rt.quotes["io:ANTH"] = BboQuote("io:ANTH", now_ms, now_ms, Decimal("1998.0"), Decimal("1"), Decimal("1998.2"), Decimal("1"))
+    p_res = rt._build_coin_plan("io:ANTH", now_ms)
+    assert "unwind_ro" in p_res.desired_slots
+    # Must protect 2000.0 * (1 + 2.5bp) >= 2000.5 instead of dumping at 1998.2 BBO!
+    assert p_res.desired_slots["unwind_ro"].px >= Decimal("2000.5")
+
+    # Direct fail-closed safety: if entry_px == 0 with profit hold > 0, compute_unwind_quote returns None
+    q_zero = compute_unwind_quote(
+        coin_meta=rt.coins_meta["io:ANTH"],
+        bbo=rt.quotes["io:ANTH"],
+        inventory=CoinInventory(szi=Decimal("0.050"), entry_px=Decimal("0"), opened_ms=now_ms),
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=now_ms,
+        unwind_min_profit_bps=Decimal("2.5"),
+        unwind_profit_hold_secs=60,
+        unwind_breakeven_hold_secs=150,
+    )
+    assert q_zero is None
+    ledger.close()
+
+
+def test_v2_paper_total_loss_halt_and_ledger_running_total_parity(tmp_path: Path) -> None:
+    cfg_p = tmp_path / "v2.toml"
+    raw = (REPO_ROOT / "config" / "hip3-mm-500-v2.toml").read_text()
+    db = tmp_path / "paper_tot.sqlite3"
+    logs = tmp_path / "logs"
+    raw = raw.replace('state_path = "reports/hip3_mm/live_500_v2.sqlite3"', f'state_path = "{db}"')
+    raw = raw.replace('log_dir = "reports/hip3_mm"', f'log_dir = "{logs}"')
+    cfg_p.write_text(raw)
+
+    base_plan = load_hip3_mm_plan(cfg_p)
+    paper_plan, paper_mode = cli._resolve_mode_plan(base_plan, "paper")
+    assert paper_mode == "paper"
+    ledger = Hip3MmLedger(paper_plan.state_path, paper_plan.log_dir)
+    rt = Hip3MmRuntime(plan=paper_plan, info_client=_V2StubInfo(), ledger=ledger, execute_live=False)
+    rt._init_universe()
+
+    d1_ms = int(datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    d2_ms = int(datetime(2026, 12, 4, 12, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    # 1. Pre-populate a legacy fill row WITHOUT runtime_meta total key, then add duplicate + day2 fill
+    assert ledger.record_fill(
+        dedup_key="p:1", ts_ms=d1_ms, coin="io:ANTH", side="A", px=Decimal("2000"),
+        sz=Decimal("0.05"), reduce_only=True, crossed=False,
+        closed_pnl_usd=Decimal("-5.5"), fee_usd=Decimal("0.5"), oid=1, cloid=None, slot="unwind_ro", mode="paper",
+    ) is True
+    # Duplicate must be ignored without shifting totals
+    assert ledger.record_fill(
+        dedup_key="p:1", ts_ms=d1_ms, coin="io:ANTH", side="A", px=Decimal("2000"),
+        sz=Decimal("0.05"), reduce_only=True, crossed=False,
+        closed_pnl_usd=Decimal("-5.5"), fee_usd=Decimal("0.5"), oid=1, cloid=None, slot="unwind_ro", mode="paper",
+    ) is False
+    rt._check_paper_daily_loss(d1_ms)
+    assert ledger.is_total_halted() == (False, None)
+    assert ledger.get_total_realized_pnl_usd("paper") == Decimal("-6.0")
+
+    # Separate mode isolation + day 2 breach
+    assert ledger.record_fill(
+        dedup_key="p:2", ts_ms=d2_ms, coin="io:ANTH", side="A", px=Decimal("2000"),
+        sz=Decimal("0.05"), reduce_only=True, crossed=False,
+        closed_pnl_usd=Decimal("-5.0"), fee_usd=Decimal("0.0"), oid=2, cloid=None, slot="unwind_ro", mode="paper",
+    ) is True
+    rt._check_paper_daily_loss(d2_ms)
+    assert ledger.get_total_realized_pnl_usd("paper") == Decimal("-11.0")
+    assert ledger.get_total_realized_pnl_usd("live") == Decimal("0")
+    assert ledger.is_total_halted()[0] is True
+    ledger.close()

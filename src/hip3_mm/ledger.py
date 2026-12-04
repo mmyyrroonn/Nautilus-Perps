@@ -287,6 +287,25 @@ class Hip3MmLedger:
                     utc_day,
                 ),
             )
+            meta_key = f"total_realized_pnl_{mode}"
+            m_row = self._conn.execute("SELECT value FROM runtime_meta WHERE key=?", (meta_key,)).fetchone()
+            if m_row is not None:
+                new_total = Decimal(m_row["value"]) + net_delta
+            else:
+                all_rows = self._conn.execute(
+                    "SELECT closed_pnl_usd, fee_usd FROM fills WHERE mode=?", (mode,)
+                ).fetchall()
+                new_total = sum(
+                    (Decimal(r["closed_pnl_usd"]) - Decimal(r["fee_usd"]) for r in all_rows),
+                    Decimal("0"),
+                )
+            self._conn.execute(
+                """
+                INSERT INTO runtime_meta (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value
+                """,
+                (meta_key, str(new_total)),
+            )
         return True
 
     def upsert_position(
@@ -382,6 +401,9 @@ class Hip3MmLedger:
         return Decimal(val)
 
     def get_total_realized_pnl_usd(self, mode: str = "live") -> Decimal:
+        val = self.get_meta_str(f"total_realized_pnl_{mode}")
+        if val is not None:
+            return Decimal(val)
         assert self._conn is not None
         rows = self._conn.execute(
             "SELECT closed_pnl_usd, fee_usd FROM fills WHERE mode=?", (mode,)
