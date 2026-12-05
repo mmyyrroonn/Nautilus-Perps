@@ -30,11 +30,13 @@ from .quoting import (
 from .wire import (
     HL_WS_URL,
     KeepAliveInfoClient,
+    UserRateLimit,
     WsMmExecClient,
     build_order_wire,
     format_hl_px,
     format_hl_sz,
     is_mm_cloid,
+    is_rate_limit_error,
     make_cloid,
     ws_connect,
 )
@@ -285,9 +287,16 @@ class Hip3MmRuntime:
         self.pending_slots: dict[str, dict[str, tuple[str, int, Decimal, bool]]] = {}
         self.last_slot_attempt_ms: dict[tuple[str, str], int] = {}
         self.xyz_freeze_until_ms: dict[str, int] = {}
+        self.vol_freeze_until_ms: dict[str, int] = {}
         self.coin_cooldown_until_ms: dict[str, int] = {}
         self.growth_mode_lost_ms: dict[str, int] = {}
         self._last_growth_mode_ok_ms: int = int(time.time() * 1000)
+        self._last_rate_limit: UserRateLimit | None = None
+        self._rl_suppress_opens: bool = False
+        self._rl_reactive_until_ms: int = 0
+        self._last_rest_bbo_refresh_ms: dict[str, int] = {}
+        self._rest_bbo_refresh_inflight: set[str] = set()
+        self._rl_cancel_backoff_until_ms: dict[tuple[str, str], int] = {}
 
         self.coin_locks: dict[str, asyncio.Lock] = {}
         self.in_flight_tasks: set[asyncio.Task[None]] = set()
@@ -570,6 +579,27 @@ class Hip3MmRuntime:
             self._last_growth_mode_ok_ms = now_ms
         return lost
 
+    def _fetch_l2_quote(self, coin: str, *, require_exchange_time: bool = False) -> BboQuote:
+        bk = self.info.l2_book(coin)
+        lv = bk.get("levels", [[], []])
+        if not lv[0] or not lv[1]:
+            raise RuntimeError(f"Empty l2Book on {coin}")
+        now_ms = int(time.time() * 1000)
+        raw_t = bk.get("time")
+        if require_exchange_time and (raw_t is None or isinstance(raw_t, bool)):
+            l1_ms = 0
+        else:
+            l1_ms = int(raw_t) if (raw_t is not None and not isinstance(raw_t, bool)) else now_ms
+        return BboQuote(
+            coin=coin,
+            l1_ms=l1_ms,
+            local_ms=now_ms,
+            bid_px=Decimal(str(lv[0][0]["px"])),
+            bid_sz=Decimal(str(lv[0][0]["sz"])),
+            ask_px=Decimal(str(lv[1][0]["px"])),
+            ask_sz=Decimal(str(lv[1][0]["sz"])),
+        )
+
     def _current_quote_fresh(
         self,
         coin: str,
@@ -579,20 +609,7 @@ class Hip3MmRuntime:
     ) -> BboQuote:
         q = self.quotes.get(coin)
         if force_refresh or q is None or (time.time() * 1000.0 - q.local_ms) > max_age_s * 1000.0:
-            bk = self.info.l2_book(coin)
-            lv = bk.get("levels", [[], []])
-            if not lv[0] or not lv[1]:
-                raise RuntimeError(f"Empty l2Book on {coin}")
-            now_ms = int(time.time() * 1000)
-            q = BboQuote(
-                coin=coin,
-                l1_ms=int(bk.get("time", now_ms)),
-                local_ms=now_ms,
-                bid_px=Decimal(str(lv[0][0]["px"])),
-                bid_sz=Decimal(str(lv[0][0]["sz"])),
-                ask_px=Decimal(str(lv[1][0]["px"])),
-                ask_sz=Decimal(str(lv[1][0]["sz"])),
-            )
+            q = self._fetch_l2_quote(coin)
             self.quotes[coin] = q
         return q
 
@@ -736,9 +753,7 @@ class Hip3MmRuntime:
                     f"Startup failed: existing positions on tracked io coins {pos_desc}; run --flatten first"
                 )
 
-        await self.exec_client.connect()
-
-        adjusted: list[str] = []
+        needed_lev_updates: list[tuple[str, CoinMeta, int, bool, int]] = []
         for coin, meta in sorted(self.coins_meta.items()):
             desired_lev = min(self.plan.limits.target_leverage, meta.max_leverage)
             desired_cross = not meta.only_isolated
@@ -748,23 +763,50 @@ class Hip3MmRuntime:
             cur_val = int(lev_info.get("value", 0) or 0)
             cur_cross = cur_type == "cross"
             if cur_val != desired_lev or cur_cross != desired_cross:
-                ok, msg = await self.exec_client.update_leverage(
-                    meta.asset, is_cross=desired_cross, leverage=desired_lev
+                needed_lev_updates.append((coin, meta, desired_lev, desired_cross, cur_val))
+
+        rl = self.info.user_rate_limit(self.account_address)
+        self._last_rate_limit = rl
+        req_floor = max(
+            self.plan.policy.min_rate_limit_headroom + len(needed_lev_updates),
+            len(needed_lev_updates) + 10,
+            1,
+        )
+        if rl.headroom < req_floor:
+            raise RuntimeError(
+                f"Refusing live start: Hyperliquid API request headroom {rl.headroom} < {req_floor} "
+                f"(used={rl.requests_used}, cap={rl.requests_cap}, cumVlm=${rl.cum_vlm_usd})"
+            )
+
+        await self.exec_client.connect()
+
+        adjusted: list[str] = []
+        for coin, meta, desired_lev, desired_cross, cur_val in needed_lev_updates:
+            ok, msg = await self.exec_client.update_leverage(
+                meta.asset, is_cross=desired_cross, leverage=desired_lev
+            )
+            if not ok:
+                raise RuntimeError(
+                    f"Failed updateLeverage({coin}, cross={desired_cross}, {desired_lev}x): {msg}"
                 )
-                if not ok:
-                    raise RuntimeError(
-                        f"Failed updateLeverage({coin}, cross={desired_cross}, {desired_lev}x): {msg}"
-                    )
-                adjusted.append(
-                    f"{coin}:{'cross' if desired_cross else 'iso'}:{cur_val}x->{desired_lev}x"
-                )
+            adjusted.append(
+                f"{coin}:{'cross' if desired_cross else 'iso'}:{cur_val}x->{desired_lev}x"
+            )
+        if adjusted:
+            rl = UserRateLimit(
+                cum_vlm_usd=rl.cum_vlm_usd,
+                requests_used=rl.requests_used + len(adjusted),
+                requests_cap=rl.requests_cap,
+                requests_surplus=rl.requests_surplus,
+            )
+            self._last_rate_limit = rl
 
         if self.ledger.get_meta_int("last_live_fill_sync_ms") is None:
             self.ledger.set_meta_int("last_live_fill_sync_ms", self._session_start_ms)
 
         self._log(
             f"[preflight] LIVE OK | acct={self.account_address} abstraction={abstraction} "
-            f"eq=${usable_eq:.2f} day_base=${self.start_equity_usd:.2f} "
+            f"eq=${usable_eq:.2f} day_base=${self.start_equity_usd:.2f} rl_rem={rl.headroom} "
             f"coins={sorted(self.coins_meta)} lev={adjusted or 'ok'}"
         )
         self.ledger.emit_event(
@@ -774,6 +816,7 @@ class Hip3MmRuntime:
                 "abstraction": abstraction,
                 "usable_eq": str(usable_eq),
                 "daily_start_eq": str(self.start_equity_usd),
+                "rl_headroom": rl.headroom,
                 "coins": sorted(self.coins_meta),
                 "lev_adjusted": adjusted,
             },
@@ -882,16 +925,50 @@ class Hip3MmRuntime:
             now_ms=now_ms,
             now_utc=now_utc,
             halted=(daily.halted or total_halted),
+            vol_freeze_until_ms=self.vol_freeze_until_ms.get(coin),
+            rate_limit_low=self._rl_suppress_opens,
         )
+
+    def _update_plan_freezes(self, coin: str, plan_res: QuoteActionPlan) -> None:
+        if plan_res.new_xyz_freeze_until_ms is not None:
+            self.xyz_freeze_until_ms[coin] = plan_res.new_xyz_freeze_until_ms
+        else:
+            self.xyz_freeze_until_ms.pop(coin, None)
+        if plan_res.new_vol_freeze_until_ms is not None:
+            self.vol_freeze_until_ms[coin] = plan_res.new_vol_freeze_until_ms
+        else:
+            self.vol_freeze_until_ms.pop(coin, None)
+
+    def _trip_rate_limit_guard(self, coin: str, ack_now_ms: int) -> None:
+        was_suppressed = self._rl_suppress_opens
+        self._rl_suppress_opens = True
+        self._rl_reactive_until_ms = max(self._rl_reactive_until_ms, ack_now_ms + 30_000)
+        if not was_suppressed:
+            self._log(
+                f"[WARN] Rate-limit error on {coin}; suppressing ro=False opens across all coins"
+            )
+            self.ledger.emit_event(
+                "rate_limit_suppress_opens", {"coin": coin, "reactive": True}
+            )
+            with suppress(RuntimeError):
+                asyncio.get_running_loop()
+                for c in self.coins_meta:
+                    self._schedule_coin_update(c)
+
+    def _clear_unwind_attempt_if_not_rl_backed_off(self, coin: str, now_ms: int) -> None:
+        if self.last_slot_attempt_ms.get((coin, "unwind_ro"), 0) <= now_ms:
+            self.last_slot_attempt_ms.pop((coin, "unwind_ro"), None)
 
     async def _cancel_all_live_mm_orders(
         self,
         *,
         only_coin: str | None = None,
         only_ro_false: bool = False,
+        honor_rl_backoff: bool = True,
     ) -> None:
         if self.exec_client is None:
             return
+        now_ms = int(time.time() * 1000)
         targets: list[tuple[str, str, int, int]] = []
         pend_targets: list[tuple[str, str, int, str]] = []
         coins = [only_coin] if only_coin else list(self.coins_meta.keys())
@@ -902,31 +979,57 @@ class Hip3MmRuntime:
             for slot, ro in list(self.resting_orders.get(c, {}).items()):
                 if only_ro_false and ro.reduce_only:
                     continue
+                if honor_rl_backoff and now_ms < self._rl_cancel_backoff_until_ms.get((c, slot), 0):
+                    continue
                 targets.append((c, slot, meta.asset, ro.oid))
             for slot, pend in list(self.pending_slots.get(c, {}).items()):
                 if only_ro_false and slot == "unwind_ro":
+                    continue
+                if honor_rl_backoff and now_ms < self._rl_cancel_backoff_until_ms.get((c, slot), 0):
                     continue
                 pend_targets.append((c, slot, meta.asset, pend[0]))
 
         if targets:
             try:
                 out = await self.exec_client.cancel_orders([(asset, oid) for _, _, asset, oid in targets])
+                ack_ms = int(time.time() * 1000)
+                rl_hit = is_rate_limit_error(out.error)
                 for (c, slot, _, oid), st in zip(targets, out.statuses):
+                    if is_rate_limit_error(st.error or out.error):
+                        rl_hit = True
+                        self._rl_cancel_backoff_until_ms[(c, slot)] = max(
+                            self._rl_cancel_backoff_until_ms.get((c, slot), 0),
+                            ack_ms + 10_500,
+                        )
                     if st.ok or (st.error and ("already" in st.error.lower() or "never" in st.error.lower())):
                         cur = self.resting_orders.get(c, {}).get(slot)
                         if cur is not None and cur.oid == oid:
                             self.resting_orders[c].pop(slot, None)
+                        self._rl_cancel_backoff_until_ms.pop((c, slot), None)
+                if rl_hit:
+                    self._trip_rate_limit_guard(only_coin or "cancel_all", ack_ms)
             except Exception as exc:
                 self._log(f"[cancel_all_err] {type(exc).__name__}: {exc}")
 
         if pend_targets:
             with suppress(Exception):
                 c_out = await self.exec_client.cancel_by_cloid([(asset, cl) for _, _, asset, cl in pend_targets])
+                ack_p_ms = int(time.time() * 1000)
+                rl_hit_p = is_rate_limit_error(c_out.error)
                 for (c, slot, _, cl), st in zip(pend_targets, c_out.statuses):
+                    if is_rate_limit_error(st.error or c_out.error):
+                        rl_hit_p = True
+                        self._rl_cancel_backoff_until_ms[(c, slot)] = max(
+                            self._rl_cancel_backoff_until_ms.get((c, slot), 0),
+                            ack_p_ms + 10_500,
+                        )
                     if st.ok:
                         cur = self.pending_slots.get(c, {}).get(slot)
                         if cur is not None and cur[0] == cl:
                             self.pending_slots[c].pop(slot, None)
+                        self._rl_cancel_backoff_until_ms.pop((c, slot), None)
+                if rl_hit_p:
+                    self._trip_rate_limit_guard(only_coin or "cancel_cloid", ack_p_ms)
 
     async def _emergency_flatten_coin_live(self, coin: str, reason: str, now_ms: int) -> None:
         assert self.exec_client is not None
@@ -968,6 +1071,15 @@ class Hip3MmRuntime:
         finally:
             self._exec_in_flight -= 1
             self._exec_epoch += 1
+
+        if is_rate_limit_error(out.error) or any(
+            st.status == "error" and is_rate_limit_error(st.error) for st in out.statuses
+        ):
+            ack_now_ms = int(time.time() * 1000)
+            self._last_flatten_attempt_ms[coin] = max(
+                self._last_flatten_attempt_ms.get(coin, 0), ack_now_ms + 9_500
+            )
+            self._trip_rate_limit_guard(coin, ack_now_ms)
 
         if out.ok and out.statuses:
             st = out.statuses[0]
@@ -1024,8 +1136,11 @@ class Hip3MmRuntime:
                 min_refresh_ms=self.plan.policy.min_refresh_ms,
                 size_reprice_threshold=thr,
                 last_attempt_ms=self.last_slot_attempt_ms.get((coin, slot)),
+                open_chase_refresh_ms=self.plan.policy.open_chase_refresh_ms,
             )
             if should_cancel and rest is not None:
+                if now_ms < self._rl_cancel_backoff_until_ms.get((coin, slot), 0):
+                    continue
                 cancels.append((slot, rest.oid))
             if should_place and des is not None and slot not in self.pending_slots.get(coin, {}):
                 places.append(des)
@@ -1048,15 +1163,25 @@ class Hip3MmRuntime:
         try:
             if cancels:
                 c_out = await self.exec_client.cancel_orders([(meta.asset, oid) for _, oid in cancels])
+                cancel_ack_ms = int(time.time() * 1000)
+                cancel_rl_hit = is_rate_limit_error(c_out.error)
                 lot_step = Decimal(10) ** (-meta.sz_decimals)
                 for (slot, oid), st in zip(cancels, c_out.statuses):
+                    if is_rate_limit_error(st.error or c_out.error):
+                        cancel_rl_hit = True
+                        self._rl_cancel_backoff_until_ms[(coin, slot)] = max(
+                            self._rl_cancel_backoff_until_ms.get((coin, slot), 0),
+                            cancel_ack_ms + 10_500,
+                        )
                     cur = self.resting_orders[coin].get(slot)
                     if cur is None or cur.oid != oid:
                         continue
                     if st.ok:
                         self.resting_orders[coin].pop(slot, None)
+                        self._rl_cancel_backoff_until_ms.pop((coin, slot), None)
                     elif st.error and ("already" in st.error.lower() or "never" in st.error.lower()):
                         self.resting_orders[coin].pop(slot, None)
+                        self._rl_cancel_backoff_until_ms.pop((coin, slot), None)
                         if oid not in self._terminated_oids:
                             orig_sz = self._oid_meta[oid][1] if oid in self._oid_meta else cur.sz
                             seen_sz = self._seen_fill_sz_by_oid.get(oid, Decimal("0"))
@@ -1070,14 +1195,13 @@ class Hip3MmRuntime:
                                     cur.cloid.lower(),
                                 )
                                 self._reserve_epoch += 1
+                if cancel_rl_hit:
+                    self._trip_rate_limit_guard(coin, cancel_ack_ms)
 
                 # Always revalidate after cancel wait: cross-coin headroom, fills, or risk may have shifted.
                 now_ms = int(time.time() * 1000)
                 fresh_plan = self._build_coin_plan(coin, now_ms)
-                if fresh_plan.new_xyz_freeze_until_ms is not None:
-                    self.xyz_freeze_until_ms[coin] = fresh_plan.new_xyz_freeze_until_ms
-                else:
-                    self.xyz_freeze_until_ms.pop(coin, None)
+                self._update_plan_freezes(coin, fresh_plan)
                 if fresh_plan.emergency_flatten_reason is not None:
                     await self._emergency_flatten_coin_live(coin, fresh_plan.emergency_flatten_reason, now_ms)
                     return
@@ -1120,13 +1244,20 @@ class Hip3MmRuntime:
                     c_out = await self.exec_client.cancel_by_cloid(
                         [(meta.asset, cl) for cl in cloids]
                     )
+                    cl_rl_hit = is_rate_limit_error(c_out.error)
                     for des, cl, st in zip(places_ready, cloids, c_out.statuses):
+                        if is_rate_limit_error(st.error):
+                            cl_rl_hit = True
                         if st.ok:
                             cur = self.pending_slots[coin].get(des.slot)
                             if cur is not None and cur[0] == cl:
                                 self.pending_slots[coin].pop(des.slot, None)
+                    if cl_rl_hit:
+                        self._trip_rate_limit_guard(coin, int(time.time() * 1000))
                 return
 
+            ack_now_ms = int(time.time() * 1000)
+            rl_hit = is_rate_limit_error(o_out.error)
             for des, cloid, st in zip(places_ready, cloids, o_out.statuses):
                 cur_p = self.pending_slots[coin].get(des.slot)
                 if cur_p is not None and cur_p[0] == cloid:
@@ -1148,12 +1279,20 @@ class Hip3MmRuntime:
                             px=des.px,
                             sz=des.sz,
                             reduce_only=des.reduce_only,
-                            placed_ms=now_ms,
+                            placed_ms=ack_now_ms,
                         )
                 elif st.status == "error" and st.error:
+                    if is_rate_limit_error(st.error or o_out.error):
+                        rl_hit = True
+                        self.last_slot_attempt_ms[(coin, des.slot)] = max(
+                            self.last_slot_attempt_ms.get((coin, des.slot), 0),
+                            ack_now_ms + 10_500,
+                        )
                     err_l = st.error.lower()
                     if "alo" not in err_l and "post only" not in err_l:
                         self._log(f"[order_err] {coin} {des.slot}: {st.error}")
+            if rl_hit:
+                self._trip_rate_limit_guard(coin, ack_now_ms)
         finally:
             self._exec_in_flight -= 1
             self._exec_epoch += 1
@@ -1239,6 +1378,7 @@ class Hip3MmRuntime:
                 min_refresh_ms=self.plan.policy.min_refresh_ms,
                 size_reprice_threshold=thr,
                 last_attempt_ms=self.last_slot_attempt_ms.get((coin, slot)),
+                open_chase_refresh_ms=self.plan.policy.open_chase_refresh_ms,
             )
             if should_cancel:
                 self.resting_orders[coin].pop(slot, None)
@@ -1350,6 +1490,8 @@ class Hip3MmRuntime:
                 mode="paper",
             )
             self.inventory[coin] = new_inv
+            if abs(inv.szi) < lot_step <= abs(new_inv.szi):
+                self._clear_unwind_attempt_if_not_rl_backed_off(coin, now_ms)
             self.ledger.upsert_position(
                 coin=coin, szi=new_inv.szi, entry_px=new_inv.entry_px, opened_ms=new_inv.opened_ms, updated_ms=now_ms
             )
@@ -1370,6 +1512,7 @@ class Hip3MmRuntime:
         lock = self.coin_locks.get(coin)
         if lock is None or lock.locked():
             return
+        rl_was_suppressed = False
         async with lock:
             bbo = self.quotes.get(coin)
             meta = self.coins_meta.get(coin)
@@ -1378,17 +1521,21 @@ class Hip3MmRuntime:
                 return
 
             now_ms = int(time.time() * 1000)
+            rl_was_suppressed = self._rl_suppress_opens
             plan_res = self._build_coin_plan(coin, now_ms)
-
-            if plan_res.new_xyz_freeze_until_ms is not None:
-                self.xyz_freeze_until_ms[coin] = plan_res.new_xyz_freeze_until_ms
-            else:
-                self.xyz_freeze_until_ms.pop(coin, None)
+            self._update_plan_freezes(coin, plan_res)
 
             if self.execute_live:
                 await self._sync_coin_live(coin, plan_res, now_ms)
             else:
                 self._sync_coin_paper(coin, plan_res, bbo, now_ms)
+        if (
+            self.execute_live
+            and not rl_was_suppressed
+            and self._rl_suppress_opens
+            and any(not ro.reduce_only for ro in self.resting_orders.get(coin, {}).values())
+        ):
+            self._schedule_coin_update(coin)
 
     def _process_live_fill(self, f: dict[str, Any]) -> list[str]:
         """Record a live HL fill (deduped) and update authoritative inventory; returns affected coins."""
@@ -1473,6 +1620,8 @@ class Hip3MmRuntime:
                 start_pos_override=start_pos,
             )
             self.inventory[coin] = new_inv
+            if abs(prev_inv.szi) < lot_step <= abs(new_inv.szi):
+                self._clear_unwind_attempt_if_not_rl_backed_off(coin, int(time.time() * 1000))
             self.ledger.upsert_position(
                 coin=coin,
                 szi=new_inv.szi,
@@ -1774,7 +1923,10 @@ class Hip3MmRuntime:
                             c_out = await self.exec_client.cancel_orders(
                                 [(asset, oid) for asset, oid, _ in orphan_entries]
                             )
+                            orphan_rl_hit = is_rate_limit_error(c_out.error)
                             for (_, _, cl), st in zip(orphan_entries, c_out.statuses):
+                                if is_rate_limit_error(st.error):
+                                    orphan_rl_hit = True
                                 if cl and (
                                     st.ok
                                     or (
@@ -1783,6 +1935,8 @@ class Hip3MmRuntime:
                                     )
                                 ):
                                     still_open_cloids.discard(cl)
+                            if orphan_rl_hit:
+                                self._trip_rate_limit_guard("orphan_cancel", int(time.time() * 1000))
                             self.ledger.emit_event(
                                 "orphan_cancels",
                                 {"count": len(orphan_entries), "statuses": list(c_out.raw_statuses)},
@@ -1841,6 +1995,8 @@ class Hip3MmRuntime:
                                         unrealized_pnl=ex_inv.unrealized_pnl,
                                     )
                                     self.inventory[coin] = synced_inv
+                                    if abs(loc_inv.szi) < lot_step <= abs(synced_inv.szi):
+                                        self._clear_unwind_attempt_if_not_rl_backed_off(coin, int(time.time() * 1000))
                                     self.ledger.upsert_position(
                                         coin=coin,
                                         szi=synced_inv.szi,
@@ -1888,13 +2044,56 @@ class Hip3MmRuntime:
                 else:
                     rec_tag = " rec=skipped_in_flight"
 
+                try:
+                    rl = await asyncio.to_thread(self.info.user_rate_limit, self.account_address)
+                    self._last_rate_limit = rl
+                    floor_hr = self.plan.policy.min_rate_limit_headroom
+                    resume_hr = floor_hr + max(100, floor_hr // 2)
+                    if (floor_hr > 0 and rl.headroom < floor_hr) or rl.headroom <= 0:
+                        if not self._rl_suppress_opens:
+                            self._rl_suppress_opens = True
+                            self._log(
+                                f"[WARN] Low HL request headroom ({rl.headroom} < {max(1, floor_hr)}); "
+                                "suppressing ro=False opens"
+                            )
+                            self.ledger.emit_event(
+                                "rate_limit_suppress_opens",
+                                {
+                                    "headroom": rl.headroom,
+                                    "used": rl.requests_used,
+                                    "cap": rl.requests_cap,
+                                },
+                            )
+                        for c in self.coins_meta:
+                            if any(
+                                not ro.reduce_only for ro in self.resting_orders.get(c, {}).values()
+                            ) or any(sl != "unwind_ro" for sl in self.pending_slots.get(c, {})):
+                                resync_coins.append(c)
+                    elif (
+                        self._rl_suppress_opens
+                        and rl.headroom >= resume_hr
+                        and int(time.time() * 1000) >= self._rl_reactive_until_ms
+                    ):
+                        self._rl_suppress_opens = False
+                        self._log(
+                            f"[INFO] HL request headroom recovered ({rl.headroom} >= {resume_hr}); "
+                            "resuming ro=False opens"
+                        )
+                        self.ledger.emit_event(
+                            "rate_limit_resume_opens", {"headroom": rl.headroom}
+                        )
+                        resync_coins.extend(self.coins_meta.keys())
+                except Exception as exc:
+                    self._log(f"[rl_refresh_warn] {type(exc).__name__}: {exc}")
+
                 daily = self.ledger.get_or_init_daily(utc_day)
                 total_halted_now, _ = self.ledger.is_total_halted()
                 pong_cnt = self.exec_client.pong_count if self.exec_client else 0
+                rl_str = str(self._last_rate_limit.headroom) if self._last_rate_limit is not None else "na"
                 self._log(
                     f"[heartbeat] bbo={self.md_bbo_count} eq=${total_eq:.2f} gross=${self._portfolio_gross_usd():.1f} "
                     f"mk_vol=${daily.maker_vol_usd:.0f} pnl=${daily.realized_pnl_usd:+.4f} "
-                    f"pongs={pong_cnt} halted={daily.halted or total_halted_now}{rec_tag}"
+                    f"pongs={pong_cnt} rl_rem={rl_str} halted={daily.halted or total_halted_now}{rec_tag}"
                 )
                 for c in sorted(set(resync_coins)):
                     await self._on_coin_update(c)
@@ -1951,6 +2150,67 @@ class Hip3MmRuntime:
         with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self.stop_event.wait(), timeout=max(0.05, float(secs)))
 
+    def _spawn_quiet_bbo_refresh(
+        self,
+        coin: str,
+        sym: str,
+        orig_local_ms: int,
+        prev_bbo: tuple[Decimal, Decimal],
+        stale_ms: int,
+    ) -> None:
+        """Refresh an idle subscribed coin's BBO via zero-quota REST l2Book without stalling _expiry_loop."""
+        if sym in self._rest_bbo_refresh_inflight:
+            return
+        self._rest_bbo_refresh_inflight.add(sym)
+
+        async def _worker() -> None:
+            try:
+                refreshed = await asyncio.to_thread(
+                    self._fetch_l2_quote, sym, require_exchange_time=True
+                )
+                if self._reconnect_sync_needed or sym in self._md_blocked_coins:
+                    return
+                now_apply_ms = int(time.time() * 1000)
+                max_rest_l1_age_ms = min(15_000, max(1_000, stale_ms // 2))
+                if refreshed.l1_ms <= 0 or (now_apply_ms - refreshed.l1_ms) > max_rest_l1_age_ms:
+                    return
+                cur = self.quotes.get(sym)
+                if cur is not None and (cur.local_ms != orig_local_ms or refreshed.l1_ms < cur.l1_ms):
+                    return
+                eff_local_ms = min(refreshed.local_ms, refreshed.l1_ms)
+                refreshed = BboQuote(
+                    coin=refreshed.coin,
+                    l1_ms=refreshed.l1_ms,
+                    local_ms=eff_local_ms,
+                    bid_px=refreshed.bid_px,
+                    bid_sz=refreshed.bid_sz,
+                    ask_px=refreshed.ask_px,
+                    ask_sz=refreshed.ask_sz,
+                )
+                self.quotes[sym] = refreshed
+                if sym in self.io_mid_hist:
+                    dq = self.io_mid_hist[sym]
+                    dq.append((refreshed.local_ms, refreshed.mid_px))
+                    cutoff = refreshed.local_ms - 310_000
+                    while dq and dq[0][0] < cutoff:
+                        dq.popleft()
+                if sym in self.xyz_mid_hist:
+                    xdq = self.xyz_mid_hist[sym]
+                    xdq.append((refreshed.local_ms, refreshed.mid_px))
+                    xcut = refreshed.local_ms - 30_000
+                    while xdq and xdq[0][0] < xcut:
+                        xdq.popleft()
+                if (refreshed.bid_px, refreshed.ask_px) != prev_bbo:
+                    self._schedule_coin_update(coin)
+            except Exception:
+                pass
+            finally:
+                self._rest_bbo_refresh_inflight.discard(sym)
+
+        task = asyncio.create_task(_worker())
+        self.in_flight_tasks.add(task)
+        task.add_done_callback(self._on_task_done)
+
     async def _expiry_loop(self) -> None:
         stale_ms = int(self.plan.runtime.quote_stale_secs * Decimal("1000"))
         while not self.stop_event.is_set():
@@ -1978,7 +2238,40 @@ class Hip3MmRuntime:
                 inv = inv_c
                 eff_szi = inv.szi + self._pending_fill_delta_szi(coin)
                 has_pos = abs(eff_szi) >= Decimal(10) ** (-meta.sz_decimals)
+                if (
+                    (has_orders or has_pos)
+                    and stale_ms >= 25_000
+                    and self.md_bbo_count > 0
+                    and not self._reconnect_sync_needed
+                ):
+                    refresh_age_ms = int(stale_ms * 0.7)
+                    for sym in (coin, meta.xyz_twin):
+                        if not sym or sym in self._md_blocked_coins:
+                            continue
+                        q_sym = self.quotes.get(sym)
+                        if q_sym is None:
+                            continue
+                        sym_age = now_ms - q_sym.local_ms
+                        if (
+                            refresh_age_ms <= sym_age <= stale_ms
+                            and (now_ms - self._last_rest_bbo_refresh_ms.get(sym, 0)) >= 15_000
+                        ):
+                            self._last_rest_bbo_refresh_ms[sym] = now_ms
+                            self._spawn_quiet_bbo_refresh(
+                                coin, sym, q_sym.local_ms, (q_sym.bid_px, q_sym.ask_px), stale_ms
+                            )
                 quote_stale = (now_ms - q.local_ms) > stale_ms
+                xyz_stale = bool(meta.xyz_twin) and (
+                    (q_xyz := self.quotes.get(meta.xyz_twin)) is None
+                    or (now_ms - q_xyz.local_ms) > stale_ms
+                )
+                freeze_expired = (
+                    (coin in self.vol_freeze_until_ms and now_ms >= self.vol_freeze_until_ms[coin])
+                    or (coin in self.xyz_freeze_until_ms and now_ms >= self.xyz_freeze_until_ms[coin])
+                )
+                has_open_orders = any(
+                    not ro.reduce_only for ro in self.resting_orders.get(coin, {}).values()
+                )
                 slow_bleed_due = (
                     has_pos
                     and inv.opened_ms is not None
@@ -2006,18 +2299,30 @@ class Hip3MmRuntime:
                     )
                 )
                 if (
-                    has_orders
-                    and (quote_stale or phase != "active" or gm_stale or not meta.growth_mode_enabled or is_halted)
-                ) or (
-                    has_pos
-                    and (
-                        phase == "blackout"
-                        or gm_stale
-                        or not meta.growth_mode_enabled
-                        or slow_bleed_due
-                        or is_halted
-                        or unwind_step_due
-                        or decay_step_due
+                    freeze_expired
+                    or (has_open_orders and self._rl_suppress_opens)
+                    or (
+                        has_orders
+                        and (
+                            quote_stale
+                            or xyz_stale
+                            or phase != "active"
+                            or gm_stale
+                            or not meta.growth_mode_enabled
+                            or is_halted
+                        )
+                    )
+                    or (
+                        has_pos
+                        and (
+                            phase == "blackout"
+                            or gm_stale
+                            or not meta.growth_mode_enabled
+                            or slow_bleed_due
+                            or is_halted
+                            or unwind_step_due
+                            or decay_step_due
+                        )
                     )
                 ):
                     self._schedule_coin_update(coin)
@@ -2208,7 +2513,7 @@ class Hip3MmRuntime:
         assert self.exec_client is not None
         verified = False
         for attempt in range(2):
-            await self._cancel_all_live_mm_orders()
+            await self._cancel_all_live_mm_orders(honor_rl_backoff=False)
             try:
                 _, _, _, open_orders = await asyncio.to_thread(self.fetch_exchange_snapshot)
             except Exception as exc:

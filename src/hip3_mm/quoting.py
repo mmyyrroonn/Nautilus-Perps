@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, time as dt_time, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
-from typing import Sequence
+from typing import Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from .config import BlackoutWindow, CoinQuoteConfig, Hip3MmPolicy
@@ -79,6 +79,7 @@ class QuoteActionPlan:
     emergency_flatten_reason: str | None
     session_phase: str
     new_xyz_freeze_until_ms: int | None = None
+    new_vol_freeze_until_ms: int | None = None
 
 
 def rolling_range_bps(
@@ -203,6 +204,8 @@ def compute_grid_open_quotes(
     xyz_mid_px: Decimal | None = None,
     use_xyz_fair_anchor: bool = False,
     inventory_skew_mult: Decimal = Decimal("0"),
+    existing_orders: Mapping[str, RestingOrder] | None = None,
+    open_reprice_deadband_ratio: Decimal = Decimal("0"),
 ) -> dict[str, DesiredQuote]:
     """Compute sticky coarse-grid ro=False open quotes with linear inventory size throttling."""
     if bbo.bid_px <= 0 or bbo.ask_px <= bbo.bid_px:
@@ -303,6 +306,27 @@ def compute_grid_open_quotes(
             bid_px = Decimal("0")
 
         if bid_px > 0 and bid_px < bbo.ask_px and bid_px <= bbo.bid_px - behind * bid_tick:
+            if open_reprice_deadband_ratio > 0 and existing_orders:
+                eb = existing_orders.get("bid_open")
+                if (
+                    eb is not None
+                    and eb.is_buy
+                    and (not eb.reduce_only)
+                    and eb.px > 0
+                    and Decimal(format_hl_px(eb.px, coin_meta.sz_decimals, round_up=False)) == eb.px
+                    and eb.px < bbo.ask_px
+                    and eb.px <= bbo.bid_px - behind * bid_tick
+                    and eb.px
+                    <= bid_anchor
+                    * (
+                        Decimal("1")
+                        - coin_cfg.min_half_spread_bps
+                        * (Decimal("1") - open_reprice_deadband_ratio)
+                        / Decimal("10000")
+                    )
+                    and abs(bid_px - eb.px) <= step
+                ):
+                    bid_px = eb.px
             try:
                 sz_str = format_hl_sz(bid_ntl / bid_px, coin_meta.sz_decimals)
                 sz = Decimal(sz_str)
@@ -322,6 +346,27 @@ def compute_grid_open_quotes(
             ask_px = Decimal("0")
 
         if ask_px > 0 and ask_px > bbo.bid_px and ask_px >= bbo.ask_px + behind * ask_tick:
+            if open_reprice_deadband_ratio > 0 and existing_orders:
+                ea = existing_orders.get("ask_open")
+                if (
+                    ea is not None
+                    and (not ea.is_buy)
+                    and (not ea.reduce_only)
+                    and ea.px > 0
+                    and Decimal(format_hl_px(ea.px, coin_meta.sz_decimals, round_up=True)) == ea.px
+                    and ea.px > bbo.bid_px
+                    and ea.px >= bbo.ask_px + behind * ask_tick
+                    and ea.px
+                    >= ask_anchor
+                    * (
+                        Decimal("1")
+                        + coin_cfg.min_half_spread_bps
+                        * (Decimal("1") - open_reprice_deadband_ratio)
+                        / Decimal("10000")
+                    )
+                    and abs(ask_px - ea.px) <= step
+                ):
+                    ask_px = ea.px
             try:
                 sz_str = format_hl_sz(ask_ntl / ask_px, coin_meta.sz_decimals)
                 sz = Decimal(sz_str)
@@ -567,15 +612,15 @@ def needs_order_replace(
     min_refresh_ms: int,
     size_reprice_threshold: Decimal,
     last_attempt_ms: int | None = None,
+    open_chase_refresh_ms: int = 0,
 ) -> tuple[bool, bool]:
     """Return (should_place, should_cancel) honoring stickiness and refresh cooldown."""
     if desired is None:
         return False, resting is not None
 
     if resting is None:
-        if desired.slot != "unwind_ro" and last_attempt_ms is not None:
-            if (now_ms - last_attempt_ms) < min_refresh_ms:
-                return False, False
+        if last_attempt_ms is not None and (now_ms - last_attempt_ms) < min_refresh_ms:
+            return False, False
         return True, False
 
     sz_diff_ratio = (
@@ -592,7 +637,18 @@ def needs_order_replace(
     if not changed:
         return False, False
 
-    if (now_ms - resting.placed_ms) < min_refresh_ms:
+    is_adverse_or_unwind = (
+        desired.slot == "unwind_ro"
+        or desired.is_buy != resting.is_buy
+        or desired.reduce_only != resting.reduce_only
+        or desired.sz < resting.sz
+        or (desired.is_buy and desired.px < resting.px)
+        or ((not desired.is_buy) and desired.px > resting.px)
+    )
+    eff_refresh_ms = (
+        min_refresh_ms if is_adverse_or_unwind else max(min_refresh_ms, open_chase_refresh_ms)
+    )
+    if (now_ms - resting.placed_ms) < eff_refresh_ms:
         return False, False
     return True, True
 
@@ -623,6 +679,8 @@ def evaluate_coin_quotes(
     now_ms: int,
     now_utc: datetime,
     halted: bool,
+    vol_freeze_until_ms: int | None = None,
+    rate_limit_low: bool = False,
 ) -> QuoteActionPlan:
     """Evaluate all session, toxicity, volatility, stop-loss, and quoting rules for one coin."""
     session_phase = evaluate_session_phase(now_utc, coin_cfg, blackout_windows, policy.wind_down_mins)
@@ -650,6 +708,16 @@ def evaluate_coin_quotes(
         else eff_inv.unrealized_pnl
     )
     io_rng_5m = rolling_range_bps(io_mid_hist, now_ms, 300_000, bbo.mid_px)
+    io_rng_1m = rolling_range_bps(io_mid_hist, now_ms, 60_000, bbo.mid_px)
+    vol_5m_hit = io_rng_5m is not None and io_rng_5m >= policy.vol_emergency_5m_bps
+    vol_1m_hit = io_rng_1m is not None and io_rng_1m >= policy.vol_pause_1m_bps
+    if (vol_5m_hit or vol_1m_hit) and policy.vol_pause_cooldown_secs > 0:
+        cand_vol_freeze = now_ms + int(policy.vol_pause_cooldown_secs * Decimal("1000"))
+        updated_vol_freeze: int | None = max(vol_freeze_until_ms or 0, cand_vol_freeze)
+    elif vol_freeze_until_ms is not None and now_ms >= vol_freeze_until_ms:
+        updated_vol_freeze = None
+    else:
+        updated_vol_freeze = vol_freeze_until_ms
 
     if has_pos:
         emerg_reason: str | None = None
@@ -663,7 +731,7 @@ def evaluate_coin_quotes(
             and live_upnl <= -policy.slow_bleed_stop_usd
         ):
             emerg_reason = "slow_bleed_stop"
-        elif io_rng_5m is not None and io_rng_5m >= policy.vol_emergency_5m_bps:
+        elif vol_5m_hit:
             emerg_reason = "vol_5m_emergency"
         elif session_phase == "blackout":
             emerg_reason = "blackout_flatten"
@@ -682,6 +750,7 @@ def evaluate_coin_quotes(
                 emergency_flatten_reason=emerg_reason,
                 session_phase=session_phase,
                 new_xyz_freeze_until_ms=xyz_freeze_until_ms,
+                new_vol_freeze_until_ms=updated_vol_freeze,
             )
 
     desired: dict[str, DesiredQuote] = {}
@@ -729,20 +798,22 @@ def evaluate_coin_quotes(
         suppress_reason = "md_disconnected"
     elif ambiguous_cancel_pending:
         suppress_reason = "ambiguous_cancel_pending"
+    elif rate_limit_low:
+        suppress_reason = "rate_limit_low"
     elif session_phase != "active":
         suppress_reason = f"session_{session_phase}"
     elif coin_cooldown_until_ms is not None and now_ms < coin_cooldown_until_ms:
         suppress_reason = "coin_cooldown"
     elif policy.pause_opens_while_positioned and has_pos:
         suppress_reason = "positioned_unwind_only"
-    elif io_rng_5m is not None and io_rng_5m >= policy.vol_emergency_5m_bps:
+    elif vol_5m_hit:
         suppress_reason = "vol_5m_pause"
-    else:
-        io_rng_1m = rolling_range_bps(io_mid_hist, now_ms, 60_000, bbo.mid_px)
-        if io_rng_1m is not None and io_rng_1m >= policy.vol_pause_1m_bps:
-            suppress_reason = "vol_1m_pause"
-        elif (now_ms - bbo.local_ms) > quote_stale_ms:
-            suppress_reason = "io_stale"
+    elif vol_1m_hit:
+        suppress_reason = "vol_1m_pause"
+    elif updated_vol_freeze is not None and now_ms < updated_vol_freeze:
+        suppress_reason = "vol_pause_cooldown"
+    elif (now_ms - bbo.local_ms) > quote_stale_ms:
+        suppress_reason = "io_stale"
 
     if suppress_reason is not None:
         return QuoteActionPlan(
@@ -751,6 +822,7 @@ def evaluate_coin_quotes(
             emergency_flatten_reason=None,
             session_phase=session_phase,
             new_xyz_freeze_until_ms=xyz_freeze_until_ms,
+            new_vol_freeze_until_ms=updated_vol_freeze,
         )
 
     block_bid, block_ask, xyz_reason, new_freeze = evaluate_xyz_gate(
@@ -778,6 +850,8 @@ def evaluate_coin_quotes(
             xyz_mid_px=(xyz_bbo.mid_px if xyz_bbo is not None else None),
             use_xyz_fair_anchor=policy.use_xyz_fair_anchor,
             inventory_skew_mult=policy.inventory_skew_mult,
+            existing_orders=existing_orders,
+            open_reprice_deadband_ratio=policy.open_reprice_deadband_ratio,
         )
         desired.update(open_quotes)
 
@@ -787,4 +861,5 @@ def evaluate_coin_quotes(
         emergency_flatten_reason=None,
         session_phase=session_phase,
         new_xyz_freeze_until_ms=new_freeze,
+        new_vol_freeze_until_ms=updated_vol_freeze,
     )
