@@ -520,6 +520,7 @@ def compute_alo_exit_quote(
         if (now_ms - oldest_opened_ms) >= decay_ms
         else plan.policy.alo_exit_edge_bps
     )
+    safety_target_bps = target_bps - plan.policy.alo_safety_buffer_bps
     thin_exit_buy = direction == "sell_thin"
 
     if thin_exit_buy:
@@ -535,7 +536,22 @@ def compute_alo_exit_quote(
                 return None
             ceiling_px = Decimal(format_hl_px(nxt, thin_sz_dec, round_up=False))
 
-        breached_safety_cap = current_resting is not None and current_resting.px > ceiling_px
+        raw_safety_cap = min(
+            xyz_quote.bid_px * (Decimal("1") - safety_target_bps / Decimal("10000")),
+            max_passive,
+        )
+        if raw_safety_cap <= 0:
+            safety_cap_px = Decimal("0")
+        else:
+            safety_cap_px = Decimal(format_hl_px(raw_safety_cap, thin_sz_dec, round_up=False))
+            while safety_cap_px >= thin_quote.ask_px:
+                nxt = safety_cap_px - tick_size_for_px(safety_cap_px, thin_sz_dec)
+                if nxt <= 0:
+                    safety_cap_px = Decimal("0")
+                    break
+                safety_cap_px = Decimal(format_hl_px(nxt, thin_sz_dec, round_up=False))
+
+        breached_safety_cap = current_resting is not None and current_resting.px > safety_cap_px
         if (
             current_resting is not None
             and current_resting.px == thin_quote.bid_px
@@ -564,7 +580,16 @@ def compute_alo_exit_quote(
         nxt = floor_px + tick_size_for_px(floor_px, thin_sz_dec)
         floor_px = Decimal(format_hl_px(nxt, thin_sz_dec, round_up=True))
 
-    breached_safety_cap = current_resting is not None and current_resting.px < floor_px
+    raw_safety_floor = max(
+        xyz_quote.ask_px * (Decimal("1") + safety_target_bps / Decimal("10000")),
+        min_passive,
+    )
+    safety_floor_px = Decimal(format_hl_px(raw_safety_floor, thin_sz_dec, round_up=True))
+    while safety_floor_px <= thin_quote.bid_px:
+        nxt = safety_floor_px + tick_size_for_px(safety_floor_px, thin_sz_dec)
+        safety_floor_px = Decimal(format_hl_px(nxt, thin_sz_dec, round_up=True))
+
+    breached_safety_cap = current_resting is not None and current_resting.px < safety_floor_px
     if (
         current_resting is not None
         and current_resting.px == thin_quote.ask_px

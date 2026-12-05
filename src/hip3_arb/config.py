@@ -51,6 +51,7 @@ _POLICY_KEYS = {
     "alo_late_exit_edge_bps",
     "alo_decay_hold_mins",
     "alo_max_touch_lag_bps",
+    "alo_safety_buffer_bps",
     "alo_reprice_threshold_bps",
     "alo_min_reprice_ms",
     "max_oracle_divergence_bps",
@@ -159,6 +160,7 @@ class Hip3ArbPolicy:
     alo_late_exit_edge_bps: Decimal
     alo_decay_hold_mins: int
     alo_max_touch_lag_bps: Decimal
+    alo_safety_buffer_bps: Decimal
     alo_reprice_threshold_bps: Decimal
     alo_min_reprice_ms: int
     rolling_loss_window_mins: int
@@ -382,12 +384,21 @@ def load_hip3_arb_plan(config_path: Path) -> Hip3ArbPlan:
             "policy.alo_max_touch_lag_bps",
             positive=True,
         )
+        alo_safety_buffer_bps = exact_decimal(
+            pol.get("alo_safety_buffer_bps", "1.5"),
+            "policy.alo_safety_buffer_bps",
+            nonnegative=True,
+        )
+        if alo_safety_buffer_bps > Decimal("10.0"):
+            raise Hip3ArbConfigError(
+                f"policy.alo_safety_buffer_bps must be <= 10.0, got {alo_safety_buffer_bps}"
+            )
         alo_reprice_threshold_bps = exact_decimal(
-            pol.get("alo_reprice_threshold_bps", "1.5"),
+            pol.get("alo_reprice_threshold_bps", "3.0"),
             "policy.alo_reprice_threshold_bps",
             positive=True,
         )
-        alo_min_reprice_ms = pol.get("alo_min_reprice_ms", 600)
+        alo_min_reprice_ms = pol.get("alo_min_reprice_ms", 3000)
         if type(alo_min_reprice_ms) is not int or alo_min_reprice_ms < 0:
             raise Hip3ArbConfigError(
                 f"policy.alo_min_reprice_ms must be non-negative int, got {alo_min_reprice_ms!r}"
@@ -442,6 +453,7 @@ def load_hip3_arb_plan(config_path: Path) -> Hip3ArbPlan:
             alo_late_exit_edge_bps=alo_late_exit_edge_bps,
             alo_decay_hold_mins=alo_decay_hold_mins,
             alo_max_touch_lag_bps=alo_max_touch_lag_bps,
+            alo_safety_buffer_bps=alo_safety_buffer_bps,
             alo_reprice_threshold_bps=alo_reprice_threshold_bps,
             alo_min_reprice_ms=alo_min_reprice_ms,
             rolling_loss_window_mins=rolling_loss_window_mins,
