@@ -176,8 +176,9 @@ def test_limits_clamping_and_config_blacklist(tmp_path: Path):
     assert plan.policy.alo_late_exit_edge_bps == Decimal("-0.5")
     assert plan.policy.alo_decay_hold_mins == 30
     assert plan.policy.alo_max_touch_lag_bps == Decimal("8.0")
-    assert plan.policy.alo_reprice_threshold_bps == Decimal("1.5")
-    assert plan.policy.alo_min_reprice_ms == 600
+    assert plan.policy.alo_safety_buffer_bps == Decimal("1.5")
+    assert plan.policy.alo_reprice_threshold_bps == Decimal("3.0")
+    assert plan.policy.alo_min_reprice_ms == 3000
     assert plan.policy.high_edge_entry_bps == Decimal("14.0")
     assert plan.policy.high_edge_close_cost_bps == Decimal("2.5")
     assert plan.para_pairs == ("ANTH_SHARE", "NET", "IREN", "TTWO", "AVGO", "AAOI", "CRWD", "SMH")
@@ -1748,6 +1749,7 @@ def test_serial_max_unhedged_usd_and_v1_config_compat(tmp_path: Path):
                 "alo_late_exit_edge_bps",
                 "alo_decay_hold_mins",
                 "alo_max_touch_lag_bps",
+                "alo_safety_buffer_bps",
                 "alo_reprice_threshold_bps",
                 "alo_min_reprice_ms",
                 "serial_thin_entry_slippage_bps",
@@ -1768,7 +1770,18 @@ def test_serial_max_unhedged_usd_and_v1_config_compat(tmp_path: Path):
     assert v1_plan.policy.high_edge_entry_bps == Decimal("9999.0")
     assert v1_plan.policy.high_edge_close_cost_bps == v1_plan.policy.close_cost_bps
     assert v1_plan.policy.rolling_loss_window_mins == 0
+    assert v1_plan.policy.alo_safety_buffer_bps == Decimal("1.5")
+    assert v1_plan.policy.alo_reprice_threshold_bps == Decimal("3.0")
+    assert v1_plan.policy.alo_min_reprice_ms == 3000
     assert v1_plan.limits.max_rolling_loss_usd == v1_plan.limits.max_daily_loss_usd
+
+    bad_buf_cfg = tmp_path / "bad_alo_buf.toml"
+    bad_buf_cfg.write_text(
+        raw.replace('alo_safety_buffer_bps = "1.5"', 'alo_safety_buffer_bps = "12.0"'),
+        encoding="utf-8",
+    )
+    with pytest.raises(Hip3ArbConfigError, match="alo_safety_buffer_bps"):
+        load_hip3_arb_plan(bad_buf_cfg)
 
     # Tight max_unhedged_usd caps BOTH serial and non-atomic bulk entries so a single-leg fill never breaches max_unhedged_usd
     tight_cfg = _single_pair_runtime_cfg(tmp_path, "tight_unhedged")
@@ -4277,6 +4290,74 @@ def test_v22_opt2_alo_pricing_partial_fills_asymmetric_fees_and_substep(tmp_path
         assert q_early[0] == Decimal("99.985")  # 100 * (1 - 1.5bp) = 99.985 (5 sig figs below 100)
         assert q_late[0] == Decimal("100")  # min(100.005, 100.01) floored to 0.01 tick = 100
 
+        # Safety-pullback hysteresis (alo_safety_buffer_bps = 1.5bp) absorbs 1-tick xyz micro-jitter without churn
+        ro_sell_alo = RestingAloOrder(
+            pair="ANTH_SHARE",
+            thin_coin="para:ANTH",
+            thin_asset=180000,
+            direction="buy_thin",
+            is_buy=False,
+            oid=502,
+            cloid=make_alo_cloid(),
+            px=Decimal("126.66"),
+            orig_qty=Decimal("0.31"),
+            rem_qty=Decimal("0.31"),
+            placed_ms=now_ms - 1000,
+        )
+        tq_anth = BboQuote("para:ANTH", now_ms, now_ms, Decimal("126.40"), Decimal("5"), Decimal("126.66"), Decimal("0.31"))
+        # xyz_ask ticks up +0.8bp above resting target (floor=126.67, but safety_floor=126.65 <= 126.66) -> NO pullback!
+        xq_jitter = BboQuote("xyz:ANT", now_ms, now_ms, Decimal("126.60"), Decimal("5"), Decimal("126.65"), Decimal("5"))
+        q_jit = compute_alo_exit_quote(
+            direction="buy_thin",
+            thin_quote=tq_anth,
+            xyz_quote=xq_jitter,
+            thin_sz_dec=2,
+            oldest_opened_ms=now_ms - 60_000,
+            now_ms=now_ms,
+            plan=plan,
+            current_resting=ro_sell_alo,
+        )
+        assert q_jit is not None and q_jit[2] is False
+        # xyz_ask jumps +2.5bp to 126.70 (safety_floor=126.70 > 126.66) -> pulls back immediately!
+        xq_jump = BboQuote("xyz:ANT", now_ms, now_ms, Decimal("126.65"), Decimal("5"), Decimal("126.70"), Decimal("5"))
+        q_jmp = compute_alo_exit_quote(
+            direction="buy_thin",
+            thin_quote=tq_anth,
+            xyz_quote=xq_jump,
+            thin_sz_dec=2,
+            oldest_opened_ms=now_ms - 60_000,
+            now_ms=now_ms,
+            plan=plan,
+            current_resting=ro_sell_alo,
+        )
+        assert q_jmp is not None and q_jmp[2] is True and q_jmp[0] > Decimal("126.70")
+
+        # Tick-boundary regression (100.00 ask with 0.01 tick vs 99.992 resting bid with 0.001 tick): NO spurious pullback!
+        ro_tick_bd = RestingAloOrder(
+            pair="ANTH_SHARE",
+            thin_coin="para:ANTH",
+            thin_asset=180000,
+            direction="sell_thin",
+            is_buy=True,
+            oid=503,
+            cloid=make_alo_cloid(),
+            px=Decimal("99.992"),
+            orig_qty=Decimal("0.25"),
+            rem_qty=Decimal("0.25"),
+            placed_ms=now_ms - 50,
+        )
+        q_bd = compute_alo_exit_quote(
+            direction="sell_thin",
+            thin_quote=BboQuote("para:ANTH", now_ms, now_ms, Decimal("99.992"), Decimal("0.25"), Decimal("100.00"), Decimal("2")),
+            xyz_quote=BboQuote("xyz:ANT", now_ms, now_ms, Decimal("99.988"), Decimal("5"), Decimal("99.990"), Decimal("5")),
+            thin_sz_dec=2,
+            oldest_opened_ms=now_ms - 40 * 60_000,
+            now_ms=now_ms,
+            plan=plan,
+            current_resting=ro_tick_bd,
+        )
+        assert q_bd is not None and q_bd[2] is False
+
         # 2) Full Alo lifecycle: placement -> 2 partial WS fills (with dup tid ignored) -> xyz IOC hedges -> exact 3.00bp fee
         class _AloInfo(_FakeInfo):
             def __init__(self):
@@ -4914,8 +4995,8 @@ def test_v22_codex_r1_race_accounting_and_min_ntl_guards(tmp_path: Path):
             assert pm.pair not in rt4.resting_alo
             assert len(ledger4.open_positions()) == 1
 
-            # After 600ms Alo rate-limit elapses, replacement Alo 402 places at fresh <= 99.835 (99.801), NOT stale 99.96!
-            rt4.last_alo_action_ms[pm.pair] -= 1000
+            # After 3000ms Alo rate-limit elapses, replacement Alo 402 places at fresh <= 99.835 (99.801), NOT stale 99.96!
+            rt4.last_alo_action_ms[pm.pair] -= 3500
             await rt4._on_pair_update(pm)
             assert len(exec4.sent_batches) == 2
             assert exec4.sent_batches[1][0]["t"] == {"limit": {"tif": "Alo"}}
