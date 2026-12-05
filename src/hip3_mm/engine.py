@@ -14,7 +14,7 @@ import sys
 import time
 from typing import Any
 
-from .config import CoinQuoteConfig, Hip3MmPlan
+from .config import CoinQuoteConfig, Hip3MmPlan, coin_dex
 from .ledger import Hip3MmLedger, utc_day_from_ms
 from .quoting import (
     BboQuote,
@@ -128,50 +128,55 @@ def discover_coins(
     *,
     enforce_opening_gates: bool = True,
 ) -> dict[str, CoinMeta]:
-    """Resolve io:* asset indices, precision, and Growth Mode flags from HL /info."""
+    """Resolve HIP-3 asset indices, precision, and Growth Mode flags across configured DEXes."""
+    needed_dexes = sorted({coin_dex(c.coin) for c in plan.coins})
     dexs = info.perp_dexs()
-    io_idx: int | None = None
-    has_xyz = False
+    dex_idx_by_name: dict[str, int] = {}
     for idx, d in enumerate(dexs):
-        if isinstance(d, dict):
-            name = d.get("name")
-            if name == "io":
-                io_idx = idx
-            elif name == "xyz":
-                has_xyz = True
+        if isinstance(d, dict) and isinstance(d.get("name"), str):
+            dex_idx_by_name[str(d["name"])] = idx
 
-    if io_idx is None:
-        raise RuntimeError("Hyperliquid perpDexs missing 'io' deployer")
+    for d in needed_dexes:
+        if d not in dex_idx_by_name:
+            raise RuntimeError(f"Hyperliquid perpDexs missing {d!r} deployer")
 
-    io_meta, _ = info.meta_and_asset_ctxs("io")
-    io_by_name: dict[str, tuple[int, dict[str, Any]]] = {}
-    for i, u in enumerate(io_meta.get("universe", [])):
-        io_by_name[str(u["name"])] = (i, u)
+    by_dex: dict[str, dict[str, tuple[int, dict[str, Any]]]] = {}
+    for d in needed_dexes:
+        meta, _ = info.meta_and_asset_ctxs(d)
+        by_dex[d] = {str(u["name"]): (i, u) for i, u in enumerate(meta.get("universe", []))}
 
     xyz_names: set[str] = set()
     if enforce_opening_gates and any(c.xyz_twin for c in plan.coins):
-        if not has_xyz:
-            raise RuntimeError("Hyperliquid perpDexs missing 'xyz' needed for xyz_twin gating")
-        xyz_meta = info.meta("xyz")
-        xyz_names = {str(u["name"]) for u in xyz_meta.get("universe", [])}
+        if "xyz" in by_dex:
+            xyz_names = set(by_dex["xyz"].keys())
+        else:
+            if "xyz" not in dex_idx_by_name:
+                raise RuntimeError("Hyperliquid perpDexs missing 'xyz' needed for xyz_twin gating")
+            xyz_meta = info.meta("xyz")
+            xyz_names = {str(u["name"]) for u in xyz_meta.get("universe", [])}
 
     out: dict[str, CoinMeta] = {}
     for cfg in plan.coins:
-        if cfg.coin not in io_by_name:
-            raise RuntimeError(f"Configured coin not found in io meta: {cfg.coin}")
+        dex = coin_dex(cfg.coin)
+        dex_map = by_dex[dex]
+        if cfg.coin not in dex_map:
+            raise RuntimeError(f"Configured coin not found in {dex} meta: {cfg.coin}")
         if enforce_opening_gates and cfg.xyz_twin and cfg.xyz_twin not in xyz_names:
             raise RuntimeError(f"Configured xyz_twin not found in xyz meta: {cfg.xyz_twin}")
 
-        u_idx, u = io_by_name[cfg.coin]
+        u_idx, u = dex_map[cfg.coin]
+        delisted = bool(u.get("isDelisted", False))
+        if enforce_opening_gates and delisted:
+            raise RuntimeError(f"Refusing startup: {cfg.coin} is delisted")
         gm_raw = u.get("growthMode")
-        gm_enabled = str(gm_raw or "").lower() == "enabled"
+        gm_enabled = (not delisted) and str(gm_raw or "").lower() == "enabled"
         if enforce_opening_gates and plan.limits.require_growth_mode and not gm_enabled:
             raise RuntimeError(
                 f"Refusing startup: {cfg.coin} growthMode={gm_raw!r} (must be 'enabled')"
             )
         out[cfg.coin] = CoinMeta(
             coin=cfg.coin,
-            asset=100000 + io_idx * 10000 + u_idx,
+            asset=100000 + dex_idx_by_name[dex] * 10000 + u_idx,
             sz_decimals=int(u["szDecimals"]),
             only_isolated=bool(u.get("onlyIsolated", False)),
             max_leverage=int(u.get("maxLeverage", 1)),
@@ -326,6 +331,7 @@ class Hip3MmRuntime:
         self._paper_oid_seq = 1_000_000
 
         self.abstraction = ""
+        self._last_per_dex_av: dict[str, Decimal] = {}
         self.start_equity_usd: Decimal | None = None
         self.total_start_equity_usd: Decimal | None = None
         self.md_bbo_count = 0
@@ -452,10 +458,15 @@ class Hip3MmRuntime:
                 self.xyz_to_io_coins.setdefault(meta.xyz_twin, []).append(coin)
                 self.xyz_mid_hist.setdefault(meta.xyz_twin, deque())
 
+    def _active_dexes(self) -> list[str]:
+        if self.coins_meta:
+            return sorted({coin_dex(c) for c in self.coins_meta if coin_dex(c)})
+        return sorted({coin_dex(c.coin) for c in self.plan.coins if coin_dex(c.coin)}) or ["io"]
+
     def fetch_exchange_snapshot(
         self,
     ) -> tuple[str, Decimal, dict[str, CoinInventory], list[dict[str, Any]]]:
-        """Return (userAbstraction, usable_equity_usd, io_positions_by_coin, open_orders_on_tracked_coins)."""
+        """Return (userAbstraction, usable_equity_usd, positions_by_coin, open_orders_on_tracked_coins)."""
         abstraction = self.info.user_abstraction(self.account_address)
         spot_usdc = Decimal("0")
         if abstraction == "unifiedAccount":
@@ -464,52 +475,68 @@ class Hip3MmRuntime:
                 if b.get("coin") == "USDC":
                     spot_usdc = Decimal(str(b.get("total", "0")))
 
+        active_dexes = self._active_dexes()
+        multi_dex = len(active_dexes) > 1
         tracked = set(self.coins_meta.keys())
-        # Read open orders BEFORE clearinghouse_state so a resting fill cannot vanish between calls.
-        open_orders = [
-            oo
-            for oo in self.info.frontend_open_orders(self.account_address, dex="io")
-            if (not tracked or str(oo.get("coin", "")) in tracked)
-        ]
 
-        st = self.info.clearinghouse_state(self.account_address, dex="io")
-        io_av = Decimal(str((st.get("marginSummary") or {}).get("accountValue", "0")))
+        # Read ALL open orders across active DEXes BEFORE clearinghouse_state so a resting fill cannot vanish.
+        open_orders: list[dict[str, Any]] = []
+        for dex in active_dexes:
+            for oo in self.info.frontend_open_orders(self.account_address, dex=dex):
+                coin = str(oo.get("coin", ""))
+                if multi_dex and coin_dex(coin) != dex:
+                    continue
+                if not tracked or coin in tracked:
+                    open_orders.append(oo)
 
+        non_unified_av = Decimal("0")
+        per_dex_av: dict[str, Decimal] = {}
         positions: dict[str, CoinInventory] = {}
         now_ms = int(time.time() * 1000)
-        for ap in st.get("assetPositions", []):
-            p = ap.get("position") or {}
-            coin = str(p.get("coin", ""))
-            if tracked and coin not in tracked:
-                continue
-            szi = Decimal(str(p.get("szi", "0")))
-            if szi != 0:
-                ep = Decimal(str(p.get("entryPx") or "0"))
-                upnl = Decimal(str(p.get("unrealizedPnl") or "0"))
-                prev = self.inventory.get(coin)
-                opened_ms = (
-                    prev.opened_ms
-                    if (prev is not None and prev.opened_ms is not None and (prev.szi > 0) == (szi > 0))
-                    else now_ms
-                )
-                positions[coin] = CoinInventory(
-                    szi=szi,
-                    entry_px=ep,
-                    opened_ms=opened_ms,
-                    unrealized_pnl=upnl,
-                )
+        for dex in active_dexes:
+            st = self.info.clearinghouse_state(self.account_address, dex=dex)
+            dex_av = Decimal(str((st.get("marginSummary") or {}).get("accountValue", "0")))
+            per_dex_av[dex] = dex_av
+            non_unified_av += dex_av
+            for ap in st.get("assetPositions", []):
+                p = ap.get("position") or {}
+                coin = str(p.get("coin", ""))
+                if multi_dex and coin_dex(coin) != dex:
+                    continue
+                if tracked and coin not in tracked:
+                    continue
+                szi = Decimal(str(p.get("szi", "0")))
+                if szi != 0:
+                    ep = Decimal(str(p.get("entryPx") or "0"))
+                    upnl = Decimal(str(p.get("unrealizedPnl") or "0"))
+                    prev = self.inventory.get(coin)
+                    opened_ms = (
+                        prev.opened_ms
+                        if (prev is not None and prev.opened_ms is not None and (prev.szi > 0) == (szi > 0))
+                        else now_ms
+                    )
+                    positions[coin] = CoinInventory(
+                        szi=szi,
+                        entry_px=ep,
+                        opened_ms=opened_ms,
+                        unrealized_pnl=upnl,
+                    )
 
-        # In unifiedAccount, spot USDC already includes cross + isolated unrealizedPnL (never add io_av).
-        usable_equity = spot_usdc if abstraction == "unifiedAccount" else io_av
+        self._last_per_dex_av = per_dex_av
+        # In unifiedAccount, spot USDC already includes cross + isolated unrealizedPnL across all DEXes.
+        usable_equity = spot_usdc if abstraction == "unifiedAccount" else non_unified_av
         return abstraction, usable_equity, positions, open_orders
 
     def _refresh_growth_modes(self) -> list[str]:
-        """Refresh io universe Growth Mode status; returns coins that lost Growth Mode."""
-        meta, _ = self.info.meta_and_asset_ctxs("io")
-        gm_by_coin = {
-            str(u["name"]): (str(u.get("growthMode", "")).lower() == "enabled")
-            for u in meta.get("universe", [])
-        }
+        """Refresh Growth Mode status across active DEXes; returns coins that lost Growth Mode."""
+        gm_by_coin: dict[str, bool] = {}
+        for dex in self._active_dexes():
+            meta, _ = self.info.meta_and_asset_ctxs(dex)
+            for u in meta.get("universe", []):
+                delisted = bool(u.get("isDelisted", False))
+                gm_by_coin[str(u["name"])] = (not delisted) and (
+                    str(u.get("growthMode", "")).lower() == "enabled"
+                )
         now_ms = int(time.time() * 1000)
         self._last_growth_mode_ok_ms = now_ms
         lost: list[str] = []
@@ -648,6 +675,19 @@ class Hip3MmRuntime:
             raise RuntimeError(
                 f"Refusing live start: usable equity ${usable_eq:.2f} < min_start_equity_usd ${self.plan.limits.min_start_equity_usd}"
             )
+
+        active_dexes = self._active_dexes()
+        if abstraction != "unifiedAccount" and len(active_dexes) > 1:
+            unfunded = [
+                f"{d}=${self._last_per_dex_av.get(d, Decimal('0')):.2f}"
+                for d in active_dexes
+                if self._last_per_dex_av.get(d, Decimal("0")) < self.plan.limits.min_order_notional_usd
+            ]
+            if unfunded:
+                raise RuntimeError(
+                    f"Refusing multi-DEX live start without unifiedAccount: unfunded DEX collateral "
+                    f"{unfunded} (enable unifiedAccount or fund each configured DEX)"
+                )
 
         self.start_equity_usd = self.ledger.ensure_daily_start_equity(today, usable_eq)
         eq_delta = usable_eq - self.start_equity_usd
@@ -1913,6 +1953,21 @@ class Hip3MmRuntime:
                     and self.plan.policy.unwind_breakeven_hold_secs > 0
                     and (now_ms - inv.opened_ms) >= self.plan.policy.unwind_profit_hold_secs * 1000
                 )
+                rest_unwind = self.resting_orders.get(coin, {}).get("unwind_ro")
+                decay_step_due = (
+                    has_pos
+                    and self.plan.policy.unwind_start_spread_ratio > 0
+                    and self.plan.policy.unwind_decay_secs > 0
+                    and (
+                        rest_unwind is None
+                        or (
+                            inv.opened_ms is not None
+                            and (now_ms - inv.opened_ms)
+                            <= (self.plan.policy.unwind_decay_secs + 30) * 1000
+                            and (now_ms - rest_unwind.placed_ms) >= 15_000
+                        )
+                    )
+                )
                 if (
                     has_orders
                     and (quote_stale or phase != "active" or gm_stale or not meta.growth_mode_enabled or is_halted)
@@ -1925,6 +1980,7 @@ class Hip3MmRuntime:
                         or slow_bleed_due
                         or is_halted
                         or unwind_step_due
+                        or decay_step_due
                     )
                 ):
                     self._schedule_coin_update(coin)

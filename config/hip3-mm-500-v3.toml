@@ -1,0 +1,197 @@
+# Multi-DEX (io + xyz) Growth Mode Wide-Spread Micro-Clip Market Making V3 — $450-$500 Live
+# Scheme B: 10 verified Growth Mode (0.30bp) second-tier markets, $40-$45 micro-clips,
+# A-S inventory skew + smooth step-quantized decaying unwind (no 150s cliff), wide 5m vol cap,
+# and strict $8 daily / $10 cumulative loss breakers.
+schema_version = 1
+mode = "live"
+environment = "mainnet"
+state_path = "reports/hip3_mm/live_500_v3.sqlite3"
+log_dir = "reports/hip3_mm"
+
+[[coins]]
+coin = "xyz:KIOXIA"
+xyz_twin = ""
+base_order_notional_usd = "45"
+max_coin_notional_usd = "80"
+inventory_size_slope = "1.0"
+grid_step_bps = "6.0"
+min_grid_ticks = 2
+min_half_spread_bps = "12.0"
+ro_false_behind_bbo_ticks = 2
+disable_during_us_rth = false
+
+[[coins]]
+coin = "xyz:BABA"
+xyz_twin = ""
+base_order_notional_usd = "45"
+max_coin_notional_usd = "80"
+inventory_size_slope = "1.0"
+grid_step_bps = "5.5"
+min_grid_ticks = 2
+min_half_spread_bps = "11.0"
+ro_false_behind_bbo_ticks = 2
+disable_during_us_rth = false
+
+[[coins]]
+coin = "xyz:NET"
+xyz_twin = ""
+base_order_notional_usd = "40"
+max_coin_notional_usd = "75"
+inventory_size_slope = "1.0"
+grid_step_bps = "6.5"
+min_grid_ticks = 2
+min_half_spread_bps = "13.0"
+ro_false_behind_bbo_ticks = 2
+disable_during_us_rth = false
+
+[[coins]]
+coin = "xyz:MINIMAX"
+xyz_twin = ""
+base_order_notional_usd = "40"
+max_coin_notional_usd = "75"
+inventory_size_slope = "1.0"
+grid_step_bps = "6.5"
+min_grid_ticks = 2
+min_half_spread_bps = "13.0"
+ro_false_behind_bbo_ticks = 2
+disable_during_us_rth = false
+
+[[coins]]
+coin = "xyz:MRNA"
+xyz_twin = ""
+base_order_notional_usd = "40"
+max_coin_notional_usd = "75"
+inventory_size_slope = "1.0"
+grid_step_bps = "5.5"
+min_grid_ticks = 2
+min_half_spread_bps = "11.0"
+ro_false_behind_bbo_ticks = 2
+disable_during_us_rth = true
+
+[[coins]]
+coin = "xyz:CRCL"
+xyz_twin = ""
+base_order_notional_usd = "45"
+max_coin_notional_usd = "80"
+inventory_size_slope = "1.0"
+grid_step_bps = "5.0"
+min_grid_ticks = 2
+min_half_spread_bps = "10.0"
+ro_false_behind_bbo_ticks = 2
+disable_during_us_rth = false
+
+[[coins]]
+coin = "io:ANTH"
+xyz_twin = ""
+base_order_notional_usd = "45"
+max_coin_notional_usd = "80"
+inventory_size_slope = "1.0"
+grid_step_bps = "4.0"
+min_grid_ticks = 2
+min_half_spread_bps = "8.0"
+ro_false_behind_bbo_ticks = 2
+disable_during_us_rth = false
+
+[[coins]]
+coin = "io:OAI"
+xyz_twin = ""
+base_order_notional_usd = "40"
+max_coin_notional_usd = "75"
+inventory_size_slope = "1.0"
+grid_step_bps = "7.5"
+min_grid_ticks = 2
+min_half_spread_bps = "15.0"
+ro_false_behind_bbo_ticks = 2
+disable_during_us_rth = false
+
+[[coins]]
+coin = "io:DRAM"
+xyz_twin = "xyz:DRAM"
+base_order_notional_usd = "40"
+max_coin_notional_usd = "75"
+inventory_size_slope = "1.0"
+grid_step_bps = "5.0"
+min_grid_ticks = 2
+min_half_spread_bps = "10.0"
+ro_false_behind_bbo_ticks = 2
+disable_during_us_rth = false
+
+[[coins]]
+coin = "io:NBIS"
+xyz_twin = "xyz:NBIS"
+base_order_notional_usd = "40"
+max_coin_notional_usd = "75"
+inventory_size_slope = "1.0"
+grid_step_bps = "5.0"
+min_grid_ticks = 2
+min_half_spread_bps = "10.0"
+ro_false_behind_bbo_ticks = 2
+disable_during_us_rth = true
+
+[[blackout_windows]]
+name = "us_macro_0830"
+start_et = "08:25"
+end_et = "08:45"
+weekdays = [0, 1, 2, 3, 4]
+
+[[blackout_windows]]
+name = "us_open_0930"
+start_et = "09:20"
+end_et = "09:40"
+weekdays = [0, 1, 2, 3, 4]
+
+[[blackout_windows]]
+name = "us_close_1600"
+start_et = "15:50"
+end_et = "16:10"
+weekdays = [0, 1, 2, 3, 4]
+
+[policy]
+min_refresh_ms = 500
+open_size_reprice_threshold = "0.15"
+unwind_size_reprice_threshold = "0.02"
+ro_true_improve_bbo = false
+inventory_skew_mult = "0.8"
+unwind_start_spread_ratio = "0.60"
+unwind_end_spread_bps = "1.5"
+unwind_decay_secs = 180
+unwind_step_bps = "1.5"
+unwind_min_profit_bps = "0"
+unwind_profit_hold_secs = 0
+unwind_breakeven_hold_secs = 0
+use_xyz_fair_anchor = true
+pause_opens_while_positioned = true
+exit_on_halt_when_flat = true
+wind_down_mins = 15
+xyz_jump_window_secs = "2.0"
+xyz_jump_block_bps = "2.0"
+xyz_freeze_secs = "2.5"
+xyz_lead_block_bps = "1.5"
+vol_pause_1m_bps = "25.0"
+vol_emergency_5m_bps = "180.0"
+max_hold_secs = 900
+slow_bleed_stop_usd = "1.2"
+coin_cooldown_secs = 900
+maker_fee_bps = "0.30"
+taker_fee_bps = "0.90"
+
+[risk]
+allowed_dexes = ["io", "xyz"]
+max_order_notional_usd = "60"
+max_coin_notional_usd = "90"
+max_gross_notional_usd = "600"
+max_daily_loss_usd = "8"
+max_total_loss_usd = "10"
+max_coin_stop_loss_usd = "2.0"
+target_leverage = 5
+min_start_equity_usd = "300"
+emergency_ioc_slippage_bps = "35.0"
+min_order_notional_usd = "11.0"
+require_growth_mode = true
+
+[runtime]
+reconcile_interval_secs = 15
+ctx_refresh_secs = 20
+quote_stale_secs = "90.0"
+heartbeat_secs = "20.0"
+duration_secs = 0

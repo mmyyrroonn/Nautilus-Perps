@@ -18,6 +18,7 @@ HARD_MIN_REFRESH_MS = 250
 HARD_MAX_IOC_SLIPPAGE_BPS = Decimal("50.0")
 HARD_MIN_ORDER_NOTIONAL_USD = Decimal("11.0")
 HARD_REQUIRE_GROWTH_MODE = True
+HARD_ALLOWED_MM_DEXES: frozenset[str] = frozenset({"io", "xyz"})
 
 
 class LimitValidationError(ValueError):
@@ -76,6 +77,7 @@ class ClampedMmLimits:
     emergency_ioc_slippage_bps: Decimal
     min_order_notional_usd: Decimal
     require_growth_mode: bool
+    allowed_dexes: tuple[str, ...] = ("io",)
 
 
 def clamp_mm_limits(
@@ -92,6 +94,7 @@ def clamp_mm_limits(
     min_order_notional_usd: object = HARD_MIN_ORDER_NOTIONAL_USD,
     require_growth_mode: object = True,
     max_total_loss_usd: object | None = None,
+    allowed_dexes: object = ("io",),
 ) -> ClampedMmLimits:
     """Apply hard module-level ceilings and floors; configs can only tighten risk."""
     if type(require_growth_mode) is not bool:
@@ -100,6 +103,20 @@ def clamp_mm_limits(
         )
     if HARD_REQUIRE_GROWTH_MODE and not require_growth_mode:
         raise LimitValidationError("require_growth_mode cannot be disabled")
+
+    if not isinstance(allowed_dexes, (list, tuple)) or not allowed_dexes:
+        raise LimitValidationError("allowed_dexes must be a non-empty list of DEX names")
+    norm_dexes: set[str] = set()
+    for d in allowed_dexes:
+        if type(d) is not str:
+            raise LimitValidationError(f"allowed_dexes entries must be str, got {type(d).__name__}")
+        ds = d.strip()
+        if ds not in HARD_ALLOWED_MM_DEXES:
+            raise LimitValidationError(
+                f"allowed_dexes entry {d!r} not in allowed set {sorted(HARD_ALLOWED_MM_DEXES)}"
+            )
+        norm_dexes.add(ds)
+    clamped_dexes = tuple(sorted(norm_dexes))
 
     gross = min(
         exact_decimal(max_gross_notional_usd, "max_gross_notional_usd", positive=True),
@@ -165,4 +182,5 @@ def clamp_mm_limits(
         emergency_ioc_slippage_bps=ioc_slip,
         min_order_notional_usd=min_order,
         require_growth_mode=True,
+        allowed_dexes=clamped_dexes,
     )

@@ -70,8 +70,14 @@ _POLICY_KEYS = {
     "use_xyz_fair_anchor",
     "pause_opens_while_positioned",
     "exit_on_halt_when_flat",
+    "inventory_skew_mult",
+    "unwind_start_spread_ratio",
+    "unwind_end_spread_bps",
+    "unwind_decay_secs",
+    "unwind_step_bps",
 }
 _RISK_KEYS = {
+    "allowed_dexes",
     "max_order_notional_usd",
     "max_coin_notional_usd",
     "max_gross_notional_usd",
@@ -95,6 +101,13 @@ _RUNTIME_KEYS = {
 
 class Hip3MmConfigError(ValueError):
     """Raised when a hip3_mm TOML configuration is missing, malformed, or unsafe."""
+
+
+def coin_dex(coin: str) -> str:
+    """Return the DEX prefix for a namespaced HIP-3 coin like 'io:ANTH' or 'xyz:KIOXIA'."""
+    if ":" not in coin:
+        return ""
+    return coin.split(":", 1)[0].strip()
 
 
 def _check_keys(tbl: Any, allowed: set[str], scope: str) -> dict[str, Any]:
@@ -186,6 +199,11 @@ class Hip3MmPolicy:
     use_xyz_fair_anchor: bool = False
     pause_opens_while_positioned: bool = False
     exit_on_halt_when_flat: bool = False
+    inventory_skew_mult: Decimal = Decimal("0")
+    unwind_start_spread_ratio: Decimal = Decimal("0")
+    unwind_end_spread_bps: Decimal = Decimal("0")
+    unwind_decay_secs: int = 0
+    unwind_step_bps: Decimal = Decimal("1.5")
 
 
 @dataclass(frozen=True)
@@ -282,6 +300,7 @@ def load_hip3_mm_plan(config_path: Path) -> Hip3MmPlan:
             emergency_ioc_slippage_bps=risk["emergency_ioc_slippage_bps"],
             min_order_notional_usd=risk.get("min_order_notional_usd", HARD_MIN_ORDER_NOTIONAL_USD),
             require_growth_mode=risk.get("require_growth_mode", True),
+            allowed_dexes=risk.get("allowed_dexes", ["io"]),
         )
     except KeyError as exc:
         raise Hip3MmConfigError(f"Missing required risk key: {exc}") from exc
@@ -294,9 +313,16 @@ def load_hip3_mm_plan(config_path: Path) -> Hip3MmPlan:
     for idx, item in enumerate(coins_raw):
         tbl = _check_keys(item, _COIN_KEYS, f"coins[{idx}]")
         coin = tbl.get("coin")
-        if not isinstance(coin, str) or not coin.strip().startswith("io:") or len(coin.strip()) <= 3:
-            raise Hip3MmConfigError(f"coins[{idx}].coin must start with 'io:', got {coin!r}")
+        if not isinstance(coin, str) or ":" not in coin.strip():
+            raise Hip3MmConfigError(
+                f"coins[{idx}].coin must be '<dex>:<symbol>' with dex in {list(limits.allowed_dexes)}, got {coin!r}"
+            )
         coin = coin.strip()
+        dex, sym = coin.split(":", 1)
+        if dex not in limits.allowed_dexes or not sym or ":" in sym or sym != sym.strip():
+            raise Hip3MmConfigError(
+                f"coins[{idx}].coin must have dex in {list(limits.allowed_dexes)} and non-empty symbol, got {coin!r}"
+            )
         if coin in seen_coins:
             raise Hip3MmConfigError(f"Duplicate coin in [[coins]]: {coin}")
         seen_coins.add(coin)
@@ -305,6 +331,10 @@ def load_hip3_mm_plan(config_path: Path) -> Hip3MmPlan:
         if not isinstance(twin_raw, str):
             raise Hip3MmConfigError(f"coins[{idx}].xyz_twin must be string")
         xyz_twin = twin_raw.strip()
+        if dex == "xyz" and xyz_twin:
+            raise Hip3MmConfigError(
+                f"coins[{idx}].xyz_twin must be empty when coin is on 'xyz' dex, got {xyz_twin!r}"
+            )
         if xyz_twin and (not xyz_twin.startswith("xyz:") or len(xyz_twin) <= 4):
             raise Hip3MmConfigError(f"coins[{idx}].xyz_twin must start with 'xyz:' or be empty, got {xyz_twin!r}")
 
@@ -418,6 +448,30 @@ def load_hip3_mm_plan(config_path: Path) -> Hip3MmPlan:
         exit_on_halt = _req_bool(
             pol.get("exit_on_halt_when_flat", False), "policy.exit_on_halt_when_flat"
         )
+        inv_skew_mult = exact_decimal(
+            pol.get("inventory_skew_mult", "0"), "policy.inventory_skew_mult", nonnegative=True
+        )
+        unwind_start_ratio = exact_decimal(
+            pol.get("unwind_start_spread_ratio", "0"),
+            "policy.unwind_start_spread_ratio",
+            nonnegative=True,
+        )
+        if unwind_start_ratio > Decimal("2"):
+            raise Hip3MmConfigError("policy.unwind_start_spread_ratio must be <= 2")
+        unwind_end_bps = exact_decimal(
+            pol.get("unwind_end_spread_bps", "0"),
+            "policy.unwind_end_spread_bps",
+            nonnegative=True,
+        )
+        unwind_decay_s = req_int(
+            pol.get("unwind_decay_secs", 0), "policy.unwind_decay_secs", 0
+        )
+        unwind_step = exact_decimal(
+            pol.get("unwind_step_bps", "1.5"),
+            "policy.unwind_step_bps",
+            positive=(unwind_start_ratio > 0),
+            nonnegative=True,
+        )
     except KeyError as exc:
         raise Hip3MmConfigError(f"Missing required policy key: {exc}") from exc
 
@@ -444,6 +498,11 @@ def load_hip3_mm_plan(config_path: Path) -> Hip3MmPlan:
         use_xyz_fair_anchor=use_xyz_anchor,
         pause_opens_while_positioned=pause_pos_opens,
         exit_on_halt_when_flat=exit_on_halt,
+        inventory_skew_mult=inv_skew_mult,
+        unwind_start_spread_ratio=unwind_start_ratio,
+        unwind_end_spread_bps=unwind_end_bps,
+        unwind_decay_secs=unwind_decay_s,
+        unwind_step_bps=unwind_step,
     )
 
     try:
