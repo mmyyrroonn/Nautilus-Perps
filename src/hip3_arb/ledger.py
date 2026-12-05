@@ -442,6 +442,30 @@ class Hip3ArbLedger:
         assert updated is not None
         return self._row_to_pos(updated)
 
+    def add_position_realized(
+        self,
+        pos_id: int,
+        *,
+        delta_pnl_usd: Decimal,
+        delta_fee_usd: Decimal,
+    ) -> None:
+        assert self._conn is not None and not self.readonly
+        if delta_pnl_usd == 0 and delta_fee_usd == 0:
+            return
+        with self._conn:
+            row = self._conn.execute(
+                "SELECT realized_pnl_usd, est_fee_usd FROM positions WHERE id=? AND status='OPEN'",
+                (int(pos_id),),
+            ).fetchone()
+            if row is None:
+                return
+            cur_pnl = Decimal(row["realized_pnl_usd"]) if row["realized_pnl_usd"] is not None else Decimal("0")
+            cur_fee = Decimal(row["est_fee_usd"]) if row["est_fee_usd"] is not None else Decimal("0")
+            self._conn.execute(
+                "UPDATE positions SET realized_pnl_usd=?, est_fee_usd=? WHERE id=? AND status='OPEN'",
+                (str(cur_pnl + delta_pnl_usd), str(cur_fee + delta_fee_usd), int(pos_id)),
+            )
+
     def mark_all_open_flattened(
         self,
         reason: str,

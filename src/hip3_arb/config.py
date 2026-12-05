@@ -32,6 +32,11 @@ _POLICY_KEYS = {
     "weekend_entry_edge_bps",
     "io_min_entry_edge_bps",
     "bulk_entry_edge_bps",
+    "bulk_lead_lag_edge_bps",
+    "bulk_min_l1_mult",
+    "bulk_min_locked_edge_bps",
+    "bulk_unwind_cooldown_secs",
+    "bulk_fallback_serial_secs",
     "lead_lag_boost_bps",
     "lead_lag_xyz_1s_bps",
     "adverse_xyz_1s_block_bps",
@@ -40,6 +45,14 @@ _POLICY_KEYS = {
     "high_edge_close_cost_bps",
     "min_hold_secs",
     "fast_profit_exit_bps",
+    "alo_exit_enabled",
+    "maker_fee_bps_per_leg",
+    "alo_exit_edge_bps",
+    "alo_late_exit_edge_bps",
+    "alo_decay_hold_mins",
+    "alo_max_touch_lag_bps",
+    "alo_reprice_threshold_bps",
+    "alo_min_reprice_ms",
     "max_oracle_divergence_bps",
     "min_net_funding_bps_h",
     "neg_funding_exit_hold_h",
@@ -127,6 +140,11 @@ class Hip3ArbPolicy:
     weekend_entry_edge_bps: Decimal
     io_min_entry_edge_bps: Decimal
     bulk_entry_edge_bps: Decimal
+    bulk_lead_lag_edge_bps: Decimal
+    bulk_min_l1_mult: Decimal
+    bulk_min_locked_edge_bps: Decimal
+    bulk_unwind_cooldown_secs: int
+    bulk_fallback_serial_secs: int
     lead_lag_boost_bps: Decimal
     lead_lag_xyz_1s_bps: Decimal
     adverse_xyz_1s_block_bps: Decimal
@@ -135,6 +153,14 @@ class Hip3ArbPolicy:
     high_edge_close_cost_bps: Decimal
     min_hold_secs: int
     fast_profit_exit_bps: Decimal
+    alo_exit_enabled: bool
+    maker_fee_bps_per_leg: Decimal
+    alo_exit_edge_bps: Decimal
+    alo_late_exit_edge_bps: Decimal
+    alo_decay_hold_mins: int
+    alo_max_touch_lag_bps: Decimal
+    alo_reprice_threshold_bps: Decimal
+    alo_min_reprice_ms: int
     rolling_loss_window_mins: int
     neg_funding_exit_hold_h: Decimal
     neg_funding_exit_persist_h: Decimal
@@ -294,6 +320,79 @@ def load_hip3_arb_plan(config_path: Path) -> Hip3ArbPlan:
 
         close_cost_bps = exact_decimal(pol["close_cost_bps"], "policy.close_cost_bps", nonnegative=True)
 
+        bulk_entry_edge_bps = max(
+            exact_decimal(
+                pol.get("bulk_entry_edge_bps", pol["min_entry_edge_bps"]),
+                "policy.bulk_entry_edge_bps",
+                positive=True,
+            ),
+            HARD_MIN_ENTRY_EDGE_BPS,
+        )
+        bulk_lead_lag_edge_bps = max(
+            exact_decimal(
+                pol.get("bulk_lead_lag_edge_bps", bulk_entry_edge_bps),
+                "policy.bulk_lead_lag_edge_bps",
+                positive=True,
+            ),
+            HARD_MIN_ENTRY_EDGE_BPS,
+        )
+        bulk_min_l1_mult = exact_decimal(
+            pol.get("bulk_min_l1_mult", "2.0"),
+            "policy.bulk_min_l1_mult",
+            positive=True,
+        )
+        if bulk_min_l1_mult < Decimal("1.0"):
+            raise Hip3ArbConfigError(f"policy.bulk_min_l1_mult must be >= 1.0, got {bulk_min_l1_mult}")
+        bulk_min_locked_edge_bps = exact_decimal(
+            pol.get("bulk_min_locked_edge_bps", "8.0"),
+            "policy.bulk_min_locked_edge_bps",
+            nonnegative=True,
+        )
+        bulk_unwind_cooldown_secs = pol.get("bulk_unwind_cooldown_secs", 60)
+        if type(bulk_unwind_cooldown_secs) is not int or bulk_unwind_cooldown_secs < 0:
+            raise Hip3ArbConfigError(
+                f"policy.bulk_unwind_cooldown_secs must be non-negative int, got {bulk_unwind_cooldown_secs!r}"
+            )
+        bulk_fallback_serial_secs = pol.get("bulk_fallback_serial_secs", 600)
+        if type(bulk_fallback_serial_secs) is not int or bulk_fallback_serial_secs < 0:
+            raise Hip3ArbConfigError(
+                f"policy.bulk_fallback_serial_secs must be non-negative int, got {bulk_fallback_serial_secs!r}"
+            )
+
+        alo_exit_enabled = pol.get("alo_exit_enabled", True)
+        if type(alo_exit_enabled) is not bool:
+            raise Hip3ArbConfigError(f"policy.alo_exit_enabled must be bool, got {alo_exit_enabled!r}")
+        maker_fee_bps_per_leg = exact_decimal(
+            pol.get("maker_fee_bps_per_leg", "0.30"),
+            "policy.maker_fee_bps_per_leg",
+            nonnegative=True,
+        )
+        alo_exit_edge_bps = exact_decimal(pol.get("alo_exit_edge_bps", "1.5"), "policy.alo_exit_edge_bps")
+        alo_late_exit_edge_bps = exact_decimal(
+            pol.get("alo_late_exit_edge_bps", "-0.5"),
+            "policy.alo_late_exit_edge_bps",
+        )
+        alo_decay_hold_mins = pol.get("alo_decay_hold_mins", 30)
+        if type(alo_decay_hold_mins) is not int or alo_decay_hold_mins < 0:
+            raise Hip3ArbConfigError(
+                f"policy.alo_decay_hold_mins must be non-negative int, got {alo_decay_hold_mins!r}"
+            )
+        alo_max_touch_lag_bps = exact_decimal(
+            pol.get("alo_max_touch_lag_bps", "8.0"),
+            "policy.alo_max_touch_lag_bps",
+            positive=True,
+        )
+        alo_reprice_threshold_bps = exact_decimal(
+            pol.get("alo_reprice_threshold_bps", "1.5"),
+            "policy.alo_reprice_threshold_bps",
+            positive=True,
+        )
+        alo_min_reprice_ms = pol.get("alo_min_reprice_ms", 600)
+        if type(alo_min_reprice_ms) is not int or alo_min_reprice_ms < 0:
+            raise Hip3ArbConfigError(
+                f"policy.alo_min_reprice_ms must be non-negative int, got {alo_min_reprice_ms!r}"
+            )
+
         policy_obj = Hip3ArbPolicy(
             offhours_entry_edge_bps=max(
                 exact_decimal(pol["offhours_entry_edge_bps"], "policy.offhours_entry_edge_bps", positive=True),
@@ -307,14 +406,12 @@ def load_hip3_arb_plan(config_path: Path) -> Hip3ArbPlan:
                 exact_decimal(pol["io_min_entry_edge_bps"], "policy.io_min_entry_edge_bps", positive=True),
                 HARD_MIN_ENTRY_EDGE_BPS,
             ),
-            bulk_entry_edge_bps=max(
-                exact_decimal(
-                    pol.get("bulk_entry_edge_bps", pol["min_entry_edge_bps"]),
-                    "policy.bulk_entry_edge_bps",
-                    positive=True,
-                ),
-                HARD_MIN_ENTRY_EDGE_BPS,
-            ),
+            bulk_entry_edge_bps=bulk_entry_edge_bps,
+            bulk_lead_lag_edge_bps=bulk_lead_lag_edge_bps,
+            bulk_min_l1_mult=bulk_min_l1_mult,
+            bulk_min_locked_edge_bps=bulk_min_locked_edge_bps,
+            bulk_unwind_cooldown_secs=bulk_unwind_cooldown_secs,
+            bulk_fallback_serial_secs=bulk_fallback_serial_secs,
             lead_lag_boost_bps=exact_decimal(pol["lead_lag_boost_bps"], "policy.lead_lag_boost_bps", nonnegative=True),
             lead_lag_xyz_1s_bps=exact_decimal(pol["lead_lag_xyz_1s_bps"], "policy.lead_lag_xyz_1s_bps", positive=True),
             adverse_xyz_1s_block_bps=exact_decimal(
@@ -339,6 +436,14 @@ def load_hip3_arb_plan(config_path: Path) -> Hip3ArbPlan:
                 "policy.fast_profit_exit_bps",
                 nonnegative=True,
             ),
+            alo_exit_enabled=alo_exit_enabled,
+            maker_fee_bps_per_leg=maker_fee_bps_per_leg,
+            alo_exit_edge_bps=alo_exit_edge_bps,
+            alo_late_exit_edge_bps=alo_late_exit_edge_bps,
+            alo_decay_hold_mins=alo_decay_hold_mins,
+            alo_max_touch_lag_bps=alo_max_touch_lag_bps,
+            alo_reprice_threshold_bps=alo_reprice_threshold_bps,
+            alo_min_reprice_ms=alo_min_reprice_ms,
             rolling_loss_window_mins=rolling_loss_window_mins,
             neg_funding_exit_hold_h=exact_decimal(
                 pol["neg_funding_exit_hold_h"], "policy.neg_funding_exit_hold_h", positive=True

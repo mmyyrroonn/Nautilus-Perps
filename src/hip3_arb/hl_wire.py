@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 import http.client
 import json
+import os
 import ssl
 import struct
 import threading
@@ -27,6 +28,26 @@ except ImportError:  # pragma: no cover
 
 HL_HOST = "api.hyperliquid.xyz"
 HL_WS_URL = f"wss://{HL_HOST}/ws"
+ALO_CLOID_PREFIX = "0xa4b0"
+
+
+def make_alo_cloid() -> str:
+    """Return a canonical 16-byte Hyperliquid cloid (0x + 32 lowercase hex) tagged for hip3_arb Alo exits."""
+    return ALO_CLOID_PREFIX + os.urandom(14).hex()
+
+
+def is_alo_cloid(cloid: object) -> bool:
+    """Return True iff cloid is a valid 16-byte hex cloid carrying the hip3_arb Alo prefix."""
+    if not isinstance(cloid, str) or len(cloid) != 34:
+        return False
+    low = cloid.lower()
+    if not low.startswith(ALO_CLOID_PREFIX):
+        return False
+    try:
+        bytes.fromhex(low[2:])
+    except ValueError:
+        return False
+    return True
 
 
 def mp_pack(obj: Any) -> bytes:
@@ -100,6 +121,17 @@ def dec_to_wire(val: Decimal, max_dec: int) -> str:
     return s
 
 
+def tick_size_for_px(px: Decimal, sz_decimals: int) -> Decimal:
+    """Return minimum valid price increment at px honoring 5 sig figs and max(0, 6-sz_decimals) decimals."""
+    if not px.is_finite() or px <= 0:
+        raise ValueError(f"Price must be positive finite Decimal, got {px!r}")
+    max_dec = max(0, 6 - sz_decimals)
+    exp = px.adjusted()
+    sig_dec = max(0, 4 - exp)
+    dec = min(sig_dec, max_dec)
+    return Decimal(10) ** (-dec)
+
+
 def format_hl_px(px: Decimal, sz_decimals: int, *, round_up: bool) -> str:
     """Format HL perp price honoring <=5 sig figs and <= max(0, 6 - sz_decimals) decimals."""
     if not px.is_finite() or px <= 0:
@@ -162,9 +194,10 @@ def build_order_wire(
     sz_str: str,
     reduce_only: bool,
     tif: str = "Ioc",
+    cloid: str | None = None,
 ) -> dict[str, Any]:
-    """Build Hyperliquid OrderWire with canonical key insertion order."""
-    return {
+    """Build Hyperliquid OrderWire with canonical key insertion order (a,b,p,s,r,t[,c])."""
+    wire: dict[str, Any] = {
         "a": int(asset),
         "b": bool(is_buy),
         "p": px_str,
@@ -172,6 +205,9 @@ def build_order_wire(
         "r": bool(reduce_only),
         "t": {"limit": {"tif": tif}},
     }
+    if cloid is not None:
+        wire["c"] = cloid
+    return wire
 
 
 def build_order_action(wires: list[dict[str, Any]]) -> dict[str, Any]:
@@ -179,6 +215,22 @@ def build_order_action(wires: list[dict[str, Any]]) -> dict[str, Any]:
         "type": "order",
         "orders": wires,
         "grouping": "na",
+    }
+
+
+def build_cancel_action(cancels: list[tuple[int, int]]) -> dict[str, Any]:
+    """Build Hyperliquid cancel action with canonical {a, o} elements."""
+    return {
+        "type": "cancel",
+        "cancels": [{"a": int(asset), "o": int(oid)} for asset, oid in cancels],
+    }
+
+
+def build_cancel_by_cloid_action(cancels: list[tuple[int, str]]) -> dict[str, Any]:
+    """Build Hyperliquid cancelByCloid action with canonical full keys {asset, cloid}."""
+    return {
+        "type": "cancelByCloid",
+        "cancels": [{"asset": int(asset), "cloid": str(cloid)} for asset, cloid in cancels],
     }
 
 
@@ -256,6 +308,24 @@ class BulkOrderOutcome:
     legs: tuple[LegFillResult, ...]
     raw_statuses: tuple[Any, ...]
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class CancelOutcome:
+    ok: bool
+    top_status: str
+    ack_ms: float
+    statuses: tuple[str, ...]
+    raw_statuses: tuple[Any, ...]
+    error: str | None = None
+
+
+def parse_cancel_status(raw_st: Any) -> str:
+    if raw_st == "success":
+        return "success"
+    if isinstance(raw_st, dict) and "error" in raw_st:
+        return f"error:{raw_st['error']}"
+    return f"unknown:{raw_st!r}"
 
 
 def parse_leg_status(raw_st: Any) -> LegFillResult:
@@ -378,8 +448,24 @@ class KeepAliveInfoClient:
     def active_asset_data(self, user: str, coin: str) -> dict[str, Any]:
         return self.post_info({"type": "activeAssetData", "user": user, "coin": coin})
 
-    def user_fills_by_time(self, user: str, start_time: int) -> list[dict[str, Any]]:
-        return self.post_info({"type": "userFillsByTime", "user": user, "startTime": int(start_time)})
+    def order_status(self, user: str, oid: int | str) -> dict[str, Any]:
+        return self.post_info({"type": "orderStatus", "user": user, "oid": oid})
+
+    def user_fills_by_time(
+        self,
+        user: str,
+        start_time: int,
+        *,
+        aggregate_by_time: bool = False,
+    ) -> list[dict[str, Any]]:
+        return self.post_info(
+            {
+                "type": "userFillsByTime",
+                "user": user,
+                "startTime": int(start_time),
+                "aggregateByTime": bool(aggregate_by_time),
+            }
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -563,6 +649,60 @@ class WsExecClient:
             ack_ms=round(ack_ms, 2),
             legs=legs,
             raw_statuses=tuple(statuses),
+            error=None,
+        )
+
+    async def cancel_orders(self, cancels: list[tuple[int, int]]) -> CancelOutcome:
+        if not cancels:
+            return CancelOutcome(True, "ok", 0.0, (), (), None)
+        action = build_cancel_action(cancels)
+        msg, ack_ms = await self._post_action(action)
+        top_status, resp_obj = extract_ws_post_payload(msg)
+        if top_status != "ok":
+            err_msg = str(resp_obj)
+            return CancelOutcome(
+                ok=False,
+                top_status=top_status,
+                ack_ms=round(ack_ms, 2),
+                statuses=tuple(f"error:{err_msg}" for _ in cancels),
+                raw_statuses=(resp_obj,),
+                error=err_msg,
+            )
+        raw_statuses = (resp_obj or {}).get("data", {}).get("statuses", []) if isinstance(resp_obj, dict) else []
+        statuses = tuple(parse_cancel_status(st) for st in raw_statuses)
+        return CancelOutcome(
+            ok=True,
+            top_status=top_status,
+            ack_ms=round(ack_ms, 2),
+            statuses=statuses,
+            raw_statuses=tuple(raw_statuses),
+            error=None,
+        )
+
+    async def cancel_by_cloid(self, cancels: list[tuple[int, str]]) -> CancelOutcome:
+        if not cancels:
+            return CancelOutcome(True, "ok", 0.0, (), (), None)
+        action = build_cancel_by_cloid_action(cancels)
+        msg, ack_ms = await self._post_action(action)
+        top_status, resp_obj = extract_ws_post_payload(msg)
+        if top_status != "ok":
+            err_msg = str(resp_obj)
+            return CancelOutcome(
+                ok=False,
+                top_status=top_status,
+                ack_ms=round(ack_ms, 2),
+                statuses=tuple(f"error:{err_msg}" for _ in cancels),
+                raw_statuses=(resp_obj,),
+                error=err_msg,
+            )
+        raw_statuses = (resp_obj or {}).get("data", {}).get("statuses", []) if isinstance(resp_obj, dict) else []
+        statuses = tuple(parse_cancel_status(st) for st in raw_statuses)
+        return CancelOutcome(
+            ok=True,
+            top_status=top_status,
+            ack_ms=round(ack_ms, 2),
+            statuses=statuses,
+            raw_statuses=tuple(raw_statuses),
             error=None,
         )
 
