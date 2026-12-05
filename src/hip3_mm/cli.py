@@ -194,6 +194,13 @@ def main(argv: list[str] | None = None) -> int:
                 dry_meta["io_account_value"] = dex_avs.get("io", "0")
                 dry_meta["dex_account_values"] = dex_avs
                 dry_meta["spot_usdc"] = spot_usdc
+                rl = info.user_rate_limit(acct_addr)
+                dry_meta["rate_limit"] = {
+                    "cum_vlm_usd": str(rl.cum_vlm_usd),
+                    "requests_used": rl.requests_used,
+                    "requests_cap": rl.requests_cap,
+                    "headroom": rl.headroom,
+                }
             print(json.dumps({"dry_run_check": dry_meta}, indent=2), flush=True)
             return 0
         except Exception as exc:

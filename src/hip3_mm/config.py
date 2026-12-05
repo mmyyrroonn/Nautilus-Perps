@@ -75,6 +75,10 @@ _POLICY_KEYS = {
     "unwind_end_spread_bps",
     "unwind_decay_secs",
     "unwind_step_bps",
+    "open_reprice_deadband_ratio",
+    "open_chase_refresh_ms",
+    "vol_pause_cooldown_secs",
+    "min_rate_limit_headroom",
 }
 _RISK_KEYS = {
     "allowed_dexes",
@@ -204,6 +208,10 @@ class Hip3MmPolicy:
     unwind_end_spread_bps: Decimal = Decimal("0")
     unwind_decay_secs: int = 0
     unwind_step_bps: Decimal = Decimal("1.5")
+    open_reprice_deadband_ratio: Decimal = Decimal("0")
+    open_chase_refresh_ms: int = 0
+    vol_pause_cooldown_secs: Decimal = Decimal("0")
+    min_rate_limit_headroom: int = 0
 
 
 @dataclass(frozen=True)
@@ -472,6 +480,24 @@ def load_hip3_mm_plan(config_path: Path) -> Hip3MmPlan:
             positive=(unwind_start_ratio > 0),
             nonnegative=True,
         )
+        open_deadband = exact_decimal(
+            pol.get("open_reprice_deadband_ratio", "0"),
+            "policy.open_reprice_deadband_ratio",
+            nonnegative=True,
+        )
+        if open_deadband >= Decimal("1"):
+            raise Hip3MmConfigError("policy.open_reprice_deadband_ratio must be < 1")
+        open_chase_ms = req_int(
+            pol.get("open_chase_refresh_ms", 0), "policy.open_chase_refresh_ms", 0
+        )
+        vol_cooldown_s = exact_decimal(
+            pol.get("vol_pause_cooldown_secs", "0"),
+            "policy.vol_pause_cooldown_secs",
+            nonnegative=True,
+        )
+        min_rl_headroom = req_int(
+            pol.get("min_rate_limit_headroom", 0), "policy.min_rate_limit_headroom", 0
+        )
     except KeyError as exc:
         raise Hip3MmConfigError(f"Missing required policy key: {exc}") from exc
 
@@ -503,6 +529,10 @@ def load_hip3_mm_plan(config_path: Path) -> Hip3MmPlan:
         unwind_end_spread_bps=unwind_end_bps,
         unwind_decay_secs=unwind_decay_s,
         unwind_step_bps=unwind_step,
+        open_reprice_deadband_ratio=open_deadband,
+        open_chase_refresh_ms=open_chase_ms,
+        vol_pause_cooldown_secs=vol_cooldown_s,
+        min_rate_limit_headroom=min_rl_headroom,
     )
 
     try:

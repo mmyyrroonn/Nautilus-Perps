@@ -148,6 +148,10 @@ weekdays = [0, 1, 2, 3, 4]
 
 [policy]
 min_refresh_ms = 500
+open_chase_refresh_ms = 5000
+open_reprice_deadband_ratio = "0.30"
+vol_pause_cooldown_secs = "15.0"
+min_rate_limit_headroom = 300
 open_size_reprice_threshold = "0.15"
 unwind_size_reprice_threshold = "0.02"
 ro_true_improve_bbo = false
@@ -165,9 +169,9 @@ pause_opens_while_positioned = true
 exit_on_halt_when_flat = true
 wind_down_mins = 15
 xyz_jump_window_secs = "2.0"
-xyz_jump_block_bps = "2.0"
-xyz_freeze_secs = "2.5"
-xyz_lead_block_bps = "1.5"
+xyz_jump_block_bps = "8.0"
+xyz_freeze_secs = "10.0"
+xyz_lead_block_bps = "8.0"
 vol_pause_1m_bps = "25.0"
 vol_emergency_5m_bps = "180.0"
 max_hold_secs = 900

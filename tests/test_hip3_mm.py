@@ -45,6 +45,7 @@ from src.hip3_mm.wire import (
     CancelItemStatus,
     LegOrderStatus,
     OrderBatchOutcome,
+    UserRateLimit,
     WsMmExecClient,
     build_cancel_action,
     build_cancel_by_cloid_action,
@@ -53,8 +54,10 @@ from src.hip3_mm.wire import (
     format_hl_px,
     format_hl_sz,
     is_mm_cloid,
+    is_rate_limit_error,
     make_cloid,
     mp_pack,
+    parse_user_rate_limit,
     sign_l1_action,
     tick_size_for_px,
 )
@@ -106,6 +109,11 @@ class _StubInfo:
         self.open_orders_list = list(open_orders or [])
         self.growth_mode = growth_mode
         self.role_resp = role_resp or {"role": "user"}
+        self.rl_used = 100
+        self.rl_cap = 10_000
+        self.rl_cum_vlm = Decimal("0")
+        self.rl_exc: Exception | None = None
+        self.l2_calls: list[str] = []
         self.fills: list[dict[str, Any]] = []
         self.l2_books: dict[str, tuple[str, str]] = {
             "io:ANTH": ("2078.4", "2078.6"),
@@ -170,9 +178,20 @@ class _StubInfo:
     def user_fills_by_time(self, user: str, start_time: int) -> list[dict[str, Any]]:
         return [f for f in self.fills if int(f["time"]) >= start_time]
 
+    def user_rate_limit(self, user: str) -> UserRateLimit:
+        if self.rl_exc is not None:
+            raise self.rl_exc
+        return UserRateLimit(
+            cum_vlm_usd=self.rl_cum_vlm,
+            requests_used=self.rl_used,
+            requests_cap=self.rl_cap,
+            requests_surplus=0,
+        )
+
     def l2_book(self, coin: str) -> dict[str, Any]:
+        self.l2_calls.append(coin)
         bb, ba = self.l2_books.get(coin, ("100.0", "100.1"))
-        return {"time": 1796360000000, "levels": [[{"px": bb, "sz": "10"}], [{"px": ba, "sz": "10"}]]}
+        return {"time": int(time.time() * 1000), "levels": [[{"px": bb, "sz": "10"}], [{"px": ba, "sz": "10"}]]}
 
 
 class _StubExec:
@@ -3555,4 +3574,626 @@ def test_v3_skewed_open_and_step_decay_unwind_with_solo_bbo_guard() -> None:
     )
     assert ev_long.desired_slots["bid_open"].px < ev_flat.desired_slots["bid_open"].px
     assert ev_long.desired_slots["ask_open"].px == ev_flat.desired_slots["ask_open"].px
+
+
+# ---------------------------------------------------------------------------
+# V3.1: Quota efficiency, asymmetric hysteresis, vol cooldown & rate-limit guard
+# ---------------------------------------------------------------------------
+
+
+def test_v3_1_sticky_open_deadband_and_asymmetric_chase_refresh(tmp_path: Path) -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-v3.toml")
+    assert plan.policy.open_reprice_deadband_ratio == Decimal("0.30")
+    assert plan.policy.open_chase_refresh_ms == 5000
+    assert plan.policy.vol_pause_cooldown_secs == Decimal("15.0")
+    assert plan.policy.min_rate_limit_headroom == 300
+
+    # Invalid open_reprice_deadband_ratio >= 1 must fail fast
+    bad_cfg = tmp_path / "bad_deadband.toml"
+    bad_cfg.write_text(
+        (REPO_ROOT / "config" / "hip3-mm-500-v3.toml")
+        .read_text()
+        .replace('open_reprice_deadband_ratio = "0.30"', 'open_reprice_deadband_ratio = "1.0"')
+    )
+    with pytest.raises(Hip3MmConfigError):
+        load_hip3_mm_plan(bad_cfg)
+
+    kioxia_cfg = next(c for c in plan.coins if c.coin == "xyz:KIOXIA")
+    kioxia_meta = CoinMeta("xyz:KIOXIA", 110050, 2, True, 10, True, "")
+
+    # Initial quote at mid=100.00 (min_half_spread=12bp -> raw bid=99.88, raw ask=100.12; step=0.06)
+    bbo0 = BboQuote("xyz:KIOXIA", 10_000, 10_000, Decimal("99.99"), Decimal("10"), Decimal("100.01"), Decimal("10"))
+    q0 = compute_grid_open_quotes(
+        coin_meta=kioxia_meta,
+        coin_cfg=kioxia_cfg,
+        bbo=bbo0,
+        inventory=CoinInventory(),
+        portfolio_gross_usd=Decimal("0"),
+        max_gross_notional_usd=plan.limits.max_gross_notional_usd,
+        min_order_notional_usd=plan.limits.min_order_notional_usd,
+        open_reprice_deadband_ratio=Decimal("0.30"),
+    )
+    bid0 = q0["bid_open"]
+    ask0 = q0["ask_open"]
+    existing = {
+        "bid_open": RestingOrder("bid_open", 101, "0xa10c1", True, bid0.px, bid0.sz, False, 10_000),
+        "ask_open": RestingOrder("ask_open", 102, "0xa10c2", False, ask0.px, ask0.sz, False, 10_000),
+    }
+
+    # 1. Small 1-rung boundary oscillation (mid +0.02 / -0.02): existing quotes stay glued (zero churn)
+    for delta in (Decimal("0.02"), Decimal("-0.02")):
+        bbo_jit = BboQuote(
+            "xyz:KIOXIA",
+            11_000,
+            11_000,
+            Decimal("99.99") + delta,
+            Decimal("10"),
+            Decimal("100.01") + delta,
+            Decimal("10"),
+        )
+        q_jit = compute_grid_open_quotes(
+            coin_meta=kioxia_meta,
+            coin_cfg=kioxia_cfg,
+            bbo=bbo_jit,
+            inventory=CoinInventory(),
+            portfolio_gross_usd=Decimal("0"),
+            max_gross_notional_usd=plan.limits.max_gross_notional_usd,
+            min_order_notional_usd=plan.limits.min_order_notional_usd,
+            existing_orders=existing,
+            open_reprice_deadband_ratio=Decimal("0.30"),
+        )
+        assert q_jit["bid_open"].px == bid0.px
+        assert q_jit["ask_open"].px == ask0.px
+
+    # 2. Adverse move toward bid (mid drops so half-spread < 70% of 12bp = 8.4bp): bid MUST retreat
+    bbo_drop = BboQuote("xyz:KIOXIA", 12_000, 12_000, Decimal("99.91"), Decimal("10"), Decimal("99.93"), Decimal("10"))
+    q_drop = compute_grid_open_quotes(
+        coin_meta=kioxia_meta,
+        coin_cfg=kioxia_cfg,
+        bbo=bbo_drop,
+        inventory=CoinInventory(),
+        portfolio_gross_usd=Decimal("0"),
+        max_gross_notional_usd=plan.limits.max_gross_notional_usd,
+        min_order_notional_usd=plan.limits.min_order_notional_usd,
+        existing_orders=existing,
+        open_reprice_deadband_ratio=Decimal("0.30"),
+    )
+    assert q_drop["bid_open"].px < bid0.px
+
+    # 3. Portfolio gross headroom tightening STILL shrinks size even when px stays sticky
+    q_tight = compute_grid_open_quotes(
+        coin_meta=kioxia_meta,
+        coin_cfg=kioxia_cfg,
+        bbo=bbo0,
+        inventory=CoinInventory(),
+        portfolio_gross_usd=Decimal("580"),
+        max_gross_notional_usd=Decimal("600"),
+        min_order_notional_usd=plan.limits.min_order_notional_usd,
+        existing_orders=existing,
+        open_reprice_deadband_ratio=Decimal("0.30"),
+    )
+    assert q_tight["bid_open"].px == bid0.px
+    assert q_tight["bid_open"].sz * q_tight["bid_open"].px <= Decimal("20.5")
+
+    # 4. Asymmetric refresh in needs_order_replace:
+    rest_bid = RestingOrder("bid_open", 201, "0xa10c1", True, Decimal("99.84"), Decimal("0.45"), False, 10_000)
+    # 4a. Adverse outward retreat (99.84 -> 99.78): allowed at min_refresh_ms (500ms)
+    des_retreat = DesiredQuote("bid_open", True, Decimal("99.78"), Decimal("0.45"), False)
+    assert needs_order_replace(
+        desired=des_retreat,
+        resting=rest_bid,
+        now_ms=10_400,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.15"),
+        open_chase_refresh_ms=5000,
+    ) == (False, False)
+    assert needs_order_replace(
+        desired=des_retreat,
+        resting=rest_bid,
+        now_ms=10_600,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.15"),
+        open_chase_refresh_ms=5000,
+    ) == (True, True)
+
+    # 4b. Benign inward chase (99.84 -> 99.96): waits open_chase_refresh_ms (5000ms)
+    des_chase = DesiredQuote("bid_open", True, Decimal("99.96"), Decimal("0.45"), False)
+    assert needs_order_replace(
+        desired=des_chase,
+        resting=rest_bid,
+        now_ms=13_000,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.15"),
+        open_chase_refresh_ms=5000,
+    ) == (False, False)
+    assert needs_order_replace(
+        desired=des_chase,
+        resting=rest_bid,
+        now_ms=15_100,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.15"),
+        open_chase_refresh_ms=5000,
+    ) == (True, True)
+
+    # 4b2. Risk-reducing size cut at unchanged price MUST use min_refresh_ms (500ms), not 5000ms chase cooldown
+    des_shrink = DesiredQuote("bid_open", True, Decimal("99.84"), Decimal("0.20"), False)
+    assert needs_order_replace(
+        desired=des_shrink,
+        resting=rest_bid,
+        now_ms=11_000,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.15"),
+        open_chase_refresh_ms=5000,
+    ) == (True, True)
+
+    # 4b3. Post-cancel adverse replacement (resting=None after 1.1s) MUST place at min_refresh_ms (500ms)
+    assert needs_order_replace(
+        desired=des_retreat,
+        resting=None,
+        now_ms=11_100,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.15"),
+        last_attempt_ms=10_000,
+        open_chase_refresh_ms=5000,
+    ) == (True, False)
+
+    # 4c. Failed unwind_ro placement (resting=None) respects min_refresh_ms retry cooldown
+    des_unwind = DesiredQuote("unwind_ro", False, Decimal("100.05"), Decimal("0.45"), True)
+    assert needs_order_replace(
+        desired=des_unwind,
+        resting=None,
+        now_ms=10_200,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.02"),
+        last_attempt_ms=10_000,
+        open_chase_refresh_ms=5000,
+    ) == (False, False)
+    assert needs_order_replace(
+        desired=des_unwind,
+        resting=None,
+        now_ms=10_550,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.02"),
+        last_attempt_ms=10_000,
+        open_chase_refresh_ms=5000,
+    ) == (True, False)
+    # Brand-new position with cleared last_attempt_ms=None places in 0ms
+    assert needs_order_replace(
+        desired=des_unwind,
+        resting=None,
+        now_ms=10_000,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.02"),
+        last_attempt_ms=None,
+        open_chase_refresh_ms=5000,
+    ) == (True, False)
+
+
+def test_v3_1_vol_pause_cooldown_and_quiet_book_rest_refresh(tmp_path: Path) -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-v3.toml")
+    anth_cfg = next(c for c in plan.coins if c.coin == "io:ANTH")
+    anth_meta = CoinMeta("io:ANTH", 200010, 3, False, 15, True, "")
+    now_utc = datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc)
+    t0 = 1_796_446_800_000
+
+    # 1. 1m range >= 25bp latches 15s vol_pause_cooldown
+    bbo_high = BboQuote("io:ANTH", t0, t0, Decimal("2206.0"), Decimal("1"), Decimal("2206.4"), Decimal("1"))
+    hist_spike = [(t0 - 10_000, Decimal("2200.0")), (t0, Decimal("2206.2"))]  # ~28.1bp
+    p1 = evaluate_coin_quotes(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_high,
+        xyz_bbo=None,
+        inventory=CoinInventory(),
+        existing_orders={},
+        portfolio_gross_usd=Decimal("0"),
+        io_mid_hist=hist_spike,
+        xyz_mid_hist=(),
+        xyz_freeze_until_ms=None,
+        coin_cooldown_until_ms=None,
+        growth_mode_lost_ms=None,
+        blackout_windows=plan.blackout_windows,
+        limits=plan.limits,
+        policy=plan.policy,
+        quote_stale_ms=90_000,
+        now_ms=t0,
+        now_utc=now_utc,
+        halted=False,
+    )
+    assert p1.suppress_open_reason == "vol_1m_pause"
+    assert p1.new_vol_freeze_until_ms == t0 + 15_000
+    assert p1.desired_slots == {}
+
+    # 2. 2s later, 1m range drops below 25bp, but vol_pause_cooldown STILL holds opens suppressed (no flapping!)
+    t1 = t0 + 2_000
+    bbo_calm = BboQuote("io:ANTH", t1, t1, Decimal("2200.0"), Decimal("1"), Decimal("2200.2"), Decimal("1"))
+    p2 = evaluate_coin_quotes(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_calm,
+        xyz_bbo=None,
+        inventory=CoinInventory(),
+        existing_orders={},
+        portfolio_gross_usd=Decimal("0"),
+        io_mid_hist=[(t1 - 1000, Decimal("2200.0")), (t1, Decimal("2200.1"))],
+        xyz_mid_hist=(),
+        xyz_freeze_until_ms=None,
+        coin_cooldown_until_ms=None,
+        growth_mode_lost_ms=None,
+        blackout_windows=plan.blackout_windows,
+        limits=plan.limits,
+        policy=plan.policy,
+        quote_stale_ms=90_000,
+        now_ms=t1,
+        now_utc=now_utc,
+        halted=False,
+        vol_freeze_until_ms=p1.new_vol_freeze_until_ms,
+    )
+    assert p2.suppress_open_reason == "vol_pause_cooldown"
+    assert p2.desired_slots == {}
+    assert p2.new_vol_freeze_until_ms == t0 + 15_000
+
+    # 3. After cooldown expires (t0 + 16s), opens resume cleanly and freeze clears
+    t2 = t0 + 16_000
+    bbo_after = BboQuote("io:ANTH", t2, t2, Decimal("2200.0"), Decimal("1"), Decimal("2200.2"), Decimal("1"))
+    p3 = evaluate_coin_quotes(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_after,
+        xyz_bbo=None,
+        inventory=CoinInventory(),
+        existing_orders={},
+        portfolio_gross_usd=Decimal("0"),
+        io_mid_hist=[(t2 - 1000, Decimal("2200.0")), (t2, Decimal("2200.1"))],
+        xyz_mid_hist=(),
+        xyz_freeze_until_ms=None,
+        coin_cooldown_until_ms=None,
+        growth_mode_lost_ms=None,
+        blackout_windows=plan.blackout_windows,
+        limits=plan.limits,
+        policy=plan.policy,
+        quote_stale_ms=90_000,
+        now_ms=t2,
+        now_utc=now_utc,
+        halted=False,
+        vol_freeze_until_ms=p2.new_vol_freeze_until_ms,
+    )
+    assert p3.suppress_open_reason is None
+    assert p3.new_vol_freeze_until_ms is None
+    assert "bid_open" in p3.desired_slots and "ask_open" in p3.desired_slots
+
+    # 4. Quiet connected coin in _expiry_loop refreshes via zero-quota REST l2Book without canceling orders
+    cfg_path = tmp_path / "quiet.toml"
+    cfg_path.write_text(
+        (REPO_ROOT / "config" / "hip3-mm-500-live.toml")
+        .read_text()
+        .replace('quote_stale_secs = "10.0"', 'quote_stale_secs = "30.0"')
+    )
+    q_plan = load_hip3_mm_plan(cfg_path)
+    info = _StubInfo(spot_usdc="500.0")
+    info.l2_books["io:ANTH"] = ("2078.4", "2078.6")
+    ledger = Hip3MmLedger(tmp_path / "quiet.sqlite3", tmp_path)
+    ex = _StubExec("0xabc")
+    rt = Hip3MmRuntime(plan=q_plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=ex, execute_live=True)
+    rt._init_universe()
+    rt.md_bbo_count = 1
+    now_live_ms = int(time.time() * 1000)
+    # Seed resting open order and an aging (22s > 0.7 * 30s) quote on a healthy WS coin
+    rt.quotes["io:ANTH"] = BboQuote("io:ANTH", now_live_ms - 22_000, now_live_ms - 22_000, Decimal("2078.4"), Decimal("10"), Decimal("2078.6"), Decimal("10"))
+    rt.resting_orders["io:ANTH"]["bid_open"] = RestingOrder("bid_open", 701, "0xa10c1", True, Decimal("2070.0"), Decimal("0.02"), False, now_live_ms - 25_000)
+
+    async def _run_one_expiry() -> None:
+        orig_sleep = rt._sleep_or_stop
+        calls = 0
+
+        async def _once(_secs: float) -> None:
+            nonlocal calls
+            calls += 1
+            if calls >= 2:
+                rt.stop_event.set()
+            await asyncio.sleep(0)
+
+        rt._sleep_or_stop = _once  # type: ignore[method-assign]
+        try:
+            await rt._expiry_loop()
+            if rt.in_flight_tasks:
+                await asyncio.gather(*list(rt.in_flight_tasks), return_exceptions=True)
+        finally:
+            rt._sleep_or_stop = orig_sleep  # type: ignore[method-assign]
+
+    asyncio.run(_run_one_expiry())
+    assert "io:ANTH" in info.l2_calls
+    assert (int(time.time() * 1000) - rt.quotes["io:ANTH"].local_ms) < 5_000
+    assert ex.sent_cancels == []
+
+    # 5. Stale/aging REST l2Book (l1_ms 20s, 100s old, or missing time) MUST NOT overwrite self.quotes
+    now_t = int(time.time() * 1000)
+    orig_q = BboQuote("io:ANTH", now_t - 22_000, now_t - 22_000, Decimal("2078.4"), Decimal("10"), Decimal("2078.6"), Decimal("10"))
+    rt.quotes["io:ANTH"] = orig_q
+    orig_l2 = info.l2_book
+    bad_books = [
+        {"time": now_t - 100_000, "levels": [[{"px": "2050.0", "sz": "10"}], [{"px": "2050.2", "sz": "10"}]]},
+        {"time": now_t - 20_000, "levels": [[{"px": "2050.0", "sz": "10"}], [{"px": "2050.2", "sz": "10"}]]},
+        {"levels": [[{"px": "2050.0", "sz": "10"}], [{"px": "2050.2", "sz": "10"}]]},
+    ]
+    for bad_bk in bad_books:
+        info.l2_book = lambda coin, _bk=bad_bk: _bk  # type: ignore[method-assign]
+
+        async def _run_stale_rest() -> None:
+            rt._spawn_quiet_bbo_refresh("io:ANTH", "io:ANTH", orig_q.local_ms, (orig_q.bid_px, orig_q.ask_px), 30_000)
+            if rt.in_flight_tasks:
+                await asyncio.gather(*list(rt.in_flight_tasks), return_exceptions=True)
+
+        asyncio.run(_run_stale_rest())
+        assert rt.quotes["io:ANTH"] == orig_q
+    info.l2_book = orig_l2  # type: ignore[method-assign]
+    ledger.close()
+
+
+def test_v3_1_rate_limit_preflight_reactive_trip_and_reconcile_recovery(tmp_path: Path) -> None:
+    assert is_rate_limit_error("Too many cumulative requests sent (33888 > 31860)") is True
+    assert is_rate_limit_error("Post only order would have immediately matched") is False
+    parsed_rl = parse_user_rate_limit(
+        {"cumVlm": "21861.42", "nRequestsUsed": 33888, "nRequestsCap": 31861, "nRequestsSurplus": 0}
+    )
+    assert parsed_rl.headroom == -2027
+    # Positive nRequestsSurplus adds to headroom; missing usage counter MUST raise ValueError
+    parsed_surplus = parse_user_rate_limit(
+        {"cumVlm": "0", "nRequestsUsed": 0, "nRequestsCap": 10000, "nRequestsSurplus": 500}
+    )
+    assert parsed_surplus.headroom == 10500
+    with pytest.raises(ValueError, match="missing counters"):
+        parse_user_rate_limit({"nRequestsCap": 10000})
+
+    cfg_path = tmp_path / "rl_v3.toml"
+    cfg_path.write_text(
+        (REPO_ROOT / "config" / "hip3-mm-500-live.toml")
+        .read_text()
+        .replace("[policy]", '[policy]\nmin_rate_limit_headroom = 300\nopen_chase_refresh_ms = 5000')
+    )
+    plan = load_hip3_mm_plan(cfg_path)
+
+    # 1. Preflight MUST refuse live start BEFORE exec_client.connect() / updateLeverage when headroom < floor + lev updates
+    info_low = _StubInfo(spot_usdc="500.0")
+    info_low.rl_used = 33_888
+    info_low.rl_cap = 31_861
+    ledger1 = Hip3MmLedger(tmp_path / "rl1.sqlite3", tmp_path)
+    ex1 = _StubExec("0xabc")
+    rt1 = Hip3MmRuntime(plan=plan, info_client=info_low, ledger=ledger1, account_address="0xabc", exec_client=ex1, execute_live=True)
+    with pytest.raises(RuntimeError, match="request headroom -2027 < 300"):
+        asyncio.run(rt1.preflight(live_mode=True))
+    assert ex1.connected is False
+    assert ex1.leverage_updates == []
+    # Also refuse when headroom == 300 but 3 coins require updateLeverage (need >= 303)
+    info_edge = _StubInfo(spot_usdc="500.0")
+    info_edge.rl_used = 9_700
+    info_edge.rl_cap = 10_000
+    info_edge.active_asset_data = lambda u, c: {"leverage": {"type": "cross", "value": 3}}  # type: ignore[method-assign]
+    rt1b = Hip3MmRuntime(plan=plan, info_client=info_edge, ledger=ledger1, account_address="0xabc", exec_client=ex1, execute_live=True)
+    with pytest.raises(RuntimeError, match="request headroom 300 < 303"):
+        asyncio.run(rt1b.preflight(live_mode=True))
+    assert ex1.connected is False
+    # Flatten preflight MUST still succeed even when over cap!
+    asyncio.run(rt1.preflight(live_mode=True, allow_positions=True, for_flatten=True))
+    assert ex1.connected is True
+    ledger1.close()
+
+    # 2. Reactive trip on "Too many cumulative requests sent" + proactive reconcile hysteresis recovery
+    info_ok = _StubInfo(spot_usdc="500.0")
+    info_ok.rl_used = 100
+    info_ok.rl_cap = 10_000
+    ledger2 = Hip3MmLedger(tmp_path / "rl2.sqlite3", tmp_path)
+    ex2 = _StubExec("0xabc")
+    rt2 = Hip3MmRuntime(plan=plan, info_client=info_ok, ledger=ledger2, account_address="0xabc", exec_client=ex2, execute_live=True)
+    asyncio.run(rt2.preflight(live_mode=True))
+
+    now_ms = int(time.time() * 1000)
+    rt2.quotes["io:ANTH"] = BboQuote("io:ANTH", now_ms, now_ms, Decimal("2078.4"), Decimal("10"), Decimal("2078.6"), Decimal("10"))
+    rt2.quotes["io:OAI"] = BboQuote("io:OAI", now_ms, now_ms, Decimal("1270.0"), Decimal("10"), Decimal("1270.3"), Decimal("10"))
+    rt2.resting_orders["io:OAI"]["bid_open"] = RestingOrder("bid_open", 801, make_cloid("io:OAI", "bid_open", 1), True, Decimal("1260.0"), Decimal("0.04"), False, now_ms - 5000)
+
+    # Simulate rate-limit rejection on io:ANTH open placement
+    rl_err = "Too many cumulative requests sent (33888 > 31860) for cumulative volume traded $21861.42."
+    ex2.next_order_statuses = [
+        LegOrderStatus(Decimal("0"), Decimal("0"), None, "error", rl_err),
+        LegOrderStatus(Decimal("0"), Decimal("0"), None, "error", rl_err),
+    ]
+
+    async def _exercise_reactive_and_reconcile() -> None:
+        await rt2._on_coin_update("io:ANTH")
+        # Drain scheduled cross-coin cancel tasks
+        if rt2.in_flight_tasks:
+            await asyncio.gather(*list(rt2.in_flight_tasks), return_exceptions=True)
+
+        assert rt2._rl_suppress_opens is True
+        # Slot retry backed off >= 10s
+        assert rt2.last_slot_attempt_ms[("io:ANTH", "bid_open")] >= now_ms + 10_000
+        # Resting open order on io:OAI was canceled cleanly under its own lock
+        assert "bid_open" not in rt2.resting_orders["io:OAI"]
+        assert any(oid == 801 for batch in ex2.sent_cancels for _, oid in batch)
+
+        # Unwind_ro MUST remain allowed even while _rl_suppress_opens is True!
+        rt2.inventory["io:ANTH"] = CoinInventory(szi=Decimal("0.050"), entry_px=Decimal("2078.0"), opened_ms=now_ms - 10_000)
+        plan_pos = rt2._build_coin_plan("io:ANTH", now_ms + 100)
+        assert plan_pos.suppress_open_reason == "rate_limit_low"
+        assert "unwind_ro" in plan_pos.desired_slots
+        assert "bid_open" not in plan_pos.desired_slots and "ask_open" not in plan_pos.desired_slots
+
+        # Fresh flat->positioned transition clears past cooldown (0ms) BUT preserves active future RL backoff!
+        rt2.inventory["io:OAI"] = CoinInventory()
+        rt2.last_slot_attempt_ms[("io:OAI", "unwind_ro")] = now_ms - 100
+        rt2._process_live_fill(
+            {
+                "coin": "io:OAI",
+                "tid": 9991,
+                "time": now_ms + 200,
+                "oid": 802,
+                "px": "1270.0",
+                "sz": "0.030",
+                "side": "B",
+                "crossed": False,
+                "closedPnl": "0",
+                "fee": "0.001",
+                "startPosition": "0",
+                "dir": "Open Long",
+            }
+        )
+        assert ("io:OAI", "unwind_ro") not in rt2.last_slot_attempt_ms
+        # Now test active future RL backoff survives matching userFills
+        rt2.inventory["io:SNDK"] = CoinInventory()
+        future_bo = int(time.time() * 1000) + 10_500
+        rt2.last_slot_attempt_ms[("io:SNDK", "unwind_ro")] = future_bo
+        rt2._process_live_fill(
+            {
+                "coin": "io:SNDK",
+                "tid": 9992,
+                "time": int(time.time() * 1000) + 10,
+                "oid": 803,
+                "px": "97.68",
+                "sz": "0.4000",
+                "side": "B",
+                "crossed": False,
+                "closedPnl": "0",
+                "fee": "0.001",
+                "startPosition": "0",
+                "dir": "Open Long",
+            }
+        )
+        assert rt2.last_slot_attempt_ms[("io:SNDK", "unwind_ro")] == future_bo
+
+        # Emergency IOC hitting rate limit MUST trip global _rl_suppress_opens, AND repeated
+        # emergency flatten calls MUST honor 10.5s cancel backoff on a rate-limited resting order
+        rt2._rl_suppress_opens = False
+        rt2._rl_reactive_until_ms = 0
+        rt2._rl_cancel_backoff_until_ms.clear()
+        rt2._last_flatten_attempt_ms.clear()
+        rt2.resting_orders["io:SNDK"]["unwind_ro"] = RestingOrder(
+            "unwind_ro", 889, make_cloid("io:SNDK", "unwind_ro", 9), False, Decimal("97.70"), Decimal("0.4000"), True, now_ms - 5000
+        )
+        orig_cancel_ef = ex2.cancel_orders
+        ef_cancel_calls = 0
+
+        async def _rl_ef_cancel(cancels: list[tuple[int, int]]) -> CancelBatchOutcome:
+            nonlocal ef_cancel_calls
+            ef_cancel_calls += 1
+            return CancelBatchOutcome(
+                False,
+                "err",
+                5.0,
+                tuple(CancelItemStatus(False, "error", rl_err) for _ in cancels),
+                ({"error": rl_err},),
+                rl_err,
+            )
+
+        ex2.cancel_orders = _rl_ef_cancel  # type: ignore[method-assign]
+        ex2.next_order_statuses = [LegOrderStatus(Decimal("0"), Decimal("0"), None, "error", rl_err)]
+        t_ef = int(time.time() * 1000)
+        await rt2._emergency_flatten_coin_live("io:SNDK", "coin_stop_loss", t_ef)
+        await rt2._emergency_flatten_coin_live("io:SNDK", "coin_stop_loss", t_ef + 10)
+        if rt2.in_flight_tasks:
+            await asyncio.gather(*list(rt2.in_flight_tasks), return_exceptions=True)
+        ex2.cancel_orders = orig_cancel_ef  # type: ignore[method-assign]
+        assert rt2._rl_suppress_opens is True
+        assert ef_cancel_calls == 1
+        rt2._rl_cancel_backoff_until_ms.clear()
+        rt2.resting_orders["io:SNDK"].clear()
+
+        # In-flight placement awaiting ACK when another coin trips _rl_suppress_opens MUST cancel immediately after ACK
+        rt2._rl_suppress_opens = False
+        rt2._rl_reactive_until_ms = 0
+        rt2.inventory["io:OAI"] = CoinInventory()
+        rt2.resting_orders["io:OAI"].clear()
+        rt2.last_slot_attempt_ms.clear()
+        ack_gate = asyncio.Event()
+        entered_send = asyncio.Event()
+        orig_send = ex2.send_orders
+
+        async def _gated_send(wires: list[dict[str, Any]]) -> OrderBatchOutcome:
+            entered_send.set()
+            await ack_gate.wait()
+            return await orig_send(wires)
+
+        ex2.send_orders = _gated_send  # type: ignore[method-assign]
+        t_oai = asyncio.create_task(rt2._on_coin_update("io:OAI"))
+        await entered_send.wait()
+        # While io:OAI holds its lock awaiting ACK, another coin trips global RL suppression
+        rt2._trip_rate_limit_guard("io:ANTH", int(time.time() * 1000))
+        ex2.send_orders = orig_send  # type: ignore[method-assign]
+        ack_gate.set()
+        await t_oai
+        if rt2.in_flight_tasks:
+            await asyncio.gather(*list(rt2.in_flight_tasks), return_exceptions=True)
+        assert rt2.resting_orders["io:OAI"] == {}
+
+        # Rate-limited cancel MUST back off (no self-retry spin loop!)
+        rt2._rl_suppress_opens = True
+        rt2.resting_orders["io:OAI"]["bid_open"] = RestingOrder(
+            "bid_open", 888, make_cloid("io:OAI", "bid_open", 8), True, Decimal("1260.0"), Decimal("0.04"), False, now_ms - 5000
+        )
+        orig_cancel = ex2.cancel_orders
+        cancel_calls = 0
+
+        async def _rl_cancel(cancels: list[tuple[int, int]]) -> CancelBatchOutcome:
+            nonlocal cancel_calls
+            cancel_calls += 1
+            return CancelBatchOutcome(
+                False,
+                "err",
+                5.0,
+                tuple(CancelItemStatus(False, "error", rl_err) for _ in cancels),
+                ({"error": rl_err},),
+                rl_err,
+            )
+
+        ex2.cancel_orders = _rl_cancel  # type: ignore[method-assign]
+        await rt2._on_coin_update("io:OAI")
+        if rt2.in_flight_tasks:
+            await asyncio.gather(*list(rt2.in_flight_tasks), return_exceptions=True)
+        assert cancel_calls == 1
+        # A subsequent update inside the 10.5s cancel backoff must NOT re-fire cancel_orders
+        await rt2._on_coin_update("io:OAI")
+        assert cancel_calls == 1
+        ex2.cancel_orders = orig_cancel  # type: ignore[method-assign]
+        rt2._rl_cancel_backoff_until_ms.clear()
+        rt2.resting_orders["io:OAI"].clear()
+
+        # Rate-limited cancel_by_cloid after placement timeout MUST trip _rl_suppress_opens
+        rt2._rl_suppress_opens = False
+        rt2._rl_reactive_until_ms = 0
+        rt2.last_slot_attempt_ms.clear()
+        ex2.send_orders_exc = TimeoutError("ack timeout")
+        orig_cancel_cloid = ex2.cancel_by_cloid
+
+        async def _rl_cancel_cloid(cancels: list[tuple[int, str]]) -> CancelBatchOutcome:
+            return CancelBatchOutcome(
+                False,
+                "err",
+                5.0,
+                tuple(CancelItemStatus(False, "error", rl_err) for _ in cancels),
+                ({"error": rl_err},),
+                rl_err,
+            )
+
+        ex2.cancel_by_cloid = _rl_cancel_cloid  # type: ignore[method-assign]
+        await rt2._on_coin_update("io:OAI")
+        if rt2.in_flight_tasks:
+            await asyncio.gather(*list(rt2.in_flight_tasks), return_exceptions=True)
+        ex2.cancel_by_cloid = orig_cancel_cloid  # type: ignore[method-assign]
+        assert rt2._rl_suppress_opens is True
+        rt2.pending_slots["io:OAI"].clear()
+
+        # Reconcile hysteresis: headroom=400 (< resume 450) keeps opens suppressed; headroom=500 after reactive window resumes
+        rt2._rl_reactive_until_ms = 0
+        info_ok.rl_used = 9_600
+        info_ok.rl_cap = 10_000  # headroom = 400 (< 450)
+        await rt2._run_periodic_reconcile()
+        assert rt2._rl_suppress_opens is True
+
+        info_ok.rl_used = 9_400
+        info_ok.rl_cap = 10_000  # headroom = 600 (>= 450)
+        await rt2._run_periodic_reconcile()
+        assert rt2._rl_suppress_opens is False
+
+    asyncio.run(_exercise_reactive_and_reconcile())
+    ledger2.close()
 
