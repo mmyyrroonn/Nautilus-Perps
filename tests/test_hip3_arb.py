@@ -336,6 +336,75 @@ def test_session_funding_oracle_entry_and_exit_rules(tmp_path: Path):
         )
         assert (not dec_4th.approved) and dec_4th.reason == "max_pair_notional"
 
+        # $600 two-leg gross boundary: $510 existing (6 lots across NET+IREN) + $90 ($45*2) <= $600 admits; >$510 rejects
+        paper_plan_chk = load_hip3_arb_plan(REPO_ROOT / "config" / "hip3-arb-paper.toml")
+        gross_510_lots = [
+            PositionRecord(
+                id=10 + i,
+                pair="NET" if i < 3 else "IREN",
+                group_name="para",
+                thin_coin="para:NET" if i < 3 else "para:IREN",
+                xyz_coin="xyz:NET" if i < 3 else "xyz:IREN",
+                direction="buy_thin",
+                qty=Decimal("0.425"),
+                thin_qty=Decimal("0.425"),
+                xyz_qty=Decimal("0.425"),
+                thin_entry_px=Decimal("100.00"),
+                xyz_entry_px=Decimal("100.00"),
+                entry_edge_bps=Decimal("15.0"),
+                opened_ms=now_ms - 60_000,
+                neg_funding_since_ms=None,
+                thin_exit_px=None,
+                xyz_exit_px=None,
+                exit_edge_bps=None,
+                closed_ms=None,
+                realized_pnl_usd=None,
+                est_fee_usd=None,
+                status="OPEN",
+                close_reason=None,
+            )
+            for i in range(6)
+        ]
+        gross_over_lots = gross_510_lots[:-1] + [
+            PositionRecord(
+                id=15,
+                pair="IREN",
+                group_name="para",
+                thin_coin="para:IREN",
+                xyz_coin="xyz:IREN",
+                direction="buy_thin",
+                qty=Decimal("0.425"),
+                thin_qty=Decimal("0.425"),
+                xyz_qty=Decimal("0.425"),
+                thin_entry_px=Decimal("100.00"),
+                xyz_entry_px=Decimal("100.10"),
+                entry_edge_bps=Decimal("15.0"),
+                opened_ms=now_ms - 60_000,
+                neg_funding_since_ms=None,
+                thin_exit_px=None,
+                xyz_exit_px=None,
+                exit_edge_bps=None,
+                closed_ms=None,
+                realized_pnl_usd=None,
+                est_fee_usd=None,
+                status="OPEN",
+                close_reason=None,
+            )
+        ]
+        for chk_plan in (plan, paper_plan_chk):
+            dec_gross_ok = evaluate_entry(
+                pair_meta=pm_para, thin_quote=tq_anth, xyz_quote=xq_anth, thin_ctx=tc_anth, xyz_ctx=xc_anth,
+                xyz_prev_mid_1s=None, now_ms=now_ms, now_utc=now_utc, plan=chk_plan, daily_state=daily,
+                open_positions=gross_510_lots, last_pair_action_ms=None,
+            )
+            assert dec_gross_ok.approved and dec_gross_ok.qty == Decimal("0.35")
+            dec_gross_over = evaluate_entry(
+                pair_meta=pm_para, thin_quote=tq_anth, xyz_quote=xq_anth, thin_ctx=tc_anth, xyz_ctx=xc_anth,
+                xyz_prev_mid_1s=None, now_ms=now_ms, now_utc=now_utc, plan=chk_plan, daily_state=daily,
+                open_positions=gross_over_lots, last_pair_action_ms=None,
+            )
+            assert (not dec_gross_over.approved) and dec_gross_over.reason == "max_gross_notional"
+
         # Oracle divergence > 15 bps blocks entry
         tc_bad = AssetCtx("para:ANTH", Decimal("100.20"), Decimal("100.20"), Decimal("0"), now_ms)
         assert (
