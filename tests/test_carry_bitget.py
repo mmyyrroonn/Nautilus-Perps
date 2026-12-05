@@ -74,6 +74,7 @@ class _LoopbackWsServer:
         self.received_messages: list[str | bytes] = []
         self.received_pings: int = 0
         self.connection_count: int = 0
+        self.connection_headers: list[dict[str, str]] = []
         self._connections: set[Any] = set()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._server: Any = None
@@ -131,6 +132,10 @@ class _LoopbackWsServer:
 
         async def _handler(ws: Any) -> None:
             self.connection_count += 1
+            req = getattr(ws, "request", None)
+            hdrs = getattr(req, "headers", None)
+            if hdrs is not None:
+                self.connection_headers.append({str(k).lower(): str(v) for k, v in hdrs.items()})
             self._connections.add(ws)
             try:
                 async for msg in ws:

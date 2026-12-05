@@ -493,6 +493,7 @@ class GatePublicQuoteFeed:
             try:
                 conn = websockets.connect(
                     self.ws_url,
+                    additional_headers=GATE_DECIMAL_HEADER,
                     ping_interval=None,
                     ping_timeout=None,
                     open_timeout=10.0,
