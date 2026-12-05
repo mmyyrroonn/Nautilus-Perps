@@ -4332,6 +4332,32 @@ def test_v22_opt2_alo_pricing_partial_fills_asymmetric_fees_and_substep(tmp_path
         )
         assert q_jmp is not None and q_jmp[2] is True and q_jmp[0] > Decimal("126.70")
 
+        # Tick-boundary regression (100.00 ask with 0.01 tick vs 99.992 resting bid with 0.001 tick): NO spurious pullback!
+        ro_tick_bd = RestingAloOrder(
+            pair="ANTH_SHARE",
+            thin_coin="para:ANTH",
+            thin_asset=180000,
+            direction="sell_thin",
+            is_buy=True,
+            oid=503,
+            cloid=make_alo_cloid(),
+            px=Decimal("99.992"),
+            orig_qty=Decimal("0.25"),
+            rem_qty=Decimal("0.25"),
+            placed_ms=now_ms - 50,
+        )
+        q_bd = compute_alo_exit_quote(
+            direction="sell_thin",
+            thin_quote=BboQuote("para:ANTH", now_ms, now_ms, Decimal("99.992"), Decimal("0.25"), Decimal("100.00"), Decimal("2")),
+            xyz_quote=BboQuote("xyz:ANT", now_ms, now_ms, Decimal("99.988"), Decimal("5"), Decimal("99.990"), Decimal("5")),
+            thin_sz_dec=2,
+            oldest_opened_ms=now_ms - 40 * 60_000,
+            now_ms=now_ms,
+            plan=plan,
+            current_resting=ro_tick_bd,
+        )
+        assert q_bd is not None and q_bd[2] is False
+
         # 2) Full Alo lifecycle: placement -> 2 partial WS fills (with dup tid ignored) -> xyz IOC hedges -> exact 3.00bp fee
         class _AloInfo(_FakeInfo):
             def __init__(self):
