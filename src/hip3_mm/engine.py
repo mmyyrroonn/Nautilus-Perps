@@ -331,6 +331,7 @@ class Hip3MmRuntime:
         self._paper_oid_seq = 1_000_000
 
         self.abstraction = ""
+        self._last_abstr_obs: str | None = None
         self._last_unified_eq_obs: tuple[int, Decimal] | None = None
         self.start_equity_usd: Decimal | None = None
         self.total_start_equity_usd: Decimal | None = None
@@ -468,6 +469,7 @@ class Hip3MmRuntime:
     ) -> tuple[str, Decimal, dict[str, CoinInventory], list[dict[str, Any]]]:
         """Return (userAbstraction, usable_equity_usd, positions_by_coin, open_orders_on_tracked_coins)."""
         abstraction = self.info.user_abstraction(self.account_address)
+        self._last_abstr_obs = abstraction
         spot_usdc = Decimal("0")
         if abstraction == "unifiedAccount":
             spot = self.info.spot_clearinghouse_state(self.account_address)
@@ -1697,6 +1699,7 @@ class Hip3MmRuntime:
                 return
 
             assert self.exec_client is not None
+            self._last_abstr_obs = None
             self._last_unified_eq_obs = None
             try:
                 epoch_before = self._exec_epoch
@@ -1718,9 +1721,8 @@ class Hip3MmRuntime:
                             "halting opens while preserving reduceOnly recovery"
                         )
                     await self._cancel_all_live_mm_orders(only_ro_false=True)
-                    return
-
-                await self._enforce_equity_loss_caps(utc_day, total_eq)
+                else:
+                    await self._enforce_equity_loss_caps(utc_day, total_eq)
 
                 # Fetch fills off-thread and apply SQLite/inventory mutations strictly on the event loop.
                 since_ms = max(0, self._last_rest_fill_sync_ms - 5000)
@@ -1899,6 +1901,16 @@ class Hip3MmRuntime:
                 self._maybe_stop_if_halted_and_flat(utc_day, exch_flat_confirmed=exch_flat_confirmed)
             except Exception as exc:
                 self._log(f"[reconcile_warn] {type(exc).__name__}: {exc}")
+                obs_abstr = self._last_abstr_obs
+                if obs_abstr is not None and obs_abstr != "unifiedAccount" and len(self._active_dexes()) > 1:
+                    self.abstraction = obs_abstr
+                    if not self.ledger.get_or_init_daily(utc_day).halted:
+                        self.ledger.set_halted(utc_day, f"unsupported_multi_dex_abstraction:{obs_abstr}")
+                        self._log(
+                            f"[HALT] userAbstraction changed to {obs_abstr!r} before DEX timeout; "
+                            "halting opens while preserving reduceOnly recovery"
+                        )
+                    await self._cancel_all_live_mm_orders(only_ro_false=True)
                 obs = self._last_unified_eq_obs
                 if obs is not None and obs[0] >= now_ms - 15_000:
                     await self._enforce_equity_loss_caps(utc_day, obs[1])

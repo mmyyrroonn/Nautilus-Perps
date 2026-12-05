@@ -3031,8 +3031,8 @@ duration_secs = 0
         def frontend_open_orders(self, user: str, dex: str | None = None) -> list[dict[str, Any]]:
             calls.append(("open_orders", dex))
             if dex == "xyz":
-                return [{"coin": "xyz:KIOXIA", "oid": 501}]
-            return [{"coin": "io:DRAM", "oid": 502}]
+                return [{"coin": "xyz:KIOXIA", "oid": 501, "cloid": make_cloid("xyz:KIOXIA", "bid_open", 1)}]
+            return [{"coin": "io:DRAM", "oid": 502, "cloid": make_cloid("io:DRAM", "bid_open", 2)}]
 
         def clearinghouse_state(self, user: str, dex: str | None = None) -> dict[str, Any]:
             calls.append(("clearinghouse_state", dex))
@@ -3106,6 +3106,7 @@ duration_secs = 0
         assert ledger.is_total_halted()[0] is False
 
         # Mid-session abstraction flip away from unifiedAccount halts opens cleanly without false equity halt
+        # AND still reconciles exchange positions (does not skip fill/order/position recovery!)
         info_flip = _MultiDexInfo(abstraction="disabled", xyz_av="250.0")
         info_flip.io_av = "250.0"
         exec_flip = _StubExec()
@@ -3116,6 +3117,31 @@ duration_secs = 0
         today = utc_day_from_ms(int(time.time() * 1000))
         assert ledger.get_or_init_daily(today).halted is True
         assert "unsupported_multi_dex_abstraction" in (ledger.get_or_init_daily(today).halt_reason or "")
+        assert rt_flip.inventory["xyz:KIOXIA"].szi == Decimal("-0.5")
+        # Orphan MM orders on both io and xyz were canceled despite unsupported abstraction
+        canceled_oids = {oid for batch in exec_flip.sent_cancels for _, oid in batch}
+        assert canceled_oids == {501, 502}
+
+        # Mid-session abstraction flip + downstream DEX timeout MUST still halt opens immediately
+        db3 = tmp_path / "v3_flip_timeout.sqlite3"
+        ledger3 = Hip3MmLedger(db3, tmp_path)
+        try:
+            info_ft = _MultiDexInfo(abstraction="disabled", xyz_av="250.0")
+            orig_ch_ft = info_ft.clearinghouse_state
+
+            def _timeout_xyz_ft(user: str, dex: str | None = None) -> dict[str, Any]:
+                if dex == "xyz":
+                    raise TimeoutError("xyz_ch_timeout")
+                return orig_ch_ft(user, dex)
+
+            info_ft.clearinghouse_state = _timeout_xyz_ft  # type: ignore[method-assign]
+            rt_ft = Hip3MmRuntime(plan=small_plan, info_client=info_ft, ledger=ledger3, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+            rt_ft._init_universe()
+            asyncio.run(rt_ft._run_periodic_reconcile())
+            assert ledger3.get_or_init_daily(today).halted is True
+            assert "unsupported_multi_dex_abstraction" in (ledger3.get_or_init_daily(today).halt_reason or "")
+        finally:
+            ledger3.close()
 
         # Unified account: spot USDC drawdown breach MUST still fire even if xyz clearinghouse_state times out
         db2 = tmp_path / "v3_timeout.sqlite3"
