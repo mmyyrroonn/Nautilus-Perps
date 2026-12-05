@@ -5366,6 +5366,8 @@ def test_v22_codex_r2_boundary_and_cross_pair_guards(tmp_path: Path, monkeypatch
             rem_open = ledger6.open_positions()
             assert len(rem_open) == 1 and rem_open[0].id == immature_id
             assert rem_open[0].thin_qty == Decimal("0.07") and rem_open[0].xyz_qty == Decimal("0.13")
+            # R3 #5: Consolidated lot preserves immature sibling's opened_ms (does NOT bypass 20s min_hold_secs!)
+            assert rem_open[0].opened_ms == t_live - 1_000
             # Restart preflight passes cleanly!
             info6.exchange_sizes = {"para:ANTH": "-0.07", "xyz:ANT": "0.13"}
             await rt6.preflight(live_mode=True)
@@ -5373,3 +5375,130 @@ def test_v22_codex_r2_boundary_and_cross_pair_guards(tmp_path: Path, monkeypatch
         asyncio.run(_run_r2_7())
     finally:
         ledger6.close()
+
+
+def test_v22_codex_r3_final_guards(tmp_path: Path, monkeypatch):
+    rth_ts = datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr("src.hip3_arb.engine.time.time", lambda: rth_ts)
+    t_live = int(rth_ts * 1000)
+
+    cfg_m = _single_pair_runtime_cfg(tmp_path, "v22_codex_r3")
+    cfg_m.write_text(
+        cfg_m.read_text(encoding="utf-8").replace('para_pairs = ["ANTH_SHARE"]', 'para_pairs = ["ANTH_SHARE", "NET"]'),
+        encoding="utf-8",
+    )
+    plan_m = load_hip3_arb_plan(cfg_m)
+
+    class _R3Info(_FakeInfo):
+        def __init__(self):
+            super().__init__()
+            self.fills_rest: list[dict[str, Any]] = []
+            self.status_resp: dict[str, Any] = {"status": "unknownOid"}
+            self.open_orders_dex_calls: list[str | None] = []
+
+        def meta(self, dex: str | None = None):
+            if dex == "para":
+                return {"universe": [
+                    {"name": "para:ANTH", "szDecimals": 2, "onlyIsolated": True},
+                    {"name": "para:NET", "szDecimals": 2, "onlyIsolated": True},
+                ]}
+            if dex == "xyz":
+                return {"universe": [
+                    {"name": "xyz:ANT", "szDecimals": 2, "onlyIsolated": False},
+                    {"name": "xyz:NET", "szDecimals": 2, "onlyIsolated": False},
+                ]}
+            return super().meta(dex)
+
+        def meta_and_asset_ctxs(self, dex: str | None = None):
+            if dex == "para":
+                return [self.meta("para"), [
+                    {"oraclePx": "100.0", "markPx": "100.0", "funding": "0.00001"},
+                    {"oraclePx": "100.0", "markPx": "100.0", "funding": "0.00001"},
+                ]]
+            if dex == "xyz":
+                return [self.meta("xyz"), [
+                    {"oraclePx": "100.0", "markPx": "100.0", "funding": "0.00002"},
+                    {"oraclePx": "100.0", "markPx": "100.0", "funding": "0.00002"},
+                ]]
+            return super().meta_and_asset_ctxs(dex)
+
+        def user_fills_by_time(self, user: str, start_time: int, *, aggregate_by_time: bool = False):
+            return list(self.fills_rest)
+
+        def order_status(self, user: str, oid: int | str):
+            return dict(self.status_resp)
+
+        def open_orders(self, user: str, dex: str | None = None):
+            self.open_orders_dex_calls.append(dex)
+            return super().open_orders(user, dex)
+
+    class _R3Exec(_FakeExec):
+        def __init__(self, responses, cancel_outcomes=None):
+            super().__init__(responses)
+            self.cancel_outcomes = list(cancel_outcomes or [])
+
+        async def cancel_by_cloid(self, cancels):
+            if self.cancel_outcomes:
+                return self.cancel_outcomes.pop(0)
+            return CancelOutcome(True, "ok", 60.0, tuple("success" for _ in cancels), tuple("success" for _ in cancels))
+
+    ledger = Hip3ArbLedger(tmp_path / "r3.sqlite3", tmp_path / "r3_logs")
+    try:
+        info = _R3Info()
+        exec_cli = _R3Exec(
+            responses=[],
+            cancel_outcomes=[CancelOutcome(False, "ws_err", 60.0, ("error:timeout",), (), "timeout")],
+        )
+        rt = Hip3ArbRuntime(plan=plan_m, info_client=info, ledger=ledger, account_address="0x" + "22" * 20, exec_client=exec_cli, execute_live=True)
+
+        async def _run_r3():
+            await rt.preflight(live_mode=True)
+            rt._alo_stream_ready = True
+            pm_a, pm_b = rt.pairs_by_name["ANTH_SHARE"], rt.pairs_by_name["NET"]
+            for pm in (pm_a, pm_b):
+                rt.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("100.0"), Decimal("100.0"), Decimal("0.00001"), t_live)
+                rt.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("100.0"), Decimal("100.0"), Decimal("0.00002"), t_live)
+
+            # 1) R3 #1: Pending serial entry ($29) + $5 carried blocks concurrent $29 bulk entry (5+29+29=63 > 40)
+            ledger.add_open_position(
+                pair="NET", group_name="para", thin_coin="para:NET", xyz_coin="xyz:NET",
+                direction="buy_thin", qty=Decimal("0.20"), thin_qty=Decimal("0.20"), xyz_qty=Decimal("0.25"),
+                thin_entry_px=Decimal("100.00"), xyz_entry_px=Decimal("100.25"), entry_edge_bps=Decimal("25.0"), opened_ms=t_live - 1_000,
+            )
+            rt._pending_entries["ANTH_SHARE"] = (Decimal("29.0"), True)
+            rt.quotes["para:NET"] = BboQuote("para:NET", t_live, t_live, Decimal("99.90"), Decimal("5"), Decimal("100.00"), Decimal("5"))
+            rt.quotes["xyz:NET"] = BboQuote("xyz:NET", t_live, t_live, Decimal("100.25"), Decimal("5"), Decimal("100.26"), Decimal("5"))
+            await rt._on_pair_update(pm_b)
+            assert len(exec_cli.sent_batches) == 0
+            rt._pending_entries.clear()
+
+            # 2) R3 #3: Provisional order (oid=None) whose oid=9301 came via WS orderUpdates matches oid-only openOrders on pair_meta.group
+            cloid_p = make_alo_cloid()
+            ro_p = RestingAloOrder(
+                pair="ANTH_SHARE", thin_coin="para:ANTH", thin_asset=pm_a.thin_asset,
+                direction="sell_thin", is_buy=True, oid=None, cloid=cloid_p,
+                px=Decimal("100.01"), orig_qty=Decimal("0.24"), rem_qty=Decimal("0.24"), placed_ms=t_live,
+            )
+            rt.resting_alo["ANTH_SHARE"] = ro_p
+            rt._alo_cloid_to_pair[cloid_p.lower()] = "ANTH_SHARE"
+            rt._handle_order_updates([{"order": {"oid": 9301, "cloid": cloid_p}, "status": "open"}])
+            assert ro_p.oid == 9301
+            info.open_orders_list = [{"coin": "para:ANTH", "side": "B", "sz": "0.24", "oid": 9301}]  # oid ONLY!
+            info.open_orders_dex_calls.clear()
+            async with rt.pair_locks["ANTH_SHARE"]:
+                ok_c = await rt._cancel_resting_alo_locked(pm_a, reason="test_oid_only_oo")
+            assert ok_c is False
+            assert info.open_orders_dex_calls[-1] == pm_a.group
+            assert "ANTH_SHARE" in rt.resting_alo
+
+            # 3) R3 #2: Late WS 'filled' (0.30) AFTER order already left resting_alo, with empty REST fills -> locks alo_terminal_fills_missing!
+            rt.resting_alo.pop("ANTH_SHARE", None)
+            ledger.clear_reconciliation_lock()
+            rt._handle_order_updates([{"order": {"oid": 9301, "cloid": cloid_p, "origSz": "0.30", "sz": "0"}, "status": "filled"}])
+            if rt.in_flight_tasks:
+                await asyncio.gather(*list(rt.in_flight_tasks))
+            assert (ledger.reconciliation_lock() or "").startswith("alo_terminal_fills_missing:")
+
+        asyncio.run(_run_r3())
+    finally:
+        ledger.close()

@@ -2588,7 +2588,11 @@ class Hip3ArbRuntime:
                         sum(((rem_t_by_id[l.id] + rem_x_by_id[l.id]) * l.entry_edge_bps for l in surviving), Decimal("0"))
                         / (agg_t + agg_x)
                     )
-                    earliest_opened = min(l.opened_ms for l in surviving)
+                    consol_opened = (
+                        keep_lot.opened_ms
+                        if any(rem_t_by_id[l.id] == 0 for l in surviving)
+                        else min(l.opened_ms for l in surviving)
+                    )
                     absorb = [
                         (l.id, booked_pnl_by_id[l.id], booked_fee_by_id[l.id])
                         for l in surviving
@@ -2602,7 +2606,7 @@ class Hip3ArbRuntime:
                         thin_entry_px=w_thin_px,
                         xyz_entry_px=w_xyz_px,
                         entry_edge_bps=w_edge,
-                        opened_ms=earliest_opened,
+                        opened_ms=consol_opened,
                         absorb_closures=absorb,
                         thin_exit_px=t_px,
                         xyz_exit_px=x_px,
@@ -2686,6 +2690,9 @@ class Hip3ArbRuntime:
             if oid is not None:
                 self._alo_oid_to_pair[oid] = pair
                 self._alo_oid_to_cloid[oid] = cloid_low
+                ro_cur = self.resting_alo.get(pair)
+                if ro_cur is not None and ro_cur.oid is None and ro_cur.cloid.lower() == cloid_low:
+                    ro_cur.oid = oid
         if pair is None:
             return None
 
@@ -2726,16 +2733,7 @@ class Hip3ArbRuntime:
             async with self.pair_locks[pair_meta.pair]:
                 await self._drain_alo_fills_locked(pair_meta)
                 ro = self.resting_alo.get(pair_meta.pair)
-                if ro is None:
-                    if reason == "ws_order_update:filled":
-                        since_ms = (
-                            max(0, self._last_alo_rest_sync_ms - 15_000)
-                            if self._last_alo_rest_sync_ms > 0
-                            else max(0, int(time.time() * 1000) - 60_000)
-                        )
-                        await self._sync_alo_fills_from_rest_locked(pair_meta, since_ms=since_ms)
-                    return
-                if (target_oid is not None and ro.oid != target_oid) or (
+                if ro is None or (target_oid is not None and ro.oid != target_oid) or (
                     target_cloid is not None and ro.cloid.lower() != target_cloid.lower()
                 ):
                     if reason == "ws_order_update:filled":
@@ -2744,7 +2742,34 @@ class Hip3ArbRuntime:
                             if self._last_alo_rest_sync_ms > 0
                             else max(0, int(time.time() * 1000) - 60_000)
                         )
-                        await self._sync_alo_fills_from_rest_locked(pair_meta, since_ms=since_ms)
+                        sync_ok = await self._sync_alo_fills_from_rest_locked(pair_meta, since_ms=since_ms)
+                        t_cloid = target_cloid.lower() if target_cloid is not None else (
+                            self._alo_oid_to_cloid.get(target_oid) if target_oid is not None else None
+                        )
+                        ws_req = max(
+                            self._alo_ws_reported_filled_by_cloid.get(t_cloid, Decimal("0")) if t_cloid is not None else Decimal("0"),
+                            self._alo_ws_reported_filled_by_oid.get(target_oid, Decimal("0")) if target_oid is not None else Decimal("0"),
+                        )
+                        thin_step = Decimal(10) ** (-pair_meta.thin_sz_dec)
+
+                        def _booked_target() -> Decimal:
+                            return max(
+                                self._alo_booked_qty_by_cloid.get(t_cloid, Decimal("0")) if t_cloid is not None else Decimal("0"),
+                                self._alo_booked_qty_by_oid.get(target_oid, Decimal("0")) if target_oid is not None else Decimal("0"),
+                            )
+
+                        booked_t = _booked_target()
+                        if ws_req > 0 and ((not sync_ok) or (ws_req - booked_t) >= thin_step):
+                            await asyncio.sleep(0.25)
+                            sync_ok2 = await self._sync_alo_fills_from_rest_locked(pair_meta, since_ms=since_ms)
+                            booked_t = _booked_target()
+                            if (not sync_ok2) or (ws_req - booked_t) >= thin_step:
+                                now_ms = int(time.time() * 1000)
+                                utc_day = utc_day_from_ms(now_ms)
+                                halt_msg = f"alo_terminal_fills_missing:{pair_meta.pair}:{booked_t}/{ws_req}"
+                                self.ledger.set_halted(utc_day, halt_msg)
+                                self.ledger.set_reconciliation_lock(halt_msg)
+                                self._log(f"[HALT] {halt_msg}")
                     return
                 await self._cancel_resting_alo_locked(pair_meta, reason=reason)
 
@@ -3019,11 +3044,18 @@ class Hip3ArbRuntime:
                         ):
                             return True
                 if top_st == "unknownOid" and not cancel_ok:
-                    # Confirm absence via L1 openOrders; only set terminal=True if openOrders succeeds and excludes ro
-                    live_oo = await asyncio.to_thread(self.info.open_orders, self.account_address, "para")
+                    # Confirm absence via L1 openOrders on the pair's actual dex; match both cloid and any bound oid
+                    live_oo = await asyncio.to_thread(self.info.open_orders, self.account_address, pair_meta.group)
                     if isinstance(live_oo, list):
+                        known_oids = {
+                            o_id
+                            for o_id, c_low in self._alo_oid_to_cloid.items()
+                            if c_low == ro.cloid.lower()
+                        }
+                        if ro.oid is not None:
+                            known_oids.add(ro.oid)
                         still_open = any(
-                            (ro.oid is not None and o.get("oid") == ro.oid)
+                            (isinstance(o.get("oid"), int) and not isinstance(o.get("oid"), bool) and o["oid"] in known_oids)
                             or (isinstance(o.get("cloid"), str) and o["cloid"].lower() == ro.cloid.lower())
                             for o in live_oo
                             if isinstance(o, dict)
@@ -3407,6 +3439,9 @@ class Hip3ArbRuntime:
                 if oid is not None:
                     self._alo_oid_to_pair[oid] = pair
                     self._alo_oid_to_cloid[oid] = cloid_low
+                    ro_cur = self.resting_alo.get(pair)
+                    if ro_cur is not None and ro_cur.oid is None and ro_cur.cloid.lower() == cloid_low:
+                        ro_cur.oid = oid
             if pair is None:
                 continue
             pm = self.pairs_by_name.get(pair)
@@ -3651,11 +3686,8 @@ class Hip3ArbRuntime:
                 if gross_open + pending_gross + clip_est * Decimal("2") > self.plan.limits.max_gross_notional_usd:
                     return
                 carried_unhedged = self._global_carried_unhedged_usd()
-                if is_serial:
-                    pending_serial = sum((n for n, ser in self._pending_entries.values() if ser), Decimal("0"))
-                    if carried_unhedged + pending_serial + clip_est > self.plan.limits.max_unhedged_usd:
-                        return
-                elif carried_unhedged + clip_est > self.plan.limits.max_unhedged_usd:
+                pending_serial = sum((n for n, ser in self._pending_entries.values() if ser), Decimal("0"))
+                if carried_unhedged + pending_serial + clip_est > self.plan.limits.max_unhedged_usd:
                     return
                 self._pending_entries[pair_meta.pair] = (clip_est, is_serial)
                 try:
@@ -4208,12 +4240,19 @@ class Hip3ArbRuntime:
                 await periodic_task
             with suppress(asyncio.CancelledError, Exception):
                 await watchdog_task
-            if self.in_flight_tasks:
+            while self.in_flight_tasks:
                 await asyncio.gather(*list(self.in_flight_tasks), return_exceptions=True)
             exit_rc = 0
             if self.execute_live and self.exec_client is not None and self.resting_alo:
                 if not await self._cancel_all_resting_alo(reason="shutdown"):
                     exit_rc = 1
+            while self.in_flight_tasks:
+                await asyncio.gather(*list(self.in_flight_tasks), return_exceptions=True)
+            if self.execute_live and self.exec_client is not None and self.resting_alo:
+                if not await self._cancel_all_resting_alo(reason="shutdown_final"):
+                    exit_rc = 1
+            while self.in_flight_tasks:
+                await asyncio.gather(*list(self.in_flight_tasks), return_exceptions=True)
             if self.execute_live and self.resting_alo:
                 exit_rc = 1
             if self.exec_client is not None:
