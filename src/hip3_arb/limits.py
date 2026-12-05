@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 
 # Hard caps (configuration can only tighten, never loosen)
 HARD_CLIP_NOTIONAL_USD = Decimal("50")
-HARD_MAX_PAIR_NOTIONAL_USD = Decimal("100")
+HARD_MAX_PAIR_NOTIONAL_USD = Decimal("150")
 HARD_MAX_GROSS_NOTIONAL_USD = Decimal("600")
 HARD_MAX_CONCURRENT_PAIRS = 6
 HARD_MAX_UNHEDGED_USD = Decimal("60")

@@ -53,7 +53,7 @@ from src.hip3_arb.hl_wire import (
     sign_l1_action,
     tick_size_for_px,
 )
-from src.hip3_arb.ledger import Hip3ArbLedger, LedgerOwnershipError, utc_day_from_ms
+from src.hip3_arb.ledger import Hip3ArbLedger, LedgerOwnershipError, PositionRecord, utc_day_from_ms
 from src.hip3_arb.limits import LimitValidationError, clamp_limits
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -157,9 +157,10 @@ def test_limits_clamping_and_config_blacklist(tmp_path: Path):
     paper_plan = load_hip3_arb_plan(REPO_ROOT / "config" / "hip3-arb-paper.toml")
     assert plan.mode == "live"
     assert paper_plan.mode == "paper"
-    assert plan.limits.clip_notional_usd == Decimal("30")
-    assert plan.limits.max_pair_notional_usd == Decimal("90")
-    assert plan.limits.max_gross_notional_usd == Decimal("300")
+    assert plan.limits.clip_notional_usd == Decimal("45")
+    assert plan.limits.max_pair_notional_usd == Decimal("135")
+    assert plan.limits.max_gross_notional_usd == Decimal("600")
+    assert plan.limits.max_unhedged_usd == Decimal("55")
     assert plan.limits.max_concurrent_pairs == 5
     assert plan.limits.max_daily_loss_usd == Decimal("5")
     assert plan.limits.max_rolling_loss_usd == Decimal("2.0")
@@ -182,9 +183,9 @@ def test_limits_clamping_and_config_blacklist(tmp_path: Path):
     assert plan.policy.high_edge_entry_bps == Decimal("14.0")
     assert plan.policy.high_edge_close_cost_bps == Decimal("2.5")
     assert plan.para_pairs == ("ANTH_SHARE", "NET", "IREN", "TTWO", "AVGO", "AAOI", "CRWD", "SMH")
-    assert plan.clip_for_pair("TTWO") == Decimal("20")
-    assert plan.clip_for_pair("ANTH_SHARE") == Decimal("30")
-    assert plan.clip_for_pair("SMH") == Decimal("30")
+    assert plan.clip_for_pair("TTWO") == Decimal("30")
+    assert plan.clip_for_pair("ANTH_SHARE") == Decimal("45")
+    assert plan.clip_for_pair("SMH") == Decimal("45")
 
     # Attempt to loosen every limit above hard bounds -> strictly clamped
     clamped = clamp_limits(
@@ -206,7 +207,7 @@ def test_limits_clamping_and_config_blacklist(tmp_path: Path):
         min_start_usdc="10",
     )
     assert clamped.clip_notional_usd == Decimal("50")
-    assert clamped.max_pair_notional_usd == Decimal("100")
+    assert clamped.max_pair_notional_usd == Decimal("150")
     assert clamped.max_gross_notional_usd == Decimal("600")
     assert clamped.max_concurrent_pairs == 6
     assert clamped.max_daily_loss_usd == Decimal("25")
@@ -259,7 +260,7 @@ def test_session_funding_oracle_entry_and_exit_rules(tmp_path: Path):
     ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
     try:
         daily = ledger.get_or_init_daily("2026-12-03")
-        # Construct +13 bps buy_thin quote: thin ask=100.00, xyz bid=100.13 ($30 clip -> 0.29)
+        # Construct +13 bps buy_thin quote: thin ask=100.00, xyz bid=100.13 ($45 clip -> 0.44)
         tq = BboQuote("para:ANTH", now_ms, now_ms, Decimal("99.90"), Decimal("2"), Decimal("100.00"), Decimal("2"))
         xq = BboQuote("xyz:ANT", now_ms, now_ms, Decimal("100.13"), Decimal("5"), Decimal("100.14"), Decimal("5"))
         tc = AssetCtx("para:ANTH", Decimal("100.0"), Decimal("100.0"), Decimal("0.00001"), now_ms)
@@ -279,7 +280,61 @@ def test_session_funding_oracle_entry_and_exit_rules(tmp_path: Path):
             open_positions=[],
             last_pair_action_ms=None,
         )
-        assert dec.approved and dec.direction == "buy_thin" and dec.qty == Decimal("0.29")
+        assert dec.approved and dec.direction == "buy_thin" and dec.qty == Decimal("0.44")
+
+        # Verify $45 live clip against realistic $110 para:ANTH L1 (0.866 @ 127.00) still qualifies for 2.0x OPEN_BULK
+        tq_anth = BboQuote("para:ANTH", now_ms, now_ms, Decimal("126.90"), Decimal("0.866"), Decimal("127.00"), Decimal("0.866"))
+        xq_anth = BboQuote("xyz:ANT", now_ms, now_ms, Decimal("127.20"), Decimal("5"), Decimal("127.22"), Decimal("5"))
+        tc_anth = AssetCtx("para:ANTH", Decimal("127.0"), Decimal("127.0"), Decimal("0.00001"), now_ms)
+        xc_anth = AssetCtx("xyz:ANT", Decimal("127.0"), Decimal("127.0"), Decimal("0.00002"), now_ms)
+        dec_anth = evaluate_entry(
+            pair_meta=pm_para,
+            thin_quote=tq_anth,
+            xyz_quote=xq_anth,
+            thin_ctx=tc_anth,
+            xyz_ctx=xc_anth,
+            xyz_prev_mid_1s=None,
+            now_ms=now_ms,
+            now_utc=now_utc,
+            plan=plan,
+            daily_state=daily,
+            open_positions=[],
+            last_pair_action_ms=None,
+        )
+        assert dec_anth.approved and dec_anth.qty == Decimal("0.35") and dec_anth.use_bulk is True
+
+        # 3 lots of 0.35 @ 127 ($133.35 <= $135) fit inside max_pair_notional_usd; 4th lot blocked
+        two_lots = [
+            PositionRecord(
+                id=i, pair="ANTH_SHARE", group_name="para", thin_coin="para:ANTH", xyz_coin="xyz:ANT",
+                direction="buy_thin", qty=Decimal("0.35"), thin_qty=Decimal("0.35"), xyz_qty=Decimal("0.35"),
+                thin_entry_px=Decimal("127.00"), xyz_entry_px=Decimal("127.20"), entry_edge_bps=Decimal("15.7"),
+                opened_ms=now_ms - 60_000, neg_funding_since_ms=None, thin_exit_px=None, xyz_exit_px=None,
+                exit_edge_bps=None, closed_ms=None, realized_pnl_usd=None, est_fee_usd=None, status="OPEN", close_reason=None,
+            )
+            for i in (1, 2)
+        ]
+        dec_3rd = evaluate_entry(
+            pair_meta=pm_para, thin_quote=tq_anth, xyz_quote=xq_anth, thin_ctx=tc_anth, xyz_ctx=xc_anth,
+            xyz_prev_mid_1s=None, now_ms=now_ms, now_utc=now_utc, plan=plan, daily_state=daily,
+            open_positions=two_lots, last_pair_action_ms=None,
+        )
+        assert dec_3rd.approved and dec_3rd.qty == Decimal("0.35")
+        three_lots = two_lots + [
+            PositionRecord(
+                id=3, pair="ANTH_SHARE", group_name="para", thin_coin="para:ANTH", xyz_coin="xyz:ANT",
+                direction="buy_thin", qty=Decimal("0.35"), thin_qty=Decimal("0.35"), xyz_qty=Decimal("0.35"),
+                thin_entry_px=Decimal("127.00"), xyz_entry_px=Decimal("127.20"), entry_edge_bps=Decimal("15.7"),
+                opened_ms=now_ms - 30_000, neg_funding_since_ms=None, thin_exit_px=None, xyz_exit_px=None,
+                exit_edge_bps=None, closed_ms=None, realized_pnl_usd=None, est_fee_usd=None, status="OPEN", close_reason=None,
+            )
+        ]
+        dec_4th = evaluate_entry(
+            pair_meta=pm_para, thin_quote=tq_anth, xyz_quote=xq_anth, thin_ctx=tc_anth, xyz_ctx=xc_anth,
+            xyz_prev_mid_1s=None, now_ms=now_ms, now_utc=now_utc, plan=plan, daily_state=daily,
+            open_positions=three_lots, last_pair_action_ms=None,
+        )
+        assert (not dec_4th.approved) and dec_4th.reason == "max_pair_notional"
 
         # Oracle divergence > 15 bps blocks entry
         tc_bad = AssetCtx("para:ANTH", Decimal("100.20"), Decimal("100.20"), Decimal("0"), now_ms)
@@ -539,7 +594,7 @@ def test_runtime_preflight_execution_recovery_and_flatten(tmp_path: Path):
         'para_pairs = ["ANTH_SHARE"]',
     )
     raw = raw.replace("io_pairs = []", "io_pairs = []")
-    raw = raw.replace('pair_clip_overrides_usd = { TTWO = "20" }', "pair_clip_overrides_usd = {}")
+    raw = raw.replace('pair_clip_overrides_usd = { TTWO = "30" }', "pair_clip_overrides_usd = {}")
     cfg_p = tmp_path / "rt.toml"
     cfg_p.write_text(raw, encoding="utf-8")
     plan = load_hip3_arb_plan(cfg_p)
@@ -718,7 +773,11 @@ def _single_pair_runtime_cfg(tmp_path: Path, name: str = "rt") -> Path:
         'para_pairs = ["ANTH_SHARE"]',
     )
     raw = raw.replace("io_pairs = []", "io_pairs = []")
-    raw = raw.replace('pair_clip_overrides_usd = { TTWO = "20" }', "pair_clip_overrides_usd = {}")
+    raw = raw.replace('pair_clip_overrides_usd = { TTWO = "30" }', "pair_clip_overrides_usd = {}")
+    raw = raw.replace('clip_notional_usd = "45"', 'clip_notional_usd = "30"')
+    raw = raw.replace('max_pair_notional_usd = "135"', 'max_pair_notional_usd = "90"')
+    raw = raw.replace('max_gross_notional_usd = "600"', 'max_gross_notional_usd = "300"')
+    raw = raw.replace('max_unhedged_usd = "55"', 'max_unhedged_usd = "40"')
     cfg_p = tmp_path / f"{name}.toml"
     cfg_p.write_text(raw, encoding="utf-8")
     return cfg_p
@@ -1115,7 +1174,7 @@ def test_flatten_paired_batching_isolation_and_untracked_warning(tmp_path: Path)
         'para_pairs = ["ANTH_SHARE"]',
     )
     raw = raw.replace("io_pairs = []", 'io_pairs = ["SNDK"]')
-    raw = raw.replace('pair_clip_overrides_usd = { TTWO = "20" }', "pair_clip_overrides_usd = {}")
+    raw = raw.replace('pair_clip_overrides_usd = { TTWO = "30" }', "pair_clip_overrides_usd = {}")
     cfg_p = tmp_path / "iso.toml"
     cfg_p.write_text(raw, encoding="utf-8")
     plan = load_hip3_arb_plan(cfg_p)
@@ -1215,7 +1274,7 @@ def test_cli_flatten_execute_live_on_paper_config(tmp_path: Path, monkeypatch):
         'para_pairs = ["ANTH_SHARE"]',
     )
     raw = raw.replace("io_pairs = []", "io_pairs = []")
-    raw = raw.replace('pair_clip_overrides_usd = { TTWO = "20" }', "pair_clip_overrides_usd = {}")
+    raw = raw.replace('pair_clip_overrides_usd = { TTWO = "30" }', "pair_clip_overrides_usd = {}")
     cfg_p = tmp_path / "paper_flat.toml"
     cfg_p.write_text(raw, encoding="utf-8")
 

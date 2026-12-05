@@ -8,7 +8,7 @@ log_dir = "reports/hip3_arb"
 [universe]
 para_pairs = ["ANTH_SHARE", "NET", "IREN", "TTWO", "AVGO", "AAOI", "CRWD", "SMH"]
 io_pairs = []
-pair_clip_overrides_usd = { TTWO = "20" }
+pair_clip_overrides_usd = { TTWO = "30" }
 
 [policy]
 min_entry_edge_bps = "12.5"
@@ -56,11 +56,11 @@ pair_cooldown_secs = 2
 taker_fee_bps_per_leg = "0.90"
 
 [risk]
-clip_notional_usd = "30"
-max_pair_notional_usd = "90"
-max_gross_notional_usd = "300"
+clip_notional_usd = "45"
+max_pair_notional_usd = "135"
+max_gross_notional_usd = "600"
 max_concurrent_pairs = 5
-max_unhedged_usd = "40"
+max_unhedged_usd = "55"
 max_daily_loss_usd = "5"
 rolling_loss_window_mins = 15
 max_rolling_loss_usd = "2.0"
