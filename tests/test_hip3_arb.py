@@ -4818,9 +4818,9 @@ def test_v22_codex_r1_race_accounting_and_min_ntl_guards(tmp_path: Path):
             rt2.quotes["para:ANTH"] = BboQuote("para:ANTH", t_live, t_live, Decimal("100.00"), Decimal("5"), Decimal("100.30"), Decimal("5"))
             rt2.quotes["xyz:ANT"] = BboQuote("xyz:ANT", t_live, t_live, Decimal("100.10"), Decimal("5"), Decimal("100.12"), Decimal("5"))
             await rt2._on_pair_update(pm)
-            # Immediate cancel attempted via provisional cloid; still open so retained in resting_alo
+            # Immediate cancel attempted via provisional cloid; orderStatus bound oid=201 and confirmed open so retained in resting_alo
             assert len(exec2.canceled_cloids) == 1
-            assert pm.pair in rt2.resting_alo and rt2.resting_alo[pm.pair].oid is None
+            assert pm.pair in rt2.resting_alo and rt2.resting_alo[pm.pair].oid == 201
             # Shutdown cancel also fails -> returns False (propagating rc=1 in run())
             assert await rt2._cancel_all_resting_alo(reason="shutdown") is False
             assert len(exec2.canceled_cloids) == 2
@@ -5015,3 +5015,361 @@ def test_v22_codex_r1_race_accounting_and_min_ntl_guards(tmp_path: Path):
         asyncio.run(_run_p2_34())
     finally:
         ledger5.close()
+
+
+def test_v22_codex_r2_boundary_and_cross_pair_guards(tmp_path: Path, monkeypatch):
+    # Pin clock to weekday US RTH so entry thresholds are deterministic regardless of test run day
+    rth_ts = datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc).timestamp()
+    monkeypatch.setattr("src.hip3_arb.engine.time.time", lambda: rth_ts)
+    t_live = int(rth_ts * 1000)
+
+    cfg_p = _single_pair_runtime_cfg(tmp_path, "v22_codex_r2")
+    plan = load_hip3_arb_plan(cfg_p)
+
+    class _R2Info(_FakeInfo):
+        def __init__(self):
+            super().__init__()
+            self.fills_rest: list[dict[str, Any]] = []
+            self.status_resp: dict[str, Any] = {"status": "unknownOid"}
+            self.fail_open_orders: bool = False
+            self.fail_l2_book: bool = False
+
+        def user_fills_by_time(self, user: str, start_time: int, *, aggregate_by_time: bool = False):
+            return list(self.fills_rest)
+
+        def order_status(self, user: str, oid: int | str):
+            return dict(self.status_resp)
+
+        def open_orders(self, user: str, dex: str | None = None):
+            if self.fail_open_orders:
+                raise TimeoutError("openOrders_timeout")
+            return super().open_orders(user, dex)
+
+        def l2_book(self, coin: str):
+            if self.fail_l2_book:
+                raise TimeoutError("l2Book_timeout")
+            return super().l2_book(coin)
+
+    class _R2Exec(_FakeExec):
+        def __init__(self, responses, cancel_outcomes=None):
+            super().__init__(responses)
+            self.cancel_outcomes = list(cancel_outcomes or [])
+            self.canceled_cloids: list[tuple[int, str]] = []
+
+        async def send_bulk_orders(self, wires):
+            self.sent_batches.append(wires)
+            nxt = self.responses.pop(0)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+
+        async def cancel_by_cloid(self, cancels):
+            self.canceled_cloids.extend(cancels)
+            if self.cancel_outcomes:
+                out = self.cancel_outcomes.pop(0)
+                if isinstance(out, BaseException):
+                    raise out
+                return out
+            return CancelOutcome(True, "ok", 70.0, tuple("success" for _ in cancels), tuple("success" for _ in cancels))
+
+    # 1) R2 #1: Maker cancel partial fill sets reconciliation_lock -> _on_pair_update must NOT fall through to new entry!
+    ledger1 = Hip3ArbLedger(tmp_path / "r2_1.sqlite3", tmp_path / "r2_logs_1")
+    try:
+        info1 = _R2Info()
+        exec1 = _R2Exec(
+            responses=[
+                BulkOrderOutcome(True, "ok", 180.0, (LegFillResult(Decimal("0"), Decimal("0"), 8101, "resting"),), ({"resting": {"oid": 8101}},)),
+                TimeoutError("xyz_hedge_timeout_during_cancel"),
+            ]
+        )
+        rt1 = Hip3ArbRuntime(plan=plan, info_client=info1, ledger=ledger1, account_address="0x" + "22" * 20, exec_client=exec1, execute_live=True)
+
+        async def _run_r2_1():
+            await rt1.preflight(live_mode=True)
+            rt1._alo_stream_ready = True
+            pm = rt1.pairs[0]
+            ledger1.add_open_position(
+                pair="ANTH_SHARE", group_name="para", thin_coin="para:ANTH", xyz_coin="xyz:ANT",
+                direction="sell_thin", qty=Decimal("0.24"), thin_qty=Decimal("0.24"), xyz_qty=Decimal("0.24"),
+                thin_entry_px=Decimal("100.20"), xyz_entry_px=Decimal("100.00"), entry_edge_bps=Decimal("20.0"), opened_ms=t_live - 60_000,
+            )
+            rt1.ctxs["para:ANTH"] = AssetCtx("para:ANTH", Decimal("100.10"), Decimal("100.10"), Decimal("0.00001"), t_live)
+            rt1.ctxs["xyz:ANT"] = AssetCtx("xyz:ANT", Decimal("100.10"), Decimal("100.10"), Decimal("0.00002"), t_live)
+            rt1.quotes["para:ANTH"] = BboQuote("para:ANTH", t_live, t_live, Decimal("100.00"), Decimal("5"), Decimal("100.30"), Decimal("5"))
+            rt1.quotes["xyz:ANT"] = BboQuote("xyz:ANT", t_live, t_live, Decimal("100.10"), Decimal("5"), Decimal("100.12"), Decimal("5"))
+            await rt1._on_pair_update(pm)
+            ro = rt1.resting_alo[pm.pair]
+
+            # Drift > 2*max_lag triggers cancel inside _manage_resting_alo_locked; during cancel a 0.12 fill arrives & xyz times out -> sets lock!
+            # Quotes simultaneously show a +18bp sell_thin entry opportunity; _on_pair_update must NOT enter!
+            info1.fills_rest = [{"coin": "para:ANTH", "oid": 8101, "cloid": ro.cloid, "tid": 81001, "sz": "0.12", "px": "100.01", "time": t_live}]
+            rt1.quotes["para:ANTH"] = BboQuote("para:ANTH", t_live, t_live, Decimal("100.30"), Decimal("5"), Decimal("100.40"), Decimal("5"))
+            rt1.quotes["xyz:ANT"] = BboQuote("xyz:ANT", t_live, t_live, Decimal("100.08"), Decimal("5"), Decimal("100.10"), Decimal("5"))
+            await rt1._on_pair_update(pm)
+            assert ledger1.reconciliation_lock() is not None
+            assert len(exec1.sent_batches) == 2  # Alo place + timed-out xyz hedge ONLY; ZERO new entry!
+
+        asyncio.run(_run_r2_1())
+    finally:
+        ledger1.close()
+
+    # 2) R2 #2: (a) unknownOid + openOrders timeout retains order & locks; (b) WS 'filled' 0.30 + empty REST halts with alo_terminal_fills_missing
+    ledger2 = Hip3ArbLedger(tmp_path / "r2_2.sqlite3", tmp_path / "r2_logs_2")
+    try:
+        info2 = _R2Info()
+        exec2 = _R2Exec(
+            responses=[BulkOrderOutcome(True, "ok", 180.0, (LegFillResult(Decimal("0"), Decimal("0"), 8201, "resting"),), ({"resting": {"oid": 8201}},))],
+            cancel_outcomes=[
+                TimeoutError("cancel_timeout"),
+                CancelOutcome(True, "ok", 70.0, ("error:Order was never placed, already canceled, or filled",), ()),
+            ],
+        )
+        rt2 = Hip3ArbRuntime(plan=plan, info_client=info2, ledger=ledger2, account_address="0x" + "22" * 20, exec_client=exec2, execute_live=True)
+
+        async def _run_r2_2():
+            await rt2.preflight(live_mode=True)
+            info2.fail_open_orders = True
+            rt2._alo_stream_ready = True
+            pm = rt2.pairs[0]
+            ledger2.add_open_position(
+                pair="ANTH_SHARE", group_name="para", thin_coin="para:ANTH", xyz_coin="xyz:ANT",
+                direction="sell_thin", qty=Decimal("0.30"), thin_qty=Decimal("0.30"), xyz_qty=Decimal("0.30"),
+                thin_entry_px=Decimal("100.20"), xyz_entry_px=Decimal("100.00"), entry_edge_bps=Decimal("20.0"), opened_ms=t_live - 60_000,
+            )
+            rt2.ctxs["para:ANTH"] = AssetCtx("para:ANTH", Decimal("100.10"), Decimal("100.10"), Decimal("0.00001"), t_live)
+            rt2.ctxs["xyz:ANT"] = AssetCtx("xyz:ANT", Decimal("100.10"), Decimal("100.10"), Decimal("0.00002"), t_live)
+            rt2.quotes["para:ANTH"] = BboQuote("para:ANTH", t_live, t_live, Decimal("100.00"), Decimal("5"), Decimal("100.30"), Decimal("5"))
+            rt2.quotes["xyz:ANT"] = BboQuote("xyz:ANT", t_live, t_live, Decimal("100.10"), Decimal("5"), Decimal("100.12"), Decimal("5"))
+            await rt2._on_pair_update(pm)
+            ro = rt2.resting_alo[pm.pair]
+
+            # (a) cancel timeout + unknownOid + openOrders timeout -> NOT terminal, retains ro, sets lock!
+            async with rt2.pair_locks[pm.pair]:
+                ok_a = await rt2._cancel_resting_alo_locked(pm, reason="test_open_orders_timeout")
+            assert ok_a is False
+            assert pm.pair in rt2.resting_alo
+            assert (ledger2.reconciliation_lock() or "").startswith("alo_cancel_unconfirmed:")
+
+            # (b) Clear lock, enable openOrders=[], deliver WS 'filled' 0.30 while REST userFillsByTime=[] & orderStatus=unknownOid -> halts fills_missing!
+            ledger2.clear_reconciliation_lock()
+            info2.fail_open_orders = False
+            rt2._handle_order_updates([{"order": {"oid": ro.oid, "origSz": "0.30", "sz": "0", "cloid": ro.cloid}, "status": "filled"}])
+            if rt2.in_flight_tasks:
+                await asyncio.gather(*list(rt2.in_flight_tasks))
+            assert pm.pair in rt2.resting_alo
+            assert (ledger2.reconciliation_lock() or "").startswith("alo_terminal_fills_missing:")
+
+        asyncio.run(_run_r2_2())
+    finally:
+        ledger2.close()
+
+    # 3) R2 #3: Stale xyz quote + l2Book failure inside defer_sub_min_ntl check sets halted + reconciliation_lock!
+    ledger3 = Hip3ArbLedger(tmp_path / "r2_3.sqlite3", tmp_path / "r2_logs_3")
+    try:
+        info3 = _R2Info()
+        info3.fail_l2_book = True
+        exec3 = _R2Exec(responses=[BulkOrderOutcome(True, "ok", 180.0, (LegFillResult(Decimal("0"), Decimal("0"), 8301, "resting"),), ({"resting": {"oid": 8301}},))])
+        rt3 = Hip3ArbRuntime(plan=plan, info_client=info3, ledger=ledger3, account_address="0x" + "22" * 20, exec_client=exec3, execute_live=True)
+
+        async def _run_r2_3():
+            await rt3.preflight(live_mode=True)
+            rt3._alo_stream_ready = True
+            pm = rt3.pairs[0]
+            ledger3.add_open_position(
+                pair="ANTH_SHARE", group_name="para", thin_coin="para:ANTH", xyz_coin="xyz:ANT",
+                direction="sell_thin", qty=Decimal("0.30"), thin_qty=Decimal("0.30"), xyz_qty=Decimal("0.30"),
+                thin_entry_px=Decimal("100.20"), xyz_entry_px=Decimal("100.00"), entry_edge_bps=Decimal("20.0"), opened_ms=t_live - 60_000,
+            )
+            rt3.ctxs["para:ANTH"] = AssetCtx("para:ANTH", Decimal("100.10"), Decimal("100.10"), Decimal("0.00001"), t_live)
+            rt3.ctxs["xyz:ANT"] = AssetCtx("xyz:ANT", Decimal("100.10"), Decimal("100.10"), Decimal("0.00002"), t_live)
+            rt3.quotes["para:ANTH"] = BboQuote("para:ANTH", t_live, t_live, Decimal("100.00"), Decimal("5"), Decimal("100.30"), Decimal("5"))
+            rt3.quotes["xyz:ANT"] = BboQuote("xyz:ANT", t_live, t_live, Decimal("100.10"), Decimal("5"), Decimal("100.12"), Decimal("5"))
+            await rt3._on_pair_update(pm)
+            ro = rt3.resting_alo[pm.pair]
+
+            # Make xyz quote stale (>5s old) so _current_quote_fresh hits l2_book() and raises TimeoutError
+            rt3.quotes["xyz:ANT"] = BboQuote("xyz:ANT", t_live - 20_000, t_live - 20_000, Decimal("100.10"), Decimal("5"), Decimal("100.12"), Decimal("5"))
+            rt3._ingest_alo_fill({"coin": "para:ANTH", "oid": 8301, "cloid": ro.cloid, "tid": 83001, "sz": "0.15", "px": "100.01", "time": t_live})
+            async with rt3.pair_locks[pm.pair]:
+                await rt3._drain_alo_fills_locked(pm)
+            assert (ledger3.reconciliation_lock() or "").startswith("alo_exit_hedge_unknown:")
+            assert ledger3.get_or_init_daily(utc_day_from_ms(t_live)).halted is True
+
+        asyncio.run(_run_r2_3())
+    finally:
+        ledger3.close()
+
+    # 4) R2 #4 + R2 #5: Multi-pair: (a) carried exposure blocks new serial entry exceeding $40; (b) pair A REST sync schedules pair B's drain!
+    cfg_m = _single_pair_runtime_cfg(tmp_path, "v22_codex_r2_multi")
+    cfg_m.write_text(
+        cfg_m.read_text(encoding="utf-8").replace('para_pairs = ["ANTH_SHARE"]', 'para_pairs = ["ANTH_SHARE", "NET"]'),
+        encoding="utf-8",
+    )
+    plan_m = load_hip3_arb_plan(cfg_m)
+    ledger4 = Hip3ArbLedger(tmp_path / "r2_4.sqlite3", tmp_path / "r2_logs_4")
+    try:
+        class _TwoPairInfo(_R2Info):
+            def meta(self, dex: str | None = None):
+                if dex == "para":
+                    return {"universe": [
+                        {"name": "para:ANTH", "szDecimals": 2, "onlyIsolated": True},
+                        {"name": "para:NET", "szDecimals": 2, "onlyIsolated": True},
+                    ]}
+                if dex == "xyz":
+                    return {"universe": [
+                        {"name": "xyz:ANT", "szDecimals": 2, "onlyIsolated": False},
+                        {"name": "xyz:NET", "szDecimals": 2, "onlyIsolated": False},
+                    ]}
+                return super().meta(dex)
+
+            def meta_and_asset_ctxs(self, dex: str | None = None):
+                if dex == "para":
+                    return [self.meta("para"), [
+                        {"oraclePx": "100.0", "markPx": "100.0", "funding": "0.00001"},
+                        {"oraclePx": "100.0", "markPx": "100.0", "funding": "0.00001"},
+                    ]]
+                if dex == "xyz":
+                    return [self.meta("xyz"), [
+                        {"oraclePx": "100.0", "markPx": "100.0", "funding": "0.00002"},
+                        {"oraclePx": "100.0", "markPx": "100.0", "funding": "0.00002"},
+                    ]]
+                return super().meta_and_asset_ctxs(dex)
+
+        info4 = _TwoPairInfo()
+        exec4 = _R2Exec(
+            responses=[
+                BulkOrderOutcome(True, "ok", 180.0, (LegFillResult(Decimal("0"), Decimal("0"), 8401, "resting"),), ({"resting": {"oid": 8401}},)),
+                BulkOrderOutcome(True, "ok", 650.0, (LegFillResult(Decimal("0.30"), Decimal("100.10"), 8402, "filled"),), ({"filled": {}},)),
+            ]
+        )
+        rt4 = Hip3ArbRuntime(plan=plan_m, info_client=info4, ledger=ledger4, account_address="0x" + "22" * 20, exec_client=exec4, execute_live=True)
+
+        async def _run_r2_45():
+            await rt4.preflight(live_mode=True)
+            rt4._alo_stream_ready = True
+            pm_a, pm_b = rt4.pairs_by_name["ANTH_SHARE"], rt4.pairs_by_name["NET"]
+            for pm in (pm_a, pm_b):
+                rt4.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("100.0"), Decimal("100.0"), Decimal("0.00001"), t_live)
+                rt4.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("100.0"), Decimal("100.0"), Decimal("0.00002"), t_live)
+
+            # (a) Pair B carries 0.15 ($15) unhedged xyz -> Pair A's $29 serial entry ($15+$29=$44 > $40) MUST be blocked!
+            ledger4.add_open_position(
+                pair="NET", group_name="para", thin_coin="para:NET", xyz_coin="xyz:NET",
+                direction="sell_thin", qty=Decimal("0.15"), thin_qty=Decimal("0.15"), xyz_qty=Decimal("0.30"),
+                thin_entry_px=Decimal("100.20"), xyz_entry_px=Decimal("100.00"), entry_edge_bps=Decimal("20.0"), opened_ms=t_live - 60_000,
+            )
+            rt4.quotes["para:NET"] = BboQuote("para:NET", t_live, t_live, Decimal("100.00"), Decimal("5"), Decimal("100.30"), Decimal("5"))
+            rt4.quotes["xyz:NET"] = BboQuote("xyz:NET", t_live, t_live, Decimal("100.10"), Decimal("5"), Decimal("100.12"), Decimal("5"))
+            rt4.quotes["para:ANTH"] = BboQuote("para:ANTH", t_live, t_live, Decimal("99.90"), Decimal("5"), Decimal("100.00"), Decimal("5"))
+            rt4.quotes["xyz:ANT"] = BboQuote("xyz:ANT", t_live, t_live, Decimal("100.14"), Decimal("5"), Decimal("100.15"), Decimal("5"))
+            await rt4._on_pair_update(pm_a)
+            assert len(exec4.sent_batches) == 0  # blocked by carried exposure + clip > $40!
+
+            # (b) Pair B rests Alo 8401; Pair A runs REST sync which sees Pair B's fill -> MUST schedule Pair B's hedge drain!
+            await rt4._on_pair_update(pm_b)
+            ro_b = rt4.resting_alo["NET"]
+            info4.fills_rest = [
+                {"coin": "para:NET", "oid": 8401, "cloid": ro_b.cloid, "tid": 84001, "sz": "0.15", "px": "100.01", "time": t_live}
+            ]
+            async with rt4.pair_locks[pm_a.pair]:
+                await rt4._sync_alo_fills_from_rest_locked(pm_a, since_ms=t_live - 5000)
+            if rt4.in_flight_tasks:
+                await asyncio.gather(*list(rt4.in_flight_tasks))
+            assert len(exec4.sent_batches) == 2  # Alo place on NET + xyz hedge on NET!
+            assert exec4.sent_batches[1][0]["a"] == pm_b.xyz_asset and exec4.sent_batches[1][0]["s"] == "0.3"
+            assert ledger4.open_positions() == []
+
+        asyncio.run(_run_r2_45())
+    finally:
+        ledger4.close()
+
+    # 5) R2 #6: Lost placement ACK recovery binds oid from orderStatus(cloid) and ingests oid-only REST fill!
+    ledger5 = Hip3ArbLedger(tmp_path / "r2_5.sqlite3", tmp_path / "r2_logs_5")
+    try:
+        info5 = _R2Info()
+        info5.status_resp = {"status": "order", "order": {"status": "filled", "order": {"oid": 8601, "origSz": "0.15", "sz": "0"}}}
+        info5.fills_rest = [{"coin": "para:ANTH", "oid": 8601, "tid": 86001, "sz": "0.15", "px": "100.01", "time": t_live}]  # oid ONLY, no cloid!
+        exec5 = _R2Exec(
+            responses=[TimeoutError("place_ack_lost")],
+            cancel_outcomes=[CancelOutcome(True, "ok", 70.0, ("error:already filled",), ())],
+        )
+        rt5 = Hip3ArbRuntime(plan=plan, info_client=info5, ledger=ledger5, account_address="0x" + "22" * 20, exec_client=exec5, execute_live=True)
+
+        async def _run_r2_6():
+            await rt5.preflight(live_mode=True)
+            rt5._alo_stream_ready = True
+            pm = rt5.pairs[0]
+            ledger5.add_open_position(
+                pair="ANTH_SHARE", group_name="para", thin_coin="para:ANTH", xyz_coin="xyz:ANT",
+                direction="sell_thin", qty=Decimal("0.30"), thin_qty=Decimal("0.30"), xyz_qty=Decimal("0.30"),
+                thin_entry_px=Decimal("100.20"), xyz_entry_px=Decimal("100.00"), entry_edge_bps=Decimal("20.0"), opened_ms=t_live - 60_000,
+            )
+            rt5.ctxs["para:ANTH"] = AssetCtx("para:ANTH", Decimal("100.10"), Decimal("100.10"), Decimal("0.00001"), t_live)
+            rt5.ctxs["xyz:ANT"] = AssetCtx("xyz:ANT", Decimal("100.10"), Decimal("100.10"), Decimal("0.00002"), t_live)
+            rt5.quotes["para:ANTH"] = BboQuote("para:ANTH", t_live, t_live, Decimal("100.00"), Decimal("5"), Decimal("100.30"), Decimal("5"))
+            rt5.quotes["xyz:ANT"] = BboQuote("xyz:ANT", t_live, t_live, Decimal("100.10"), Decimal("5"), Decimal("100.12"), Decimal("5"))
+            await rt5._on_pair_update(pm)
+            # oid=8601 was bound from orderStatus -> oid-only REST fill 0.15 ingested & persisted on para:ANTH (0.30->0.15)!
+            assert 8601 in rt5._alo_oid_to_pair
+            assert pm.pair not in rt5.resting_alo
+            assert ledger5.expected_net_coin_sizes() == {"para:ANTH": Decimal("-0.15"), "xyz:ANT": Decimal("0.30")}
+
+        asyncio.run(_run_r2_6())
+    finally:
+        ledger5.close()
+
+    # 6) R2 #7: Final 0.06 ($6 < $10.5) fill of eligible lot while sibling 0.07 lot remains open defers xyz & consolidates cleanly into (0.07, 0.13)!
+    ledger6 = Hip3ArbLedger(tmp_path / "r2_6.sqlite3", tmp_path / "r2_logs_6")
+    try:
+        info6 = _R2Info()
+        exec6 = _R2Exec(
+            responses=[
+                BulkOrderOutcome(True, "ok", 180.0, (LegFillResult(Decimal("0"), Decimal("0"), 8701, "resting"),), ({"resting": {"oid": 8701}},)),
+                BulkOrderOutcome(True, "ok", 650.0, (LegFillResult(Decimal("0.18"), Decimal("100.10"), 8702, "filled"),), ({"filled": {}},)),
+            ]
+        )
+        rt6 = Hip3ArbRuntime(plan=plan, info_client=info6, ledger=ledger6, account_address="0x" + "22" * 20, exec_client=exec6, execute_live=True)
+
+        async def _run_r2_7():
+            await rt6.preflight(live_mode=True)
+            rt6._alo_stream_ready = True
+            pm = rt6.pairs[0]
+            mature_id = ledger6.add_open_position(
+                pair="ANTH_SHARE", group_name="para", thin_coin="para:ANTH", xyz_coin="xyz:ANT",
+                direction="sell_thin", qty=Decimal("0.24"), thin_qty=Decimal("0.24"), xyz_qty=Decimal("0.24"),
+                thin_entry_px=Decimal("100.20"), xyz_entry_px=Decimal("100.00"), entry_edge_bps=Decimal("20.0"), opened_ms=t_live - 60_000,
+            )
+            immature_id = ledger6.add_open_position(
+                pair="ANTH_SHARE", group_name="para", thin_coin="para:ANTH", xyz_coin="xyz:ANT",
+                direction="sell_thin", qty=Decimal("0.07"), thin_qty=Decimal("0.07"), xyz_qty=Decimal("0.07"),
+                thin_entry_px=Decimal("100.22"), xyz_entry_px=Decimal("100.00"), entry_edge_bps=Decimal("22.0"), opened_ms=t_live - 1_000,
+            )
+            rt6.ctxs["para:ANTH"] = AssetCtx("para:ANTH", Decimal("100.10"), Decimal("100.10"), Decimal("0.00001"), t_live)
+            rt6.ctxs["xyz:ANT"] = AssetCtx("xyz:ANT", Decimal("100.10"), Decimal("100.10"), Decimal("0.00002"), t_live)
+            rt6.quotes["para:ANTH"] = BboQuote("para:ANTH", t_live, t_live, Decimal("100.00"), Decimal("5"), Decimal("100.30"), Decimal("5"))
+            rt6.quotes["xyz:ANT"] = BboQuote("xyz:ANT", t_live, t_live, Decimal("100.10"), Decimal("5"), Decimal("100.12"), Decimal("5"))
+            await rt6._on_pair_update(pm)
+            ro = rt6.resting_alo[pm.pair]
+
+            # Fill #1: 0.18 hedged normally -> mature_id left at (0.06, 0.06), immature_id untouched at (0.07, 0.07)
+            rt6._ingest_alo_fill({"coin": "para:ANTH", "oid": 8701, "cloid": ro.cloid, "tid": 87001, "sz": "0.18", "px": "100.01", "time": t_live})
+            async with rt6.pair_locks[pm.pair]:
+                await rt6._drain_alo_fills_locked(pm)
+            assert len(exec6.sent_batches) == 2
+
+            # Fill #2: final 0.06 ($6 < $10.5) of mature_id -> defers xyz (no 3 doomed MinTradeNtl retries!), consolidates (0,0.06)+(0.07,0.07)->(0.07,0.13)!
+            rt6._ingest_alo_fill({"coin": "para:ANTH", "oid": 8701, "cloid": ro.cloid, "tid": 87002, "sz": "0.06", "px": "100.01", "time": t_live + 100})
+            async with rt6.pair_locks[pm.pair]:
+                await rt6._drain_alo_fills_locked(pm)
+            assert len(exec6.sent_batches) == 2  # ZERO doomed $6 xyz IOC!
+            assert ledger6.reconciliation_lock() is None
+            rem_open = ledger6.open_positions()
+            assert len(rem_open) == 1 and rem_open[0].id == immature_id
+            assert rem_open[0].thin_qty == Decimal("0.07") and rem_open[0].xyz_qty == Decimal("0.13")
+            # Restart preflight passes cleanly!
+            info6.exchange_sizes = {"para:ANTH": "-0.07", "xyz:ANT": "0.13"}
+            await rt6.preflight(live_mode=True)
+
+        asyncio.run(_run_r2_7())
+    finally:
+        ledger6.close()
