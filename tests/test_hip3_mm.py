@@ -25,7 +25,7 @@ from src.hip3_mm.engine import (
     discover_coins,
     verify_signer_controls_account,
 )
-from src.hip3_mm.ledger import Hip3MmLedger, LedgerOwnershipError
+from src.hip3_mm.ledger import Hip3MmLedger, LedgerOwnershipError, utc_day_from_ms
 from src.hip3_mm.limits import LimitValidationError, clamp_mm_limits
 from src.hip3_mm.quoting import (
     BboQuote,
@@ -3096,11 +3096,50 @@ duration_secs = 0
         assert rt.coins_meta["xyz:KIOXIA"].growth_mode_enabled is False
         assert rt.coins_meta["io:DRAM"].growth_mode_enabled is True
 
-        # Non-unified multi-DEX preflight must refuse (requires unifiedAccount for atomic equity + shared margin)
-        info_classic = _MultiDexInfo(abstraction="disabled", xyz_av="250.0")
+        # Non-unified multi-DEX preflight must refuse BEFORE latching any false equity loss!
+        ledger.ensure_total_start_equity(Decimal("500.0"))
+        info_classic = _MultiDexInfo(abstraction="disabled", xyz_av="0.0")
+        info_classic.io_av = "0.0"
         rt_classic = Hip3MmRuntime(plan=small_plan, info_client=info_classic, ledger=ledger, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
         with pytest.raises(RuntimeError, match="multi-DEX quoting requires 'unifiedAccount'"):
             asyncio.run(rt_classic.preflight(live_mode=True, allow_positions=True))
+        assert ledger.is_total_halted()[0] is False
+
+        # Mid-session abstraction flip away from unifiedAccount halts opens cleanly without false equity halt
+        info_flip = _MultiDexInfo(abstraction="disabled", xyz_av="250.0")
+        info_flip.io_av = "250.0"
+        exec_flip = _StubExec()
+        rt_flip = Hip3MmRuntime(plan=small_plan, info_client=info_flip, ledger=ledger, account_address="0xabc", exec_client=exec_flip, execute_live=True)
+        rt_flip._init_universe()
+        asyncio.run(rt_flip._run_periodic_reconcile())
+        assert ledger.is_total_halted()[0] is False
+        today = utc_day_from_ms(int(time.time() * 1000))
+        assert ledger.get_or_init_daily(today).halted is True
+        assert "unsupported_multi_dex_abstraction" in (ledger.get_or_init_daily(today).halt_reason or "")
+
+        # Unified account: spot USDC drawdown breach MUST still fire even if xyz clearinghouse_state times out
+        db2 = tmp_path / "v3_timeout.sqlite3"
+        ledger2 = Hip3MmLedger(db2, tmp_path)
+        try:
+            ledger2.ensure_total_start_equity(Decimal("500.0"))
+            ledger2.ensure_daily_start_equity(today, Decimal("500.0"))
+            info_to = _MultiDexInfo(abstraction="unifiedAccount")
+            info_to.spot_usdc = "485.0"  # -$15 breach against $8 daily / $10 total caps
+            orig_ch = info_to.clearinghouse_state
+
+            def _timeout_xyz_ch(user: str, dex: str | None = None) -> dict[str, Any]:
+                if dex == "xyz":
+                    raise TimeoutError("xyz_ch_timeout")
+                return orig_ch(user, dex)
+
+            info_to.clearinghouse_state = _timeout_xyz_ch  # type: ignore[method-assign]
+            rt_to = Hip3MmRuntime(plan=small_plan, info_client=info_to, ledger=ledger2, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+            rt_to._init_universe()
+            asyncio.run(rt_to._run_periodic_reconcile())
+            assert ledger2.get_or_init_daily(today).halted is True
+            assert ledger2.is_total_halted()[0] is True
+        finally:
+            ledger2.close()
     finally:
         ledger.close()
 
@@ -3406,6 +3445,40 @@ def test_v3_skewed_open_and_step_decay_unwind_with_solo_bbo_guard() -> None:
     )
     assert "unwind_ro" in plan_stale_xyz.desired_slots
     assert Decimal("100.01") <= plan_stale_xyz.desired_slots["unwind_ro"].px < Decimal("101.00")
+
+    # 4b. Delayed WS frame with fresh local_ms but stale exchange l1_ms MUST also fall back to local mid
+    delayed_xyz = BboQuote(
+        "xyz:DRAM",
+        now_active_ms - 100_000,
+        now_active_ms,
+        Decimal("109.99"),
+        Decimal("10"),
+        Decimal("110.01"),
+        Decimal("10"),
+    )
+    plan_delayed_xyz = evaluate_coin_quotes(
+        coin_meta=dram_meta,
+        coin_cfg=dram_cfg,
+        bbo=bbo_dram,
+        xyz_bbo=delayed_xyz,
+        inventory=dram_inv,
+        existing_orders={},
+        portfolio_gross_usd=Decimal("40"),
+        io_mid_hist=(),
+        xyz_mid_hist=(),
+        xyz_freeze_until_ms=None,
+        coin_cooldown_until_ms=None,
+        growth_mode_lost_ms=None,
+        blackout_windows=plan.blackout_windows,
+        limits=plan.limits,
+        policy=plan.policy,
+        quote_stale_ms=90_000,
+        now_ms=now_active_ms,
+        now_utc=datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc),
+        halted=False,
+    )
+    assert "unwind_ro" in plan_delayed_xyz.desired_slots
+    assert Decimal("100.01") <= plan_delayed_xyz.desired_slots["unwind_ro"].px < Decimal("101.00")
 
     # 5. End-to-end inventory_skew_mult through evaluate_coin_quotes when pause_opens_while_positioned=False
     from dataclasses import replace

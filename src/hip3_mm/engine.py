@@ -331,6 +331,7 @@ class Hip3MmRuntime:
         self._paper_oid_seq = 1_000_000
 
         self.abstraction = ""
+        self._last_unified_eq_obs: tuple[int, Decimal] | None = None
         self.start_equity_usd: Decimal | None = None
         self.total_start_equity_usd: Decimal | None = None
         self.md_bbo_count = 0
@@ -473,6 +474,7 @@ class Hip3MmRuntime:
             for b in spot.get("balances", []):
                 if b.get("coin") == "USDC":
                     spot_usdc = Decimal(str(b.get("total", "0")))
+            self._last_unified_eq_obs = (int(time.time() * 1000), spot_usdc)
 
         active_dexes = self._active_dexes()
         multi_dex = len(active_dexes) > 1
@@ -636,6 +638,14 @@ class Hip3MmRuntime:
             await self.exec_client.connect()
             return
 
+        active_dexes = self._active_dexes()
+        if abstraction != "unifiedAccount" and len(active_dexes) > 1:
+            raise RuntimeError(
+                f"Refusing multi-DEX live start with userAbstraction={abstraction!r} "
+                f"on dexes={active_dexes}: multi-DEX quoting requires 'unifiedAccount' "
+                "for atomic equity accounting and shared cross-DEX margin"
+            )
+
         today = utc_day_from_ms(int(time.time() * 1000))
         daily = self.ledger.get_or_init_daily(today)
         daily_was_halted = daily.halted
@@ -678,14 +688,6 @@ class Hip3MmRuntime:
         if usable_eq < self.plan.limits.min_start_equity_usd:
             raise RuntimeError(
                 f"Refusing live start: usable equity ${usable_eq:.2f} < min_start_equity_usd ${self.plan.limits.min_start_equity_usd}"
-            )
-
-        active_dexes = self._active_dexes()
-        if abstraction != "unifiedAccount" and len(active_dexes) > 1:
-            raise RuntimeError(
-                f"Refusing multi-DEX live start with userAbstraction={abstraction!r} "
-                f"on dexes={active_dexes}: multi-DEX quoting requires 'unifiedAccount' "
-                "for atomic equity accounting and shared cross-DEX margin"
             )
 
         self.start_equity_usd = self.ledger.ensure_daily_start_equity(today, usable_eq)
@@ -1647,6 +1649,35 @@ class Hip3MmRuntime:
         self.ledger.set_meta_int("last_live_fill_sync_ms", sync_to)
         return ordered
 
+    async def _enforce_equity_loss_caps(self, utc_day: str, total_eq: Decimal) -> bool:
+        """Check daily and cumulative equity drawdown limits; cancel opens and schedule unwinds on breach."""
+        daily = self.ledger.get_or_init_daily(utc_day)
+        day_base = self.ledger.ensure_daily_start_equity(utc_day, total_eq)
+        self.start_equity_usd = day_base
+        eq_delta = total_eq - day_base
+        daily_breached = eq_delta <= -self.plan.limits.max_daily_loss_usd and not daily.halted
+        if daily_breached:
+            self.ledger.set_halted(utc_day, f"equity_loss:{eq_delta:.2f}")
+            self._log(f"[KILL] Equity drawdown ${eq_delta:.2f} (vs ${day_base:.2f}) triggered daily halt")
+
+        total_base = self.ledger.ensure_total_start_equity(total_eq)
+        self.total_start_equity_usd = total_base
+        total_eq_delta = total_eq - total_base
+        total_breached = total_eq_delta <= -self.plan.limits.max_total_loss_usd and not self.ledger.is_total_halted()[0]
+        if total_breached:
+            self.ledger.set_total_halted(f"total_equity_loss:{total_eq_delta:.2f}")
+            self._log(
+                f"[KILL] Cumulative equity drawdown ${total_eq_delta:.2f} (vs ${total_base:.2f}) triggered total halt"
+            )
+
+        if daily_breached or total_breached:
+            await self._cancel_all_live_mm_orders()
+            for c in list(self.coins_meta):
+                if self.inventory.get(c, CoinInventory()).szi != 0:
+                    self._schedule_coin_update(c)
+            return True
+        return False
+
     async def _run_periodic_reconcile(self) -> None:
         if self._reconcile_lock.locked():
             return
@@ -1666,6 +1697,7 @@ class Hip3MmRuntime:
                 return
 
             assert self.exec_client is not None
+            self._last_unified_eq_obs = None
             try:
                 epoch_before = self._exec_epoch
                 fill_epoch_before = self._fill_epoch
@@ -1675,29 +1707,20 @@ class Hip3MmRuntime:
                     for c in self.coins_meta
                 }
                 busy_before = self._exec_in_flight > 0 or any(lk.locked() for lk in self.coin_locks.values())
-                _, total_eq, exch_positions, open_orders = await asyncio.to_thread(self.fetch_exchange_snapshot)
+                abstr, total_eq, exch_positions, open_orders = await asyncio.to_thread(self.fetch_exchange_snapshot)
+                self.abstraction = abstr
 
-                day_base = self.ledger.ensure_daily_start_equity(utc_day, total_eq)
-                self.start_equity_usd = day_base
-                eq_delta = total_eq - day_base
-                daily_breached = eq_delta <= -self.plan.limits.max_daily_loss_usd and not daily.halted
-                if daily_breached:
-                    self.ledger.set_halted(utc_day, f"equity_loss:{eq_delta:.2f}")
-                    self._log(f"[KILL] Equity drawdown ${eq_delta:.2f} (vs ${day_base:.2f}) triggered daily halt")
+                if abstr != "unifiedAccount" and len(self._active_dexes()) > 1:
+                    if not daily.halted:
+                        self.ledger.set_halted(utc_day, f"unsupported_multi_dex_abstraction:{abstr}")
+                        self._log(
+                            f"[HALT] userAbstraction changed to {abstr!r} in multi-DEX mode; "
+                            "halting opens while preserving reduceOnly recovery"
+                        )
+                    await self._cancel_all_live_mm_orders(only_ro_false=True)
+                    return
 
-                total_base = self.ledger.ensure_total_start_equity(total_eq)
-                self.total_start_equity_usd = total_base
-                total_eq_delta = total_eq - total_base
-                total_breached = total_eq_delta <= -self.plan.limits.max_total_loss_usd and not self.ledger.is_total_halted()[0]
-                if total_breached:
-                    self.ledger.set_total_halted(f"total_equity_loss:{total_eq_delta:.2f}")
-                    self._log(f"[KILL] Cumulative equity drawdown ${total_eq_delta:.2f} (vs ${total_base:.2f}) triggered total halt")
-
-                if daily_breached or total_breached:
-                    await self._cancel_all_live_mm_orders()
-                    for c in list(self.coins_meta):
-                        if self.inventory.get(c, CoinInventory()).szi != 0:
-                            self._schedule_coin_update(c)
+                await self._enforce_equity_loss_caps(utc_day, total_eq)
 
                 # Fetch fills off-thread and apply SQLite/inventory mutations strictly on the event loop.
                 since_ms = max(0, self._last_rest_fill_sync_ms - 5000)
@@ -1876,6 +1899,9 @@ class Hip3MmRuntime:
                 self._maybe_stop_if_halted_and_flat(utc_day, exch_flat_confirmed=exch_flat_confirmed)
             except Exception as exc:
                 self._log(f"[reconcile_warn] {type(exc).__name__}: {exc}")
+                obs = self._last_unified_eq_obs
+                if obs is not None and obs[0] >= now_ms - 15_000:
+                    await self._enforce_equity_loss_caps(utc_day, obs[1])
 
     def _is_locally_flat_for_halt(self) -> bool:
         if self._exec_in_flight > 0 or any(lk.locked() for lk in self.coin_locks.values()):

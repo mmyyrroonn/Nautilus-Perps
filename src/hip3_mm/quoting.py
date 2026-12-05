@@ -692,6 +692,7 @@ def evaluate_coin_quotes(
                 xyz_bbo is not None
                 and not md_unavailable
                 and (now_ms - xyz_bbo.local_ms) <= quote_stale_ms
+                and (now_ms - xyz_bbo.l1_ms) <= quote_stale_ms
             )
             else None
         )
