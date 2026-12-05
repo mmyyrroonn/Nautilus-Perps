@@ -646,6 +646,8 @@ def test_gate_public_quote_feed_loopback_ws_subscribe_ping_retry_and_reconnect()
         _wait_until(lambda: srv.connection_count >= 2 and len(sub_frames) > prev_len)
         replayed = {s for f in sub_frames[prev_len:] if f.get("event") == "subscribe" for s in f.get("payload", [])}
         assert replayed == {"BTC_USDT", "ETH_USDT"}
+        assert len(srv.connection_headers) >= 2
+        assert all(h.get("x-gate-size-decimal") == "1" for h in srv.connection_headers)
     finally:
         feed.stop(timeout=2.0)
         srv.stop()
@@ -1370,5 +1372,191 @@ def test_gate_withdrawn_ask_blocks_emergency_close_market_buy_until_bbo_returns(
         assert D(gate_orders[1]["filled_base_qty"]) == qty
         assert D(gate_orders[1]["price"]) == D("60002")
         assert abs(D(closed_row["price_pnl_usd"])) < D("1")
+    finally:
+        led.close()
+
+
+def test_gate_public_quote_feed_sub_unit_decimal_sizes_allow_emergency_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sub_frames: list[dict[str, Any]] = []
+
+    def on_msg(ws: Any, msg: str | bytes) -> Any:
+        obj = json.loads(msg)
+        if obj.get("channel") == "futures.book_ticker" and obj.get("event") == "subscribe":
+            sub_frames.append(obj)
+            return ws.send(
+                json.dumps(
+                    {
+                        "channel": "futures.book_ticker",
+                        "event": "subscribe",
+                        "payload": obj.get("payload", []),
+                        "result": {"status": "success"},
+                    }
+                )
+            )
+        return None
+
+    srv = _LoopbackWsServer(on_message=on_msg)
+    srv.start()
+    feed = GatePublicQuoteFeed(ws_url=srv.url, ping_interval_secs=5.0, recv_timeout_secs=1.0)
+    iid_gate = "BTW_USDT-PERP.GATE"
+    iid_bn = "BTWUSDT-PERP.BINANCE"
+    try:
+        feed.subscribe(iid_gate)
+        feed.start()
+        _wait_until(lambda: len(sub_frames) >= 1 and len(srv.connection_headers) >= 1)
+        assert srv.connection_headers[0].get("x-gate-size-decimal") == "1"
+
+        srv.send_json(
+            {
+                "channel": "futures.book_ticker",
+                "event": "update",
+                "result": {
+                    "t": 1796408843317,
+                    "s": "BTW_USDT",
+                    "b": "2.890397",
+                    "B": "0.3",
+                    "a": "2.896303",
+                    "A": "0.9",
+                },
+            }
+        )
+        srv.send_json(
+            {
+                "channel": "futures.book_ticker",
+                "event": "update",
+                "result": {
+                    "t": 1796408844000,
+                    "s": "BTW_USDT",
+                    "b": "2.890397",
+                    "B": "0",
+                    "a": "2.896303",
+                    "A": "0.9",
+                },
+            }
+        )
+        srv.send_json(
+            {
+                "channel": "futures.book_ticker",
+                "event": "update",
+                "result": {
+                    "t": 1796408845000,
+                    "s": "BTW_USDT",
+                    "b": "2.936148",
+                    "B": "0.3",
+                    "a": "2.942642",
+                    "A": "0.9",
+                },
+            }
+        )
+        _wait_until(lambda: len(feed._quote_queue.queue) >= 3)
+        parsed = feed.drain_quotes()
+    finally:
+        feed.stop(timeout=2.0)
+        srv.stop()
+
+    assert parsed == [
+        (iid_gate, 2.890397, 2.896303, 1796408843317 * 1_000_000),
+        (iid_gate, 0.0, 0.0, 1796408844000 * 1_000_000),
+        (iid_gate, 2.936148, 2.942642, 1796408845000 * 1_000_000),
+    ]
+
+    now_s = 1796408845
+    monkeypatch.setattr(time, "time", lambda: float(now_s) + 0.5)
+    plan = replace(
+        load_carry_plan(REPO_ROOT / "config" / "carry-paper-7v.toml"),
+        state_path=tmp_path / "p.sqlite3",
+    )
+    led = CarryLedger(plan.state_path, plan.fingerprint(), ledger_domain="paper")
+    pub_feed = GatePublicQuoteFeed(ws_url="ws://127.0.0.1:9")
+    strat = _create_carry_strategy(plan, led, mode="paper", gate_quote_feed=pub_feed)
+    monkeypatch.setattr(
+        type(strat),
+        "log",
+        property(lambda _s: SimpleNamespace(info=lambda _m: None, warning=lambda _m: None, error=lambda _m: None, debug=lambda _m: None)),
+    )
+    try:
+        spec_gate = InstrumentSpec(
+            iid_gate,
+            "GATE",
+            size_increment=D("0.1"),
+            contract_multiplier=D("100"),
+            min_quantity=D("0.1"),
+            price_increment=D("0.000001"),
+        )
+        spec_bn = InstrumentSpec(
+            iid_bn,
+            "BINANCE",
+            size_increment=D("1"),
+            contract_multiplier=D("1"),
+            min_quantity=D("1"),
+            price_increment=D("0.0001"),
+        )
+        specs = {iid_gate: spec_gate, iid_bn: spec_bn}
+        assert strat.paper_gateway is not None
+        strat.paper_gateway.register_spec(spec_gate, D("2.89"))
+        strat.paper_gateway.register_spec(spec_bn, D("2.94"))
+
+        pid = "BTW-decimal-emclose-1"
+        led.create_position(
+            position_id=pid,
+            symbol="BTW",
+            long_venue="GATE",
+            short_venue="BINANCE",
+            iid_long=iid_gate,
+            iid_short=iid_bn,
+            opened_ts=now_s - 3600,
+            entry_l=2.3137895,
+            entry_s=2.32405,
+            entry_basis_bps=44.24,
+            target_base_qty=D("40.0"),
+        )
+        led.update_position_status(
+            pid,
+            status="CLOSING",
+            ts_s=now_s - 2,
+            long_base_qty=D("30.0"),
+            short_base_qty=D("0"),
+            close_reason="margin_guard_25pct",
+        )
+
+        # Ingest sub-unit quote, empty-side eviction, and sub-unit recovery in order
+        for item in parsed[:2]:
+            pub_feed._enqueue_quote(item)
+        strat._drain_external_events()
+        assert iid_gate not in strat.live_quotes
+
+        pub_feed._enqueue_quote(parsed[2])
+        strat._drain_external_events()
+        assert strat.live_quotes[iid_gate] == (2.936148, 2.942642)
+
+        strat.controller.emergency_close_position(
+            pid,
+            specs=specs,
+            reason="margin_guard_25pct",
+            now_s=now_s,
+            live_mids=strat.live_mids,
+        )
+        assert pid not in led.active_positions()
+        assert led.is_reconcile_halted() == (False, None)
+
+        closed_row = dict(led.conn.execute("SELECT * FROM positions WHERE position_id=?", (pid,)).fetchone())
+        assert closed_row["status"] == "CLOSED"
+        assert D(closed_row["long_base_qty"]) == D("0")
+        assert D(closed_row["short_base_qty"]) == D("0")
+
+        gate_orders = [
+            dict(r)
+            for r in led.conn.execute(
+                "SELECT * FROM orders WHERE position_id=? AND role='EMERGENCY_CLOSE_LONG' ORDER BY rowid ASC",
+                (pid,),
+            ).fetchall()
+        ]
+        assert len(gate_orders) == 1
+        assert gate_orders[0]["status"] == "FILLED"
+        assert D(gate_orders[0]["qty_contracts"]) == D("0.3")
+        assert D(gate_orders[0]["filled_base_qty"]) == D("30.0")
+        assert D(gate_orders[0]["price"]) == D("2.936148")
     finally:
         led.close()
