@@ -201,6 +201,12 @@ def build_order_action(wires: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _asset_dex_bucket(asset: int) -> int:
+    """Return DEX bucket key for an HL asset ID (0 for main perps, 10+ for HIP-3 builder DEXes)."""
+    aid = int(asset)
+    return aid // 10000 if aid >= 100000 else 0
+
+
 def build_cancel_action(cancels: list[tuple[int, int]]) -> dict[str, Any]:
     """Build Hyperliquid cancel action with canonical {a, o} elements."""
     return {
@@ -692,15 +698,79 @@ class WsMmExecClient:
             error=None,
         )
 
+    async def _send_partitioned_cancels(
+        self,
+        cancels: list[tuple[int, Any]],
+        action_builder: Any,
+    ) -> CancelBatchOutcome:
+        buckets: dict[int, list[tuple[int, tuple[int, Any]]]] = {}
+        for idx, item in enumerate(cancels):
+            buckets.setdefault(_asset_dex_bucket(item[0]), []).append((idx, item))
+
+        if len(buckets) <= 1:
+            return await self._send_cancel_action(action_builder(cancels), len(cancels))
+
+        merged_statuses: list[CancelItemStatus] = [
+            CancelItemStatus(ok=False, status="error", error="missing_status")
+            for _ in cancels
+        ]
+
+        async def _run_bucket(
+            entries: list[tuple[int, tuple[int, Any]]],
+        ) -> tuple[list[tuple[int, tuple[int, Any]]], CancelBatchOutcome]:
+            sub_items = [item for _, item in entries]
+            try:
+                out = await self._send_cancel_action(action_builder(sub_items), len(sub_items))
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                err_st = CancelItemStatus(ok=False, status="error", error=err_msg)
+                out = CancelBatchOutcome(
+                    ok=False,
+                    top_status="exception",
+                    ack_ms=0.0,
+                    statuses=tuple(err_st for _ in sub_items),
+                    raw_statuses=({"error": err_msg},),
+                    error=err_msg,
+                )
+            return entries, out
+
+        results = await asyncio.gather(*(_run_bucket(entries) for entries in buckets.values()))
+        merged_raw: list[Any] = []
+        outcomes: list[CancelBatchOutcome] = []
+        for entries, out in results:
+            outcomes.append(out)
+            merged_raw.extend(out.raw_statuses)
+            for pos, (orig_idx, _) in enumerate(entries):
+                if pos < len(out.statuses):
+                    merged_statuses[orig_idx] = out.statuses[pos]
+                else:
+                    merged_statuses[orig_idx] = CancelItemStatus(
+                        ok=False,
+                        status="error",
+                        error=out.error or "missing_status",
+                    )
+
+        all_ok = all(o.ok for o in outcomes)
+        top_status = "ok" if all_ok else next(o.top_status for o in outcomes if not o.ok)
+        err_combined = "; ".join(o.error for o in outcomes if o.error) or None
+        return CancelBatchOutcome(
+            ok=all_ok,
+            top_status=top_status,
+            ack_ms=round(max((o.ack_ms for o in outcomes), default=0.0), 2),
+            statuses=tuple(merged_statuses),
+            raw_statuses=tuple(merged_raw),
+            error=err_combined,
+        )
+
     async def cancel_orders(self, cancels: list[tuple[int, int]]) -> CancelBatchOutcome:
         if not cancels:
             return CancelBatchOutcome(True, "ok", 0.0, (), (), None)
-        return await self._send_cancel_action(build_cancel_action(cancels), len(cancels))
+        return await self._send_partitioned_cancels(cancels, build_cancel_action)
 
     async def cancel_by_cloid(self, cancels: list[tuple[int, str]]) -> CancelBatchOutcome:
         if not cancels:
             return CancelBatchOutcome(True, "ok", 0.0, (), (), None)
-        return await self._send_cancel_action(build_cancel_by_cloid_action(cancels), len(cancels))
+        return await self._send_partitioned_cancels(cancels, build_cancel_by_cloid_action)
 
     async def update_leverage(self, asset: int, *, is_cross: bool, leverage: int) -> tuple[bool, str]:
         action = build_update_leverage_action(asset, is_cross=is_cross, leverage=leverage)

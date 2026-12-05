@@ -202,6 +202,7 @@ def compute_grid_open_quotes(
     block_ask: bool = False,
     xyz_mid_px: Decimal | None = None,
     use_xyz_fair_anchor: bool = False,
+    inventory_skew_mult: Decimal = Decimal("0"),
 ) -> dict[str, DesiredQuote]:
     """Compute sticky coarse-grid ro=False open quotes with linear inventory size throttling."""
     if bbo.bid_px <= 0 or bbo.ask_px <= bbo.bid_px:
@@ -211,6 +212,16 @@ def compute_grid_open_quotes(
     anchor_valid = use_xyz_fair_anchor and xyz_mid_px is not None and xyz_mid_px > 0
     bid_anchor = min(mid, xyz_mid_px) if anchor_valid else mid
     ask_anchor = max(mid, xyz_mid_px) if anchor_valid else mid
+    if inventory_skew_mult > 0 and coin_cfg.max_coin_notional_usd > 0 and inventory.szi != 0:
+        pos_ratio = max(
+            Decimal("-1"),
+            min(Decimal("1"), (inventory.szi * mid) / coin_cfg.max_coin_notional_usd),
+        )
+        skew_frac = abs(pos_ratio) * (coin_cfg.min_half_spread_bps * inventory_skew_mult) / Decimal("10000")
+        if pos_ratio > 0:
+            bid_anchor = max(Decimal("0"), bid_anchor * (Decimal("1") - skew_frac))
+        elif pos_ratio < 0:
+            ask_anchor = ask_anchor * (Decimal("1") + skew_frac)
     tick = tick_size_for_px(mid, coin_meta.sz_decimals)
     raw_step = mid * coin_cfg.grid_step_bps / Decimal("10000")
     step_ticks = max(
@@ -333,8 +344,16 @@ def compute_unwind_quote(
     unwind_min_profit_bps: Decimal = Decimal("0"),
     unwind_profit_hold_secs: int = 0,
     unwind_breakeven_hold_secs: int = 0,
+    coin_cfg: CoinQuoteConfig | None = None,
+    xyz_mid_px: Decimal | None = None,
+    use_xyz_fair_anchor: bool = False,
+    unwind_start_spread_ratio: Decimal = Decimal("0"),
+    unwind_end_spread_bps: Decimal = Decimal("0"),
+    unwind_decay_secs: int = 0,
+    unwind_step_bps: Decimal = Decimal("1.5"),
+    force_bbo_unwind: bool = False,
 ) -> DesiredQuote | None:
-    """Compute reduceOnly Alo unwind quote with optional cost-protected time-decaying floor."""
+    """Compute reduceOnly Alo unwind quote with optional cost-protected or smooth-decay spread."""
     if bbo.bid_px <= 0 or bbo.ask_px <= bbo.bid_px:
         return None
     lot_step = Decimal(10) ** (-coin_meta.sz_decimals)
@@ -357,6 +376,128 @@ def compute_unwind_quote(
             min_edge_bps = Decimal("0")
 
     is_buy = inventory.szi < 0
+
+    if unwind_start_spread_ratio > 0 and coin_cfg is not None:
+        mid = bbo.mid_px
+        fair_mid = (
+            xyz_mid_px
+            if (use_xyz_fair_anchor and xyz_mid_px is not None and xyz_mid_px > 0)
+            else mid
+        )
+        start_bps = max(unwind_end_spread_bps, coin_cfg.min_half_spread_bps * unwind_start_spread_ratio)
+        abs_pos_usd = abs(inventory.szi) * mid
+        if (
+            abs_pos_usd > coin_cfg.base_order_notional_usd
+            and coin_cfg.max_coin_notional_usd > coin_cfg.base_order_notional_usd
+        ):
+            extra_ratio = min(
+                Decimal("1"),
+                (abs_pos_usd - coin_cfg.base_order_notional_usd)
+                / (coin_cfg.max_coin_notional_usd - coin_cfg.base_order_notional_usd),
+            )
+            start_bps = unwind_end_spread_bps + (start_bps - unwind_end_spread_bps) * (
+                Decimal("1") - Decimal("0.5") * extra_ratio
+            )
+
+        elapsed_decay_s = (
+            max(0.0, (now_ms - inventory.opened_ms) / 1000.0)
+            if (now_ms is not None and inventory.opened_ms is not None)
+            else 0.0
+        )
+        if force_bbo_unwind or unwind_decay_secs <= 0:
+            progress = Decimal("1")
+        else:
+            progress = min(Decimal("1"), Decimal(str(round(elapsed_decay_s, 3))) / Decimal(unwind_decay_secs))
+
+        bid_tick = tick_size_for_px(bbo.bid_px, coin_meta.sz_decimals)
+        ask_tick = tick_size_for_px(bbo.ask_px, coin_meta.sz_decimals)
+        mid_tick = tick_size_for_px(fair_mid, coin_meta.sz_decimals)
+        step_bps_eff = unwind_step_bps if unwind_step_bps > 0 else Decimal("1.5")
+        step_ticks = max(
+            1,
+            int((fair_mid * step_bps_eff / Decimal("10000") / mid_tick).to_integral_value(rounding=ROUND_HALF_UP)),
+        )
+        u_step = mid_tick * Decimal(step_ticks)
+
+        if progress < Decimal("1"):
+            raw_u_bps = max(unwind_end_spread_bps, start_bps - (start_bps - unwind_end_spread_bps) * progress)
+            u_bps = unwind_end_spread_bps + ((raw_u_bps - unwind_end_spread_bps) // step_bps_eff) * step_bps_eff
+            if is_buy:
+                raw_px = fair_mid * (Decimal("1") - u_bps / Decimal("10000"))
+                snapped = max(mid_tick, u_step * (raw_px / u_step).to_integral_value(rounding=ROUND_FLOOR))
+                target_px = Decimal(format_hl_px(snapped, coin_meta.sz_decimals, round_up=False))
+            else:
+                raw_px = fair_mid * (Decimal("1") + u_bps / Decimal("10000"))
+                snapped = max(mid_tick, u_step * (raw_px / u_step).to_integral_value(rounding=ROUND_CEILING))
+                target_px = Decimal(format_hl_px(snapped, coin_meta.sz_decimals, round_up=True))
+        else:
+            if is_buy:
+                base_px = Decimal(format_hl_px(bbo.bid_px, coin_meta.sz_decimals, round_up=False))
+                end_px = Decimal(
+                    format_hl_px(
+                        max(mid_tick, fair_mid * (Decimal("1") - unwind_end_spread_bps / Decimal("10000"))),
+                        coin_meta.sz_decimals,
+                        round_up=False,
+                    )
+                )
+                target_px = base_px if force_bbo_unwind else max(base_px, end_px)
+            else:
+                base_px = Decimal(format_hl_px(bbo.ask_px, coin_meta.sz_decimals, round_up=True))
+                end_px = Decimal(
+                    format_hl_px(
+                        max(mid_tick, fair_mid * (Decimal("1") + unwind_end_spread_bps / Decimal("10000"))),
+                        coin_meta.sz_decimals,
+                        round_up=True,
+                    )
+                )
+                target_px = base_px if force_bbo_unwind else min(base_px, end_px)
+
+        if min_edge_bps is not None:
+            if is_buy:
+                raw_cap = inventory.entry_px * (Decimal("1") - min_edge_bps / Decimal("10000"))
+                if raw_cap <= 0:
+                    return None
+                cap_px = Decimal(format_hl_px(raw_cap, coin_meta.sz_decimals, round_up=False))
+                target_px = min(target_px, cap_px)
+            else:
+                raw_floor = inventory.entry_px * (Decimal("1") + min_edge_bps / Decimal("10000"))
+                floor_px = Decimal(format_hl_px(raw_floor, coin_meta.sz_decimals, round_up=True))
+                target_px = max(target_px, floor_px)
+
+        # Solo-BBO anti-self-penny guard: never outbid/undercut our own solo top-of-book quote.
+        if is_buy:
+            if (
+                existing_unwind is not None
+                and existing_unwind.is_buy
+                and bbo.bid_px == existing_unwind.px
+                and bbo.bid_sz <= existing_unwind.sz * Decimal("1.05")
+            ):
+                target_px = min(target_px, existing_unwind.px)
+            if target_px >= bbo.ask_px:
+                target_px = Decimal(format_hl_px(bbo.ask_px - ask_tick, coin_meta.sz_decimals, round_up=False))
+            if target_px <= 0 or target_px >= bbo.ask_px:
+                return None
+        else:
+            if (
+                existing_unwind is not None
+                and (not existing_unwind.is_buy)
+                and bbo.ask_px == existing_unwind.px
+                and bbo.ask_sz <= existing_unwind.sz * Decimal("1.05")
+            ):
+                target_px = max(target_px, existing_unwind.px)
+            if target_px <= bbo.bid_px:
+                target_px = Decimal(format_hl_px(bbo.bid_px + bid_tick, coin_meta.sz_decimals, round_up=True))
+            if target_px <= 0 or target_px <= bbo.bid_px:
+                return None
+
+        return DesiredQuote(
+            slot="unwind_ro",
+            is_buy=is_buy,
+            px=target_px,
+            sz=abs_szi,
+            reduce_only=True,
+        )
+
     if is_buy:
         bid_tick = tick_size_for_px(bbo.bid_px, coin_meta.sz_decimals)
         ask_tick = tick_size_for_px(bbo.ask_px, coin_meta.sz_decimals)
@@ -545,6 +686,16 @@ def evaluate_coin_quotes(
 
     desired: dict[str, DesiredQuote] = {}
     if has_pos:
+        fresh_xyz_mid = (
+            xyz_bbo.mid_px
+            if (
+                xyz_bbo is not None
+                and not md_unavailable
+                and (now_ms - xyz_bbo.local_ms) <= quote_stale_ms
+                and (now_ms - xyz_bbo.l1_ms) <= quote_stale_ms
+            )
+            else None
+        )
         unwind_q = compute_unwind_quote(
             coin_meta=coin_meta,
             bbo=bbo,
@@ -555,6 +706,14 @@ def evaluate_coin_quotes(
             unwind_min_profit_bps=policy.unwind_min_profit_bps,
             unwind_profit_hold_secs=policy.unwind_profit_hold_secs,
             unwind_breakeven_hold_secs=policy.unwind_breakeven_hold_secs,
+            coin_cfg=coin_cfg,
+            xyz_mid_px=fresh_xyz_mid,
+            use_xyz_fair_anchor=policy.use_xyz_fair_anchor,
+            unwind_start_spread_ratio=policy.unwind_start_spread_ratio,
+            unwind_end_spread_bps=policy.unwind_end_spread_bps,
+            unwind_decay_secs=policy.unwind_decay_secs,
+            unwind_step_bps=policy.unwind_step_bps,
+            force_bbo_unwind=(session_phase == "wind_down"),
         )
         if unwind_q is not None:
             desired["unwind_ro"] = unwind_q
@@ -618,6 +777,7 @@ def evaluate_coin_quotes(
             block_ask=block_ask,
             xyz_mid_px=(xyz_bbo.mid_px if xyz_bbo is not None else None),
             use_xyz_fair_anchor=policy.use_xyz_fair_anchor,
+            inventory_skew_mult=policy.inventory_skew_mult,
         )
         desired.update(open_quotes)
 

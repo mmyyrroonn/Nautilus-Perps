@@ -25,7 +25,7 @@ from src.hip3_mm.engine import (
     discover_coins,
     verify_signer_controls_account,
 )
-from src.hip3_mm.ledger import Hip3MmLedger, LedgerOwnershipError
+from src.hip3_mm.ledger import Hip3MmLedger, LedgerOwnershipError, utc_day_from_ms
 from src.hip3_mm.limits import LimitValidationError, clamp_mm_limits
 from src.hip3_mm.quoting import (
     BboQuote,
@@ -2874,3 +2874,685 @@ def test_v2_ws_reconnect_syncs_missed_fills_before_opening_quotes(tmp_path: Path
     non_ro_opens = [w for batch in exec_cli.sent_orders for w in batch if not w["r"]]
     assert non_ro_opens == []
     ledger.close()
+
+
+# ---------------------------------------------------------------------------
+# V3 Scheme B: Multi-DEX (io + xyz), cross-DEX cancel partitioning, skew/decay
+# ---------------------------------------------------------------------------
+
+
+def test_v3_config_and_multi_dex_discovery_and_snapshot(tmp_path: Path) -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-v3.toml")
+    assert plan.limits.allowed_dexes == ("io", "xyz")
+    assert len(plan.coins) == 10
+    assert any(c.coin == "xyz:KIOXIA" for c in plan.coins)
+    assert any(c.coin == "io:ANTH" for c in plan.coins)
+    assert all("NVDA" not in c.coin for c in plan.coins)
+    assert plan.policy.inventory_skew_mult == Decimal("0")
+    assert plan.policy.pause_opens_while_positioned is True
+    assert plan.policy.unwind_start_spread_ratio == Decimal("0.60")
+    assert plan.policy.unwind_end_spread_bps == Decimal("1.5")
+    assert plan.policy.unwind_decay_secs == 180
+
+    # Reject xyz_twin on an xyz:* coin (prevents self-gating)
+    v3_txt = (REPO_ROOT / "config" / "hip3-mm-500-v3.toml").read_text()
+    bad_twin = tmp_path / "bad_twin.toml"
+    bad_twin.write_text(v3_txt.replace('coin = "xyz:KIOXIA"\nxyz_twin = ""', 'coin = "xyz:KIOXIA"\nxyz_twin = "xyz:KIOXIA"'))
+    with pytest.raises(Hip3MmConfigError, match="xyz_twin"):
+        load_hip3_mm_plan(bad_twin)
+
+    # Reject unauthorized DEX in allowed_dexes
+    bad_dex = tmp_path / "bad_dex.toml"
+    bad_dex.write_text(v3_txt.replace('allowed_dexes = ["io", "xyz"]', 'allowed_dexes = ["io", "para"]'))
+    with pytest.raises(LimitValidationError):
+        load_hip3_mm_plan(bad_dex)
+
+    # Minimal 2-DEX plan for discovery, snapshot order, growth-mode refresh, and unfunded classic guard
+    small_cfg = tmp_path / "small_v3.toml"
+    small_cfg.write_text(
+        f"""
+schema_version = 1
+mode = "live"
+environment = "mainnet"
+state_path = "{(tmp_path / 'v3.sqlite3').as_posix()}"
+log_dir = "{tmp_path.as_posix()}"
+
+[[coins]]
+coin = "io:DRAM"
+xyz_twin = "xyz:DRAM"
+base_order_notional_usd = "40"
+max_coin_notional_usd = "75"
+inventory_size_slope = "1.0"
+grid_step_bps = "5.0"
+min_grid_ticks = 2
+min_half_spread_bps = "10.0"
+ro_false_behind_bbo_ticks = 2
+disable_during_us_rth = false
+
+[[coins]]
+coin = "xyz:KIOXIA"
+xyz_twin = ""
+base_order_notional_usd = "45"
+max_coin_notional_usd = "80"
+inventory_size_slope = "1.0"
+grid_step_bps = "6.0"
+min_grid_ticks = 2
+min_half_spread_bps = "12.0"
+ro_false_behind_bbo_ticks = 2
+disable_during_us_rth = false
+
+[policy]
+min_refresh_ms = 500
+open_size_reprice_threshold = "0.15"
+unwind_size_reprice_threshold = "0.02"
+ro_true_improve_bbo = false
+inventory_skew_mult = "0.8"
+unwind_start_spread_ratio = "0.60"
+unwind_end_spread_bps = "1.5"
+unwind_decay_secs = 180
+unwind_step_bps = "1.5"
+use_xyz_fair_anchor = true
+pause_opens_while_positioned = true
+wind_down_mins = 15
+xyz_jump_window_secs = "2.0"
+xyz_jump_block_bps = "2.0"
+xyz_freeze_secs = "2.5"
+xyz_lead_block_bps = "1.5"
+vol_pause_1m_bps = "25.0"
+vol_emergency_5m_bps = "180.0"
+max_hold_secs = 900
+slow_bleed_stop_usd = "1.2"
+coin_cooldown_secs = 900
+maker_fee_bps = "0.30"
+taker_fee_bps = "0.90"
+
+[risk]
+allowed_dexes = ["io", "xyz"]
+max_order_notional_usd = "60"
+max_coin_notional_usd = "90"
+max_gross_notional_usd = "300"
+max_daily_loss_usd = "8"
+max_total_loss_usd = "10"
+max_coin_stop_loss_usd = "2.0"
+target_leverage = 5
+min_start_equity_usd = "300"
+emergency_ioc_slippage_bps = "35.0"
+min_order_notional_usd = "11.0"
+require_growth_mode = true
+
+[runtime]
+reconcile_interval_secs = 15
+ctx_refresh_secs = 20
+quote_stale_secs = "90.0"
+heartbeat_secs = "20.0"
+duration_secs = 0
+"""
+    )
+    small_plan = load_hip3_mm_plan(small_cfg)
+
+    calls: list[tuple[str, str | None]] = []
+
+    class _MultiDexInfo(_StubInfo):
+        def __init__(self, *, abstraction: str = "unifiedAccount", xyz_av: str = "0.0", delisted_xyz: bool = False) -> None:
+            super().__init__(abstraction=abstraction, spot_usdc="475.0", io_av="475.0")
+            self.xyz_av = xyz_av
+            self.delisted_xyz = delisted_xyz
+            self.xyz_gm = "enabled"
+
+        def perp_dexs(self) -> list[Any]:
+            # xyz at idx=1 (110000), io at idx=10 (200000)
+            arr: list[Any] = [None] * 11
+            arr[1] = {"name": "xyz"}
+            arr[10] = {"name": "io"}
+            return arr
+
+        def meta_and_asset_ctxs(self, dex: str | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            if dex == "io":
+                uni = [
+                    {"name": "io:OTHER", "szDecimals": 2, "maxLeverage": 10, "onlyIsolated": False, "growthMode": "enabled"},
+                    {"name": "io:DRAM", "szDecimals": 2, "maxLeverage": 25, "onlyIsolated": False, "growthMode": self.growth_mode},
+                ]
+                return {"universe": uni}, [{} for _ in uni]
+            if dex == "xyz":
+                uni = [
+                    {"name": "xyz:DRAM", "szDecimals": 2, "maxLeverage": 10, "onlyIsolated": True, "growthMode": "enabled"},
+                    {
+                        "name": "xyz:KIOXIA",
+                        "szDecimals": 3,
+                        "maxLeverage": 10,
+                        "onlyIsolated": True,
+                        "growthMode": self.xyz_gm,
+                        "isDelisted": self.delisted_xyz,
+                    },
+                ]
+                return {"universe": uni}, [{} for _ in uni]
+            return {"universe": []}, []
+
+        def frontend_open_orders(self, user: str, dex: str | None = None) -> list[dict[str, Any]]:
+            calls.append(("open_orders", dex))
+            if dex == "xyz":
+                return [{"coin": "xyz:KIOXIA", "oid": 501, "cloid": make_cloid("xyz:KIOXIA", "bid_open", 1)}]
+            return [{"coin": "io:DRAM", "oid": 502, "cloid": make_cloid("io:DRAM", "bid_open", 2)}]
+
+        def clearinghouse_state(self, user: str, dex: str | None = None) -> dict[str, Any]:
+            calls.append(("clearinghouse_state", dex))
+            if dex == "xyz":
+                return {
+                    "marginSummary": {"accountValue": self.xyz_av},
+                    "assetPositions": [{"position": {"coin": "xyz:KIOXIA", "szi": "-0.5", "entryPx": "66.5", "unrealizedPnl": "0.1"}}],
+                }
+            return {"marginSummary": {"accountValue": self.io_av}, "assetPositions": []}
+
+    info = _MultiDexInfo()
+    discovered = discover_coins(info, small_plan)
+    assert discovered["io:DRAM"].asset == 200001
+    assert discovered["xyz:KIOXIA"].asset == 110001
+    assert discovered["xyz:KIOXIA"].only_isolated is True
+
+    # Delisted coin must be rejected at startup
+    info_del = _MultiDexInfo(delisted_xyz=True)
+    with pytest.raises(RuntimeError, match="delisted"):
+        discover_coins(info_del, small_plan)
+
+    ledger = Hip3MmLedger(small_plan.state_path, small_plan.log_dir)
+    try:
+        rt = Hip3MmRuntime(plan=small_plan, info_client=info, ledger=ledger, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+        rt._init_universe()
+        abstr, eq, pos, oos = rt.fetch_exchange_snapshot()
+        assert abstr == "unifiedAccount"
+        assert eq == Decimal("475.0")  # no double count with io_av / xyz_av
+        assert set(pos.keys()) == {"xyz:KIOXIA"}
+        assert len(oos) == 2
+        # All open_orders calls across DEXes must precede all clearinghouse_state calls
+        assert calls == [
+            ("open_orders", "io"),
+            ("open_orders", "xyz"),
+            ("clearinghouse_state", "io"),
+            ("clearinghouse_state", "xyz"),
+        ]
+
+        # Growth Mode refresh must detect loss on io even if xyz fetch fails (partial-failure isolation)
+        prev_gm_ok = rt._last_growth_mode_ok_ms
+        info.growth_mode = "disabled"
+        orig_meta_ctxs = info.meta_and_asset_ctxs
+
+        def _flaky_meta_ctxs(dex: str | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+            if dex == "xyz":
+                raise TimeoutError("xyz_meta_timeout")
+            return orig_meta_ctxs(dex)
+
+        info.meta_and_asset_ctxs = _flaky_meta_ctxs  # type: ignore[method-assign]
+        lost_io = rt._refresh_growth_modes()
+        assert lost_io == ["io:DRAM"]
+        assert rt.coins_meta["io:DRAM"].growth_mode_enabled is False
+        assert rt._last_growth_mode_ok_ms == prev_gm_ok
+
+        # Restore meta_and_asset_ctxs and verify xyz Growth Mode loss detection too
+        info.meta_and_asset_ctxs = orig_meta_ctxs  # type: ignore[method-assign]
+        info.growth_mode = "enabled"
+        info.xyz_gm = "disabled"
+        lost = rt._refresh_growth_modes()
+        assert lost == ["xyz:KIOXIA"]
+        assert rt.coins_meta["xyz:KIOXIA"].growth_mode_enabled is False
+        assert rt.coins_meta["io:DRAM"].growth_mode_enabled is True
+
+        # Non-unified multi-DEX preflight must refuse BEFORE latching any false equity loss!
+        ledger.ensure_total_start_equity(Decimal("500.0"))
+        info_classic = _MultiDexInfo(abstraction="disabled", xyz_av="0.0")
+        info_classic.io_av = "0.0"
+        rt_classic = Hip3MmRuntime(plan=small_plan, info_client=info_classic, ledger=ledger, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+        with pytest.raises(RuntimeError, match="multi-DEX quoting requires 'unifiedAccount'"):
+            asyncio.run(rt_classic.preflight(live_mode=True, allow_positions=True))
+        assert ledger.is_total_halted()[0] is False
+
+        # Mid-session abstraction flip away from unifiedAccount halts opens cleanly without false equity halt
+        # AND still reconciles exchange positions (does not skip fill/order/position recovery!)
+        info_flip = _MultiDexInfo(abstraction="disabled", xyz_av="250.0")
+        info_flip.io_av = "250.0"
+        exec_flip = _StubExec()
+        rt_flip = Hip3MmRuntime(plan=small_plan, info_client=info_flip, ledger=ledger, account_address="0xabc", exec_client=exec_flip, execute_live=True)
+        rt_flip._init_universe()
+        asyncio.run(rt_flip._run_periodic_reconcile())
+        assert ledger.is_total_halted()[0] is False
+        today = utc_day_from_ms(int(time.time() * 1000))
+        assert ledger.get_or_init_daily(today).halted is True
+        assert "unsupported_multi_dex_abstraction" in (ledger.get_or_init_daily(today).halt_reason or "")
+        assert rt_flip.inventory["xyz:KIOXIA"].szi == Decimal("-0.5")
+        # Orphan MM orders on both io and xyz were canceled despite unsupported abstraction
+        canceled_oids = {oid for batch in exec_flip.sent_cancels for _, oid in batch}
+        assert canceled_oids == {501, 502}
+
+        # Mid-session abstraction flip + downstream DEX timeout MUST still halt opens immediately
+        db3 = tmp_path / "v3_flip_timeout.sqlite3"
+        ledger3 = Hip3MmLedger(db3, tmp_path)
+        try:
+            info_ft = _MultiDexInfo(abstraction="disabled", xyz_av="250.0")
+            orig_ch_ft = info_ft.clearinghouse_state
+
+            def _timeout_xyz_ft(user: str, dex: str | None = None) -> dict[str, Any]:
+                if dex == "xyz":
+                    raise TimeoutError("xyz_ch_timeout")
+                return orig_ch_ft(user, dex)
+
+            info_ft.clearinghouse_state = _timeout_xyz_ft  # type: ignore[method-assign]
+            rt_ft = Hip3MmRuntime(plan=small_plan, info_client=info_ft, ledger=ledger3, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+            rt_ft._init_universe()
+            asyncio.run(rt_ft._run_periodic_reconcile())
+            assert ledger3.get_or_init_daily(today).halted is True
+            assert "unsupported_multi_dex_abstraction" in (ledger3.get_or_init_daily(today).halt_reason or "")
+        finally:
+            ledger3.close()
+
+        # Unified account: spot USDC drawdown breach MUST still fire even if xyz clearinghouse_state times out
+        db2 = tmp_path / "v3_timeout.sqlite3"
+        ledger2 = Hip3MmLedger(db2, tmp_path)
+        try:
+            ledger2.ensure_total_start_equity(Decimal("500.0"))
+            ledger2.ensure_daily_start_equity(today, Decimal("500.0"))
+            info_to = _MultiDexInfo(abstraction="unifiedAccount")
+            info_to.spot_usdc = "485.0"  # -$15 breach against $8 daily / $10 total caps
+            orig_ch = info_to.clearinghouse_state
+
+            def _timeout_xyz_ch(user: str, dex: str | None = None) -> dict[str, Any]:
+                if dex == "xyz":
+                    raise TimeoutError("xyz_ch_timeout")
+                return orig_ch(user, dex)
+
+            info_to.clearinghouse_state = _timeout_xyz_ch  # type: ignore[method-assign]
+            rt_to = Hip3MmRuntime(plan=small_plan, info_client=info_to, ledger=ledger2, account_address="0xabc", exec_client=_StubExec(), execute_live=True)
+            rt_to._init_universe()
+            asyncio.run(rt_to._run_periodic_reconcile())
+            assert ledger2.get_or_init_daily(today).halted is True
+            assert ledger2.is_total_halted()[0] is True
+        finally:
+            ledger2.close()
+    finally:
+        ledger.close()
+
+
+def test_v3_ws_exec_cross_dex_cancel_partitioning() -> None:
+    exec_cli = WsMmExecClient(TEST_PK)
+    sent_actions: list[dict[str, Any]] = []
+
+    async def _fake_send_cancel(action: dict[str, Any], count: int) -> CancelBatchOutcome:
+        sent_actions.append(action)
+        items = action["cancels"]
+        # Simulate failure on xyz bucket (110xxx) while io bucket (200xxx) succeeds
+        first_asset = items[0].get("a", items[0].get("asset"))
+        if first_asset >= 110000 and first_asset < 120000:
+            raise ConnectionError("xyz_timeout")
+        return CancelBatchOutcome(
+            ok=True,
+            top_status="ok",
+            ack_ms=4.5,
+            statuses=tuple(CancelItemStatus(True, "success") for _ in range(count)),
+            raw_statuses=tuple("success" for _ in range(count)),
+            error=None,
+        )
+
+    exec_cli._send_cancel_action = _fake_send_cancel  # type: ignore[method-assign]
+
+    # Interleaved io (200xxx) and xyz (110xxx) cancels
+    out = asyncio.run(exec_cli.cancel_orders([(200001, 11), (110005, 22), (200002, 33)]))
+    assert len(sent_actions) == 2
+    assert sent_actions[0]["cancels"] == [{"a": 200001, "o": 11}, {"a": 200002, "o": 33}]
+    assert sent_actions[1]["cancels"] == [{"a": 110005, "o": 22}]
+    assert out.ok is False
+    # Exact input-index preservation with partial-success evidence
+    assert out.statuses[0].ok is True
+    assert out.statuses[1].ok is False
+    assert "xyz_timeout" in (out.statuses[1].error or "")
+    assert out.statuses[2].ok is True
+
+    # Also verify cancel_by_cloid partitioning AND concurrent dispatch (bucket 2 dispatches before bucket 1 ACKs)
+    sent_actions.clear()
+    bucket2_started = asyncio.Event()
+
+    async def _concurrent_send_cancel(action: dict[str, Any], count: int) -> CancelBatchOutcome:
+        sent_actions.append(action)
+        items = action["cancels"]
+        first_asset = items[0].get("a", items[0].get("asset"))
+        if first_asset >= 110000 and first_asset < 120000:
+            # Hold bucket 1 until bucket 2 has already been dispatched!
+            await asyncio.wait_for(bucket2_started.wait(), timeout=1.0)
+            raise ConnectionError("xyz_timeout")
+        bucket2_started.set()
+        return CancelBatchOutcome(
+            ok=True,
+            top_status="ok",
+            ack_ms=4.5,
+            statuses=tuple(CancelItemStatus(True, "success") for _ in range(count)),
+            raw_statuses=tuple("success" for _ in range(count)),
+            error=None,
+        )
+
+    exec_cli._send_cancel_action = _concurrent_send_cancel  # type: ignore[method-assign]
+    cl_out = asyncio.run(
+        exec_cli.cancel_by_cloid([(110005, "0x" + "1" * 32), (200001, "0x" + "2" * 32)])
+    )
+    assert len(sent_actions) == 2
+    assert cl_out.statuses[0].ok is False
+    assert cl_out.statuses[1].ok is True
+
+
+def test_v3_skewed_open_and_step_decay_unwind_with_solo_bbo_guard() -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-v3.toml")
+    net_cfg = next(c for c in plan.coins if c.coin == "xyz:NET")
+    anth_cfg = next(c for c in plan.coins if c.coin == "io:ANTH")
+    net_meta = CoinMeta(
+        coin="xyz:NET",
+        asset=110020,
+        sz_decimals=2,
+        only_isolated=True,
+        max_leverage=10,
+        growth_mode_enabled=True,
+        xyz_twin="",
+    )
+    anth_meta = _make_anth_meta()
+
+    # 1. Inventory skew widens only the risk-increasing side while preserving opposite-side spread
+    bbo_anth = BboQuote("io:ANTH", 1000, 1000, Decimal("2200.0"), Decimal("1"), Decimal("2200.2"), Decimal("1"))
+    flat_q = compute_grid_open_quotes(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_anth,
+        inventory=CoinInventory(),
+        portfolio_gross_usd=Decimal("0"),
+        max_gross_notional_usd=plan.limits.max_gross_notional_usd,
+        min_order_notional_usd=plan.limits.min_order_notional_usd,
+        inventory_skew_mult=Decimal("0.8"),
+    )
+    # Partial long ($30.8 of $80 max) skews bid_open a full grid step lower, leaves ask_open unchanged
+    long_inv = CoinInventory(szi=Decimal("0.014"), entry_px=Decimal("2200.0"), opened_ms=1000)
+    skew_q = compute_grid_open_quotes(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_anth,
+        inventory=long_inv,
+        portfolio_gross_usd=Decimal("31"),
+        max_gross_notional_usd=plan.limits.max_gross_notional_usd,
+        min_order_notional_usd=plan.limits.min_order_notional_usd,
+        inventory_skew_mult=Decimal("0.8"),
+    )
+    assert skew_q["bid_open"].px < flat_q["bid_open"].px
+    assert skew_q["ask_open"].px == flat_q["ask_open"].px
+
+    # Symmetric short skew widens ask_open higher while preserving bid_open
+    short_inv = CoinInventory(szi=Decimal("-0.014"), entry_px=Decimal("2200.0"), opened_ms=1000)
+    skew_short = compute_grid_open_quotes(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_anth,
+        inventory=short_inv,
+        portfolio_gross_usd=Decimal("31"),
+        max_gross_notional_usd=plan.limits.max_gross_notional_usd,
+        min_order_notional_usd=plan.limits.min_order_notional_usd,
+        inventory_skew_mult=Decimal("0.8"),
+    )
+    assert skew_short["ask_open"].px > flat_q["ask_open"].px
+    assert skew_short["bid_open"].px == flat_q["bid_open"].px
+
+    # 2. Smooth step-quantized decay unwind on tight io:ANTH book (no 150s cliff, joins BBO at >=180s)
+    t0 = 1_000_000
+    inv_long = CoinInventory(szi=Decimal("0.020"), entry_px=Decimal("2198.0"), opened_ms=t0)
+    u_t0 = compute_unwind_quote(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_anth,
+        inventory=inv_long,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 1_000,
+        unwind_start_spread_ratio=Decimal("0.60"),
+        unwind_end_spread_bps=Decimal("1.5"),
+        unwind_decay_secs=180,
+        unwind_step_bps=Decimal("1.5"),
+    )
+    assert u_t0 is not None and not u_t0.is_buy
+    # Starts ~4.5bp above mid (well above BBO ask 2200.2, capturing fatter upside!)
+    assert u_t0.px > Decimal("2200.6")
+
+    # Small 2-second elapsed advance stays sticky on the same coarse rung (no 1-tick micro-churn)
+    u_t3 = compute_unwind_quote(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_anth,
+        inventory=inv_long,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 3_000,
+        unwind_start_spread_ratio=Decimal("0.60"),
+        unwind_end_spread_bps=Decimal("1.5"),
+        unwind_decay_secs=180,
+        unwind_step_bps=Decimal("1.5"),
+    )
+    assert u_t3 is not None and u_t3.px == u_t0.px
+
+    # Midway decay (120s) steps strictly closer than t0
+    u_mid = compute_unwind_quote(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_anth,
+        inventory=inv_long,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 120_000,
+        unwind_start_spread_ratio=Decimal("0.60"),
+        unwind_end_spread_bps=Decimal("1.5"),
+        unwind_decay_secs=180,
+        unwind_step_bps=Decimal("1.5"),
+    )
+    assert u_mid is not None and Decimal("2200.2") <= u_mid.px < u_t0.px
+
+    # After full decay (185s), joins tight BBO ask 2200.2
+    u_done = compute_unwind_quote(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_anth,
+        inventory=inv_long,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 185_000,
+        unwind_start_spread_ratio=Decimal("0.60"),
+        unwind_end_spread_bps=Decimal("1.5"),
+        unwind_decay_secs=180,
+        unwind_step_bps=Decimal("1.5"),
+    )
+    assert u_done is not None and u_done.px == Decimal("2200.2")
+
+    # Wind-down forces immediate BBO ask even at t=1s
+    u_wd = compute_unwind_quote(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_anth,
+        inventory=inv_long,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 1_000,
+        unwind_start_spread_ratio=Decimal("0.60"),
+        unwind_end_spread_bps=Decimal("1.5"),
+        unwind_decay_secs=180,
+        unwind_step_bps=Decimal("1.5"),
+        force_bbo_unwind=True,
+    )
+    assert u_wd is not None and u_wd.px == Decimal("2200.2")
+
+    # 3. Solo-BBO anti-self-penny guard on a wide 21bp book (xyz:NET 379.00 / 379.80)
+    bbo_wide = BboQuote("xyz:NET", t0, t0, Decimal("379.00"), Decimal("5.0"), Decimal("379.80"), Decimal("5.0"))
+    inv_short = CoinInventory(szi=Decimal("-0.10"), entry_px=Decimal("379.90"), opened_ms=t0)
+    u_wide_0 = compute_unwind_quote(
+        coin_meta=net_meta,
+        coin_cfg=net_cfg,
+        bbo=bbo_wide,
+        inventory=inv_short,
+        existing_unwind=None,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 1_000,
+        unwind_start_spread_ratio=Decimal("0.60"),
+        unwind_end_spread_bps=Decimal("1.5"),
+        unwind_decay_secs=180,
+        unwind_step_bps=Decimal("1.5"),
+    )
+    assert u_wide_0 is not None and u_wide_0.is_buy
+    # Steps inside wide 379.00/379.80 spread at ~mid - 7.5bp while strictly < ask 379.80
+    assert Decimal("379.00") < u_wide_0.px < Decimal("379.40")
+
+    # Now our own order becomes the solo top Bid on the exchange; mid shifts upward,
+    # and even as decay progresses, solo-BBO guard MUST hold our bid stationary (no self-pennying!).
+    resting_u = RestingOrder(
+        slot="unwind_ro",
+        oid=777,
+        cloid="0xa10c" + "0" * 28,
+        is_buy=True,
+        px=u_wide_0.px,
+        sz=Decimal("0.10"),
+        reduce_only=True,
+        placed_ms=t0 + 1_000,
+    )
+    bbo_after_self = BboQuote("xyz:NET", t0 + 60_000, t0 + 60_000, u_wide_0.px, Decimal("0.10"), Decimal("379.80"), Decimal("5.0"))
+    u_wide_hold = compute_unwind_quote(
+        coin_meta=net_meta,
+        coin_cfg=net_cfg,
+        bbo=bbo_after_self,
+        inventory=inv_short,
+        existing_unwind=resting_u,
+        ro_true_improve_bbo=False,
+        now_ms=t0 + 190_000,
+        unwind_start_spread_ratio=Decimal("0.60"),
+        unwind_end_spread_bps=Decimal("1.5"),
+        unwind_decay_secs=180,
+        unwind_step_bps=Decimal("1.5"),
+    )
+    assert u_wide_hold is not None and u_wide_hold.px == u_wide_0.px
+
+    # 4. Stale xyz_bbo MUST NOT anchor unwind_ro in evaluate_coin_quotes (falls back to local io mid)
+    dram_cfg = next(c for c in plan.coins if c.coin == "io:DRAM")
+    dram_meta = CoinMeta(
+        coin="io:DRAM",
+        asset=200009,
+        sz_decimals=2,
+        only_isolated=False,
+        max_leverage=25,
+        growth_mode_enabled=True,
+        xyz_twin="xyz:DRAM",
+    )
+    now_active_ms = int(datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    bbo_dram = BboQuote("io:DRAM", now_active_ms, now_active_ms, Decimal("99.99"), Decimal("10"), Decimal("100.01"), Decimal("10"))
+    stale_xyz = BboQuote(
+        "xyz:DRAM",
+        now_active_ms - 100_000,
+        now_active_ms - 100_000,
+        Decimal("109.99"),
+        Decimal("10"),
+        Decimal("110.01"),
+        Decimal("10"),
+    )
+    dram_inv = CoinInventory(szi=Decimal("0.40"), entry_px=Decimal("100.00"), opened_ms=now_active_ms - 30_000)
+    plan_stale_xyz = evaluate_coin_quotes(
+        coin_meta=dram_meta,
+        coin_cfg=dram_cfg,
+        bbo=bbo_dram,
+        xyz_bbo=stale_xyz,
+        inventory=dram_inv,
+        existing_orders={},
+        portfolio_gross_usd=Decimal("40"),
+        io_mid_hist=(),
+        xyz_mid_hist=(),
+        xyz_freeze_until_ms=None,
+        coin_cooldown_until_ms=None,
+        growth_mode_lost_ms=None,
+        blackout_windows=plan.blackout_windows,
+        limits=plan.limits,
+        policy=plan.policy,
+        quote_stale_ms=90_000,
+        now_ms=now_active_ms,
+        now_utc=datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc),
+        halted=False,
+    )
+    assert "unwind_ro" in plan_stale_xyz.desired_slots
+    assert Decimal("100.01") <= plan_stale_xyz.desired_slots["unwind_ro"].px < Decimal("101.00")
+
+    # 4b. Delayed WS frame with fresh local_ms but stale exchange l1_ms MUST also fall back to local mid
+    delayed_xyz = BboQuote(
+        "xyz:DRAM",
+        now_active_ms - 100_000,
+        now_active_ms,
+        Decimal("109.99"),
+        Decimal("10"),
+        Decimal("110.01"),
+        Decimal("10"),
+    )
+    plan_delayed_xyz = evaluate_coin_quotes(
+        coin_meta=dram_meta,
+        coin_cfg=dram_cfg,
+        bbo=bbo_dram,
+        xyz_bbo=delayed_xyz,
+        inventory=dram_inv,
+        existing_orders={},
+        portfolio_gross_usd=Decimal("40"),
+        io_mid_hist=(),
+        xyz_mid_hist=(),
+        xyz_freeze_until_ms=None,
+        coin_cooldown_until_ms=None,
+        growth_mode_lost_ms=None,
+        blackout_windows=plan.blackout_windows,
+        limits=plan.limits,
+        policy=plan.policy,
+        quote_stale_ms=90_000,
+        now_ms=now_active_ms,
+        now_utc=datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc),
+        halted=False,
+    )
+    assert "unwind_ro" in plan_delayed_xyz.desired_slots
+    assert Decimal("100.01") <= plan_delayed_xyz.desired_slots["unwind_ro"].px < Decimal("101.00")
+
+    # 5. End-to-end inventory_skew_mult through evaluate_coin_quotes when pause_opens_while_positioned=False
+    from dataclasses import replace
+
+    skew_policy = replace(plan.policy, pause_opens_while_positioned=False, inventory_skew_mult=Decimal("0.8"))
+    bbo_anth_live = BboQuote("io:ANTH", now_active_ms, now_active_ms, Decimal("2200.0"), Decimal("1"), Decimal("2200.2"), Decimal("1"))
+    ev_flat = evaluate_coin_quotes(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_anth_live,
+        xyz_bbo=None,
+        inventory=CoinInventory(),
+        existing_orders={},
+        portfolio_gross_usd=Decimal("0"),
+        io_mid_hist=(),
+        xyz_mid_hist=(),
+        xyz_freeze_until_ms=None,
+        coin_cooldown_until_ms=None,
+        growth_mode_lost_ms=None,
+        blackout_windows=plan.blackout_windows,
+        limits=plan.limits,
+        policy=skew_policy,
+        quote_stale_ms=90_000,
+        now_ms=now_active_ms,
+        now_utc=datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc),
+        halted=False,
+    )
+    ev_long = evaluate_coin_quotes(
+        coin_meta=anth_meta,
+        coin_cfg=anth_cfg,
+        bbo=bbo_anth_live,
+        xyz_bbo=None,
+        inventory=CoinInventory(szi=Decimal("0.014"), entry_px=Decimal("2200.0"), opened_ms=now_active_ms),
+        existing_orders={},
+        portfolio_gross_usd=Decimal("31"),
+        io_mid_hist=(),
+        xyz_mid_hist=(),
+        xyz_freeze_until_ms=None,
+        coin_cooldown_until_ms=None,
+        growth_mode_lost_ms=None,
+        blackout_windows=plan.blackout_windows,
+        limits=plan.limits,
+        policy=skew_policy,
+        quote_stale_ms=90_000,
+        now_ms=now_active_ms,
+        now_utc=datetime(2026, 12, 5, 5, 0, tzinfo=timezone.utc),
+        halted=False,
+    )
+    assert ev_long.desired_slots["bid_open"].px < ev_flat.desired_slots["bid_open"].px
+    assert ev_long.desired_slots["ask_open"].px == ev_flat.desired_slots["ask_open"].px
+

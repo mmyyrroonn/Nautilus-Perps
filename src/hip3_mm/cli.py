@@ -17,7 +17,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 
-from .config import Hip3MmConfigError, load_hip3_mm_plan
+from .config import Hip3MmConfigError, coin_dex, load_hip3_mm_plan
 from .engine import Hip3MmRuntime, discover_coins
 from .ledger import Hip3MmLedger, LedgerOwnershipError, utc_day_from_ms
 from .limits import LimitValidationError
@@ -178,8 +178,10 @@ def main(argv: list[str] | None = None) -> int:
             }
             if acct_addr:
                 abstr = info.user_abstraction(acct_addr)
-                st = info.clearinghouse_state(acct_addr, dex="io")
-                io_av = (st.get("marginSummary") or {}).get("accountValue", "0")
+                dex_avs: dict[str, str] = {}
+                for dex in sorted({coin_dex(c.coin) for c in plan.coins if coin_dex(c.coin)}):
+                    st = info.clearinghouse_state(acct_addr, dex=dex)
+                    dex_avs[dex] = str((st.get("marginSummary") or {}).get("accountValue", "0"))
                 spot_usdc = "0"
                 if abstr == "unifiedAccount":
                     spot = info.spot_clearinghouse_state(acct_addr)
@@ -189,7 +191,8 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 dry_meta["account"] = acct_addr
                 dry_meta["userAbstraction"] = abstr
-                dry_meta["io_account_value"] = io_av
+                dry_meta["io_account_value"] = dex_avs.get("io", "0")
+                dry_meta["dex_account_values"] = dex_avs
                 dry_meta["spot_usdc"] = spot_usdc
             print(json.dumps({"dry_run_check": dry_meta}, indent=2), flush=True)
             return 0
