@@ -117,6 +117,7 @@ class RestingAloOrder:
     orig_qty: Decimal
     rem_qty: Decimal
     placed_ms: int
+    eligible_lot_ids: tuple[int, ...] = ()
 
 
 def session_entry_threshold(
@@ -181,6 +182,7 @@ def _effective_use_bulk(plan: Hip3ArbPlan, decision: EntryDecision) -> bool:
 
 
 def _bulk_thin_slippage_bps(plan: Hip3ArbPlan, decision: EntryDecision) -> Decimal:
+    """Cap thin-leg L2 sweep vs xyz touch; xyz leg keeps xyz_ioc_slippage_bps on non-atomic bulk_orders."""
     raw_cap = decision.edge_bps - plan.policy.bulk_min_locked_edge_bps
     return max(Decimal("1.0"), min(plan.limits.thin_ioc_slippage_bps, raw_cap))
 
@@ -586,19 +588,34 @@ def compute_alo_exit_quote(
     return alo_px, lag_bps, breached_safety_cap
 
 
-def _is_order_status_terminal(ost: Any) -> bool:
-    """Return True iff Hyperliquid /info orderStatus confirms the order is no longer open."""
+def _parse_order_status_summary(ost: Any) -> tuple[str, bool, Decimal | None]:
+    """Parse Hyperliquid /info orderStatus into (status_str, is_terminal, exch_filled_qty)."""
     if not isinstance(ost, dict):
-        return False
+        return "invalid", False, None
     top = str(ost.get("status", ""))
     if top == "unknownOid":
-        return True
+        return "unknownOid", True, None
     if top == "order":
         inner = ost.get("order")
         if isinstance(inner, dict):
             inner_st = str(inner.get("status", ""))
-            return bool(inner_st) and inner_st not in ("open", "resting", "triggered")
-    return False
+            is_terminal = bool(inner_st) and inner_st not in ("open", "resting", "triggered")
+            ord_obj = inner.get("order") if isinstance(inner.get("order"), dict) else inner
+            orig_sz: Decimal | None = None
+            rem_sz: Decimal | None = None
+            with suppress(Exception):
+                if ord_obj.get("origSz") is not None:
+                    orig_sz = Decimal(str(ord_obj["origSz"]))
+            with suppress(Exception):
+                if ord_obj.get("sz") is not None:
+                    rem_sz = Decimal(str(ord_obj["sz"]))
+            exch_filled: Decimal | None = None
+            if orig_sz is not None and rem_sz is not None:
+                exch_filled = max(Decimal("0"), orig_sz - rem_sz)
+            elif inner_st == "filled" and orig_sz is not None:
+                exch_filled = orig_sz
+            return inner_st or "order", is_terminal, exch_filled
+    return top or "unknown", False, None
 
 
 def reconcile_positions(
@@ -752,6 +769,10 @@ class Hip3ArbRuntime:
         self.resting_alo: dict[str, RestingAloOrder] = {}
         self._alo_cloid_to_pair: dict[str, str] = {}
         self._alo_oid_to_pair: dict[int, str] = {}
+        self._alo_oid_to_cloid: dict[int, str] = {}
+        self._alo_order_meta: dict[str, tuple[str, tuple[int, ...]]] = {}
+        self._alo_booked_qty_by_cloid: dict[str, Decimal] = {}
+        self._alo_booked_qty_by_oid: dict[int, Decimal] = {}
         self._seen_alo_fill_keys: set[str] = set()
         self._seen_alo_fill_fifo: deque[str] = deque()
         self._pending_alo_fills: dict[str, list[dict[str, Any]]] = {}
@@ -907,7 +928,7 @@ class Hip3ArbRuntime:
                     pos.thin_qty <= 0
                     or pos.xyz_qty <= 0
                     or ex_t >= t_step
-                    or ex_x >= x_step
+                    or (ex_x >= x_step and ex_x * px_chk >= MIN_EXIT_ORDER_USD)
                     or (ex_t >= x_step and ex_t * px_chk >= Decimal("10.1"))
                 ):
                     errs.append(f"ledger OPEN unhedged lot id={pos.id} {pos.pair} ({pos.thin_qty}/{pos.xyz_qty})")
@@ -1986,8 +2007,12 @@ class Hip3ArbRuntime:
         if not self.execute_live:
             rem_t_by_id: dict[int, Decimal] = {lot.id: lot.thin_qty for lot in lots}
             rem_x_by_id: dict[int, Decimal] = {lot.id: lot.xyz_qty for lot in lots}
-            booked_pnl_by_id: dict[int, Decimal] = {lot.id: Decimal("0") for lot in lots}
-            booked_fee_by_id: dict[int, Decimal] = {lot.id: Decimal("0") for lot in lots}
+            booked_pnl_by_id: dict[int, Decimal] = {
+                lot.id: (lot.realized_pnl_usd or Decimal("0")) for lot in lots
+            }
+            booked_fee_by_id: dict[int, Decimal] = {
+                lot.id: (lot.est_fee_usd or Decimal("0")) for lot in lots
+            }
             booked_pnl = Decimal("0")
             sig_tq = self.quotes.get(pair_meta.thin_coin)
             if sig_tq is None:
@@ -2047,6 +2072,7 @@ class Hip3ArbRuntime:
                     net_p = pnl_p - fee_p
                     booked_pnl_by_id[lot.id] += net_p
                     booked_fee_by_id[lot.id] += fee_p
+                    self.ledger.add_position_realized(lot.id, delta_pnl_usd=net_p, delta_fee_usd=fee_p)
                     booked_pnl += net_p
                     fill_ts = int(time.time() * 1000)
                     self.ledger.record_daily_trade(
@@ -2213,8 +2239,12 @@ class Hip3ArbRuntime:
         rem_x_by_id: dict[int, Decimal] = {lot.id: lot.xyz_qty for lot in lots}
         pnl_rem_t: dict[int, Decimal] = {lot.id: lot.thin_qty for lot in lots}
         pnl_rem_x: dict[int, Decimal] = {lot.id: lot.xyz_qty for lot in lots}
-        booked_pnl_by_id: dict[int, Decimal] = {lot.id: Decimal("0") for lot in lots}
-        booked_fee_by_id: dict[int, Decimal] = {lot.id: Decimal("0") for lot in lots}
+        booked_pnl_by_id: dict[int, Decimal] = {
+            lot.id: (lot.realized_pnl_usd or Decimal("0")) for lot in lots
+        }
+        booked_fee_by_id: dict[int, Decimal] = {
+            lot.id: (lot.est_fee_usd or Decimal("0")) for lot in lots
+        }
         booked_pnl = Decimal("0")
         booked_fee = Decimal("0")
 
@@ -2277,6 +2307,7 @@ class Hip3ArbRuntime:
                     net_p, fee_p = _compute_lot_realized(lot, t_px_leg, x_px_leg, take_t, take_x)
                     booked_pnl_by_id[lot.id] += net_p
                     booked_fee_by_id[lot.id] += fee_p
+                    self.ledger.add_position_realized(lot.id, delta_pnl_usd=net_p, delta_fee_usd=fee_p)
                     step_pnl += net_p
                     step_fee += fee_p
                     pnl_rem_t[lot.id] = max(Decimal("0"), pnl_rem_t[lot.id] - take_t)
@@ -2318,13 +2349,51 @@ class Hip3ArbRuntime:
         _reduce_lots_fifo(thin_fill.filled_sz, Decimal("0"))
         _book_exit_fill(thin_fill.filled_sz, thin_fill.avg_px, Decimal("0"), Decimal("0"))
 
+        if self.ledger.reconciliation_lock() is not None:
+            lock_ts = int(time.time() * 1000)
+            lock_day = utc_day_from_ms(lock_ts)
+            if booked_pnl != 0:
+                self.ledger.record_pnl_event(lock_day, booked_pnl, ts_ms=lock_ts)
+            self._log(
+                f"[HALT_LOCKED_SKIP_XYZ] {pair_meta.pair} thin_fill={thin_fill.filled_sz} persisted; "
+                "skipping xyz hedge while reconciliation_lock active"
+            )
+            return
+
         # Size xyz close from remaining open exposure so asymmetric szDecimals never strands a remainder
         rem_thin_after = max(Decimal("0"), orig_thin - thin_fill.filled_sz)
         raw_xyz_close = orig_xyz if rem_thin_after == 0 else max(Decimal("0"), orig_xyz - rem_thin_after)
         hedge_close_qty = min(orig_xyz, (raw_xyz_close // xyz_step) * xyz_step)
 
+        defer_sub_min_ntl = False
+        if hedge_close_qty > 0 and mode_tag == "ALO" and rem_thin_after > 0:
+            same_dir_open = [
+                p
+                for p in self.ledger.open_positions()
+                if p.pair == pair_meta.pair and p.direction == pos.direction
+            ]
+            all_pair_open_xyz = sum((p.xyz_qty for p in same_dir_open), Decimal("0"))
+            all_pair_rem_thin = sum((p.thin_qty for p in same_dir_open), Decimal("0"))
+            if all_pair_rem_thin > 0 and hedge_close_qty < all_pair_open_xyz:
+                xq_chk = self._current_quote_fresh(pair_meta.xyz_coin)
+                x_chk_px = xq_chk.ask_px if xyz_exit_buy else xq_chk.bid_px
+                hedge_ntl = hedge_close_qty * x_chk_px
+                carried_pair_usd = max(Decimal("0"), all_pair_open_xyz - all_pair_rem_thin) * x_chk_px
+                global_carried_usd = self._global_carried_unhedged_usd(exclude_pair=pair_meta.pair)
+                if hedge_ntl < MIN_EXIT_ORDER_USD and (
+                    carried_pair_usd + global_carried_usd
+                ) <= self.plan.limits.max_unhedged_usd:
+                    defer_sub_min_ntl = True
+                    self._log(
+                        f"[LIVE ALO_HEDGE_DEFER] {pair_meta.pair} thin_fill={thin_fill.filled_sz} "
+                        f"deferred_xyz={hedge_close_qty} (${hedge_ntl:.2f} < ${MIN_EXIT_ORDER_USD})"
+                    )
+
         try:
-            if hedge_close_qty > 0:
+            if defer_sub_min_ntl:
+                xyz_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "deferred", "sub_min_ntl_partial")
+                total_ack = thin_ack_ms
+            elif hedge_close_qty > 0:
                 xq_now = self._current_quote_fresh(pair_meta.xyz_coin)
                 xyz_wire = build_single_leg_wire(
                     asset=pair_meta.xyz_asset,
@@ -2390,48 +2459,51 @@ class Hip3ArbRuntime:
             )
             return
 
-        try:
-            t_qty, t_px, x_qty, x_px = await self._recover_mismatch(
-                pair_meta=pair_meta,
-                direction=pos.direction,
-                is_exit=True,
-                thin_fill=thin_fill,
-                xyz_fill=xyz_fill,
-                utc_day=utc_day,
-                orig_thin_qty=orig_thin,
-                orig_xyz_qty=orig_xyz,
-                pos_id=pos.id,
-                on_exit_fill=_book_exit_fill,
-                reduce_fn=_reduce_lots_fifo,
-            )
-        except Exception as exc:
-            err_ts = int(time.time() * 1000)
-            err_day = utc_day_from_ms(err_ts)
-            if booked_pnl != 0:
-                self.ledger.record_pnl_event(err_day, booked_pnl, ts_ms=err_ts)
-            reason = f"exit_recovery_error:{pair_meta.pair}:{type(exc).__name__}"
-            self.ledger.record_execution(
-                ts_ms=err_ts,
-                pair=pair_meta.pair,
-                action="EXIT_RECOVERY_ERR",
-                direction=pos.direction,
-                target_qty=target_qty,
-                thin_filled_qty=Decimal("0"),
-                thin_avg_px=Decimal("0"),
-                xyz_filled_qty=Decimal("0"),
-                xyz_avg_px=Decimal("0"),
-                ack_ms=0.0,
-                thin_oid=None,
-                xyz_oid=None,
-                raw_statuses=(f"{type(exc).__name__}:{exc}",),
-                outcome=f"error:{type(exc).__name__}",
-            )
-            self.ledger.set_halted(err_day, reason)
-            self.ledger.set_reconciliation_lock(reason)
-            self._log(
-                f"[HALT] exit recovery error on {pair_meta.pair}: {type(exc).__name__}: {exc}"
-            )
-            return
+        if defer_sub_min_ntl:
+            t_qty, t_px, x_qty, x_px = thin_fill.filled_sz, thin_fill.avg_px, Decimal("0"), Decimal("0")
+        else:
+            try:
+                t_qty, t_px, x_qty, x_px = await self._recover_mismatch(
+                    pair_meta=pair_meta,
+                    direction=pos.direction,
+                    is_exit=True,
+                    thin_fill=thin_fill,
+                    xyz_fill=xyz_fill,
+                    utc_day=utc_day,
+                    orig_thin_qty=orig_thin,
+                    orig_xyz_qty=orig_xyz,
+                    pos_id=pos.id,
+                    on_exit_fill=_book_exit_fill,
+                    reduce_fn=_reduce_lots_fifo,
+                )
+            except Exception as exc:
+                err_ts = int(time.time() * 1000)
+                err_day = utc_day_from_ms(err_ts)
+                if booked_pnl != 0:
+                    self.ledger.record_pnl_event(err_day, booked_pnl, ts_ms=err_ts)
+                reason = f"exit_recovery_error:{pair_meta.pair}:{type(exc).__name__}"
+                self.ledger.record_execution(
+                    ts_ms=err_ts,
+                    pair=pair_meta.pair,
+                    action="EXIT_RECOVERY_ERR",
+                    direction=pos.direction,
+                    target_qty=target_qty,
+                    thin_filled_qty=Decimal("0"),
+                    thin_avg_px=Decimal("0"),
+                    xyz_filled_qty=Decimal("0"),
+                    xyz_avg_px=Decimal("0"),
+                    ack_ms=0.0,
+                    thin_oid=None,
+                    xyz_oid=None,
+                    raw_statuses=(f"{type(exc).__name__}:{exc}",),
+                    outcome=f"error:{type(exc).__name__}",
+                )
+                self.ledger.set_halted(err_day, reason)
+                self.ledger.set_reconciliation_lock(reason)
+                self._log(
+                    f"[HALT] exit recovery error on {pair_meta.pair}: {type(exc).__name__}: {exc}"
+                )
+                return
 
         closed_ms_now = int(time.time() * 1000)
         exit_day = utc_day_from_ms(closed_ms_now)
@@ -2537,6 +2609,32 @@ class Hip3ArbRuntime:
                 f"rem=({rem_thin_final},{rem_xyz_final}) ack={total_ack}ms"
             )
 
+    def _global_carried_unhedged_usd(self, *, exclude_pair: str | None = None) -> Decimal:
+        tot = Decimal("0")
+        for p in self.ledger.open_positions():
+            if exclude_pair is not None and p.pair == exclude_pair:
+                continue
+            pm = self.pairs_by_name.get(p.pair)
+            if pm is None:
+                continue
+            t_step = Decimal(10) ** (-pm.thin_sz_dec)
+            x_step = Decimal(10) ** (-pm.xyz_sz_dec)
+            diff = p.xyz_qty - p.thin_qty
+            if (diff > 0 and diff >= x_step) or (diff < 0 and -diff >= t_step):
+                q_ref = self.quotes.get(pm.xyz_coin)
+                px = (
+                    q_ref.mid_px
+                    if (q_ref is not None and q_ref.mid_px > 0)
+                    else max(p.thin_entry_px, p.xyz_entry_px)
+                )
+                tot += abs(diff) * px
+        return tot
+
+    def _booked_alo_qty(self, ro: RestingAloOrder) -> Decimal:
+        by_c = self._alo_booked_qty_by_cloid.get(ro.cloid.lower(), Decimal("0"))
+        by_o = self._alo_booked_qty_by_oid.get(ro.oid, Decimal("0")) if ro.oid is not None else Decimal("0")
+        return max(by_c, by_o)
+
     def _mark_alo_fill_seen(self, key: str) -> bool:
         if key in self._seen_alo_fill_keys:
             return False
@@ -2557,10 +2655,13 @@ class Hip3ArbRuntime:
         pair: str | None = None
         if oid is not None and oid in self._alo_oid_to_pair:
             pair = self._alo_oid_to_pair[oid]
+            if cloid_low is not None:
+                self._alo_oid_to_cloid[oid] = cloid_low
         elif cloid_low is not None and cloid_low in self._alo_cloid_to_pair:
             pair = self._alo_cloid_to_pair[cloid_low]
             if oid is not None:
                 self._alo_oid_to_pair[oid] = pair
+                self._alo_oid_to_cloid[oid] = cloid_low
         if pair is None:
             return None
 
@@ -2589,12 +2690,37 @@ class Hip3ArbRuntime:
         self.in_flight_tasks.add(task)
         task.add_done_callback(self._on_pair_task_done)
 
-    def _schedule_alo_reconcile_cleanup(self, pair_meta: PairMeta, *, reason: str) -> None:
+    def _schedule_alo_reconcile_cleanup(
+        self,
+        pair_meta: PairMeta,
+        *,
+        reason: str,
+        target_oid: int | None = None,
+        target_cloid: str | None = None,
+    ) -> None:
         async def _worker() -> None:
             async with self.pair_locks[pair_meta.pair]:
+                await self._drain_alo_fills_locked(pair_meta)
                 ro = self.resting_alo.get(pair_meta.pair)
                 if ro is None:
-                    await self._drain_alo_fills_locked(pair_meta)
+                    if reason == "ws_order_update:filled":
+                        since_ms = (
+                            max(0, self._last_alo_rest_sync_ms - 15_000)
+                            if self._last_alo_rest_sync_ms > 0
+                            else max(0, int(time.time() * 1000) - 60_000)
+                        )
+                        await self._sync_alo_fills_from_rest_locked(pair_meta, since_ms=since_ms)
+                    return
+                if (target_oid is not None and ro.oid != target_oid) or (
+                    target_cloid is not None and ro.cloid.lower() != target_cloid.lower()
+                ):
+                    if reason == "ws_order_update:filled":
+                        since_ms = (
+                            max(0, self._last_alo_rest_sync_ms - 15_000)
+                            if self._last_alo_rest_sync_ms > 0
+                            else max(0, int(time.time() * 1000) - 60_000)
+                        )
+                        await self._sync_alo_fills_from_rest_locked(pair_meta, since_ms=since_ms)
                     return
                 await self._cancel_resting_alo_locked(pair_meta, reason=reason)
 
@@ -2618,7 +2744,7 @@ class Hip3ArbRuntime:
 
         return sorted(lots, key=lambda lot: (0 if _is_dust(lot) else 1, lot.opened_ms, lot.id))
 
-    async def _drain_alo_fills_locked(self, pair_meta: PairMeta) -> bool:
+    async def _drain_alo_fills_locked(self, pair_meta: PairMeta, *, allow_post_halt_cancel: bool = True) -> bool:
         """Hedge and settle all queued Maker Alo fills for pair_meta. Caller must hold pair_locks[pair]."""
         pair = pair_meta.pair
         queued = self._pending_alo_fills.pop(pair, None)
@@ -2626,21 +2752,25 @@ class Hip3ArbRuntime:
             return False
 
         queued.sort(key=lambda f: int(f.get("time", 0)))
-        grouped: list[tuple[int | None, list[dict[str, Any]]]] = []
+        grouped: list[tuple[int | None, str | None, list[dict[str, Any]]]] = []
         for f in queued:
             raw_oid = f.get("oid")
             oid = int(raw_oid) if isinstance(raw_oid, int) and not isinstance(raw_oid, bool) else None
-            if grouped and grouped[-1][0] == oid:
-                grouped[-1][1].append(f)
+            raw_cloid = f.get("cloid")
+            cloid_low = raw_cloid.lower() if isinstance(raw_cloid, str) else (
+                self._alo_oid_to_cloid.get(oid) if oid is not None else None
+            )
+            if grouped and grouped[-1][0] == oid and grouped[-1][1] == cloid_low:
+                grouped[-1][2].append(f)
             else:
-                grouped.append((oid, [f]))
+                grouped.append((oid, cloid_low, [f]))
 
         thin_step = Decimal(10) ** (-pair_meta.thin_sz_dec)
         settled_any = False
         self._exec_in_flight += 1
         self._exec_epoch += 1
         try:
-            for oid, flist in grouped:
+            for oid, cloid_low, flist in grouped:
                 tot_sz = Decimal("0")
                 tot_ntl = Decimal("0")
                 for f in flist:
@@ -2653,8 +2783,30 @@ class Hip3ArbRuntime:
                     continue
                 avg_px = tot_ntl / tot_sz
 
+                if cloid_low is not None:
+                    self._alo_booked_qty_by_cloid[cloid_low] = (
+                        self._alo_booked_qty_by_cloid.get(cloid_low, Decimal("0")) + tot_sz
+                    )
+                if oid is not None:
+                    self._alo_booked_qty_by_oid[oid] = (
+                        self._alo_booked_qty_by_oid.get(oid, Decimal("0")) + tot_sz
+                    )
+
                 ro = self.resting_alo.get(pair)
-                if ro is not None and (ro.oid is None or oid is None or ro.oid == oid):
+                ro_matches = ro is not None and (
+                    (ro.oid is not None and oid is not None and ro.oid == oid)
+                    or (cloid_low is not None and cloid_low == ro.cloid.lower())
+                    or (ro.oid is None and cloid_low is None)
+                )
+                ord_meta = self._alo_order_meta.get(cloid_low) if cloid_low is not None else None
+                ord_dir: str | None = ord_meta[0] if ord_meta is not None else (ro.direction if ro_matches and ro is not None else None)
+                elig_ids: tuple[int, ...] = (
+                    ord_meta[1]
+                    if ord_meta is not None
+                    else (ro.eligible_lot_ids if ro_matches and ro is not None else ())
+                )
+
+                if ro_matches and ro is not None:
                     ro.rem_qty = max(Decimal("0"), ro.rem_qty - tot_sz)
                     if ro.rem_qty < thin_step:
                         self.resting_alo.pop(pair, None)
@@ -2662,12 +2814,27 @@ class Hip3ArbRuntime:
                 open_lots = [
                     p
                     for p in self.ledger.open_positions()
-                    if p.pair == pair and p.thin_qty > 0 and p.xyz_qty > 0
+                    if p.pair == pair
+                    and p.thin_qty > 0
+                    and p.xyz_qty > 0
+                    and (ord_dir is None or p.direction == ord_dir)
                 ]
                 if not open_lots:
                     self._log(f"[ALO_FILL_WARN] {pair} oid={oid} sz={tot_sz} arrived with 0 open SQLite lots")
                     continue
-                ordered_lots = self._sort_exit_lots(pair_meta, open_lots)
+                if elig_ids:
+                    elig_set = set(elig_ids)
+                    elig_lots = [p for p in open_lots if p.id in elig_set]
+                    other_lots = [p for p in open_lots if p.id not in elig_set]
+                    elig_thin_tot = sum((p.thin_qty for p in elig_lots), Decimal("0"))
+                    if elig_lots and elig_thin_tot >= tot_sz:
+                        ordered_lots = self._sort_exit_lots(pair_meta, elig_lots)
+                    else:
+                        ordered_lots = self._sort_exit_lots(pair_meta, elig_lots) + self._sort_exit_lots(
+                            pair_meta, other_lots
+                        )
+                else:
+                    ordered_lots = self._sort_exit_lots(pair_meta, open_lots)
                 now_ms = int(time.time() * 1000)
                 utc_day = utc_day_from_ms(now_ms)
                 xq = self.quotes.get(pair_meta.xyz_coin)
@@ -2697,7 +2864,11 @@ class Hip3ArbRuntime:
 
                 # If partial fill triggered halt/lock while remainder still rests, cancel it immediately
                 ds_now = self.ledger.get_or_init_daily(utc_day_from_ms(int(time.time() * 1000)))
-                if (ds_now.halted or self.ledger.reconciliation_lock() is not None) and pair in self.resting_alo:
+                if (
+                    allow_post_halt_cancel
+                    and (ds_now.halted or self.ledger.reconciliation_lock() is not None)
+                    and pair in self.resting_alo
+                ):
                     await self._cancel_resting_alo_locked(pair_meta, reason="post_alo_fill_halt")
         finally:
             self._exec_in_flight -= 1
@@ -2709,6 +2880,7 @@ class Hip3ArbRuntime:
         pair_meta: PairMeta,
         *,
         since_ms: int,
+        allow_post_halt_cancel: bool = True,
     ) -> bool:
         """Fetch REST userFillsByTime off-thread, ingest unseen Alo fills for pair_meta, and hedge them."""
         if not self.account_address:
@@ -2722,7 +2894,7 @@ class Hip3ArbRuntime:
             for f in fills:
                 if isinstance(f, dict):
                     self._ingest_alo_fill(f)
-        await self._drain_alo_fills_locked(pair_meta)
+        await self._drain_alo_fills_locked(pair_meta, allow_post_halt_cancel=allow_post_halt_cancel)
         return True
 
     async def _sync_all_alo_fills_from_rest(self, *, since_ms: int) -> bool:
@@ -2750,12 +2922,14 @@ class Hip3ArbRuntime:
     async def _cancel_resting_alo_locked(self, pair_meta: PairMeta, *, reason: str) -> bool:
         """Cancel resting Alo order and verify terminal state + pre-cancel fills before returning True."""
         pair = pair_meta.pair
-        await self._drain_alo_fills_locked(pair_meta)
+        await self._drain_alo_fills_locked(pair_meta, allow_post_halt_cancel=False)
         ro = self.resting_alo.get(pair)
         if ro is None:
             return True
         assert self.exec_client is not None
 
+        thin_step = Decimal(10) ** (-pair_meta.thin_sz_dec)
+        since_ms = max(0, ro.placed_ms - 15_000)
         self._exec_in_flight += 1
         self._exec_epoch += 1
         try:
@@ -2776,50 +2950,83 @@ class Hip3ArbRuntime:
                 cancel_err = f"{type(exc).__name__}:{exc}"
 
             sync_ok = await self._sync_alo_fills_from_rest_locked(
-                pair_meta,
-                since_ms=max(0, ro.placed_ms - 2000),
+                pair_meta, since_ms=since_ms, allow_post_halt_cancel=False
             )
             if pair not in self.resting_alo:
                 return True
 
-            if cancel_ok:
-                if not sync_ok:
-                    now_ms = int(time.time() * 1000)
-                    utc_day = utc_day_from_ms(now_ms)
-                    halt_msg = f"alo_cancel_fill_sync_failed:{pair}"
-                    self.ledger.set_halted(utc_day, halt_msg)
-                    self.ledger.set_reconciliation_lock(halt_msg)
-                    self._log(f"[HALT] {halt_msg}")
-                    return False
-                self.resting_alo.pop(pair, None)
-                self.last_alo_action_ms[pair] = int(time.time() * 1000)
-                self._log(f"[LIVE ALO_CANCEL] {pair} oid={ro.oid} reason={reason}")
-                return True
-
             terminal = False
+            exch_filled: Decimal | None = None
+            status_err: str | None = None
             try:
                 query_id: int | str = ro.oid if ro.oid is not None else ro.cloid
                 ost = await asyncio.to_thread(self.info.order_status, self.account_address, query_id)
-                terminal = _is_order_status_terminal(ost)
+                top_st, terminal, exch_filled = _parse_order_status_summary(ost)
+                if top_st == "unknownOid" and not cancel_ok:
+                    # Double-check L1 openOrders so indexer lag on a fresh order cannot look terminal
+                    live_oo = await asyncio.to_thread(self.info.open_orders, self.account_address, "para")
+                    if isinstance(live_oo, list):
+                        still_open = any(
+                            (ro.oid is not None and o.get("oid") == ro.oid)
+                            or (isinstance(o.get("cloid"), str) and o["cloid"].lower() == ro.cloid.lower())
+                            for o in live_oo
+                            if isinstance(o, dict)
+                        )
+                        if still_open:
+                            terminal = False
             except Exception as exc:
-                cancel_err = f"{cancel_err}|order_status:{type(exc).__name__}:{exc}"
+                status_err = f"order_status:{type(exc).__name__}:{exc}"
+                cancel_err = f"{cancel_err}|{status_err}"
 
-            if terminal:
-                sync_ok2 = await self._sync_alo_fills_from_rest_locked(
-                    pair_meta,
-                    since_ms=max(0, ro.placed_ms - 2000),
-                )
-                if not sync_ok2:
+            if cancel_ok or terminal:
+                if cancel_ok and status_err is not None:
                     now_ms = int(time.time() * 1000)
                     utc_day = utc_day_from_ms(now_ms)
-                    halt_msg = f"alo_terminal_fill_sync_failed:{pair}"
+                    halt_msg = f"alo_cancel_status_check_failed:{pair}:{status_err}"
                     self.ledger.set_halted(utc_day, halt_msg)
                     self.ledger.set_reconciliation_lock(halt_msg)
                     self._log(f"[HALT] {halt_msg}")
                     return False
+
+                if not sync_ok:
+                    sync_ok = await self._sync_alo_fills_from_rest_locked(
+                pair_meta, since_ms=since_ms, allow_post_halt_cancel=False
+            )
+                if not sync_ok:
+                    now_ms = int(time.time() * 1000)
+                    utc_day = utc_day_from_ms(now_ms)
+                    halt_msg = (
+                        f"alo_cancel_fill_sync_failed:{pair}"
+                        if cancel_ok
+                        else f"alo_terminal_fill_sync_failed:{pair}"
+                    )
+                    self.ledger.set_halted(utc_day, halt_msg)
+                    self.ledger.set_reconciliation_lock(halt_msg)
+                    self._log(f"[HALT] {halt_msg}")
+                    return False
+
+                booked = self._booked_alo_qty(ro)
+                if exch_filled is not None and (exch_filled - booked) >= thin_step:
+                    await asyncio.sleep(0.25)
+                    sync_ok2 = await self._sync_alo_fills_from_rest_locked(
+                        pair_meta, since_ms=since_ms, allow_post_halt_cancel=False
+                    )
+                    booked = self._booked_alo_qty(ro)
+                    if (not sync_ok2) or (exch_filled - booked) >= thin_step:
+                        now_ms = int(time.time() * 1000)
+                        utc_day = utc_day_from_ms(now_ms)
+                        halt_msg = f"alo_terminal_fills_missing:{pair}:{booked}/{exch_filled}"
+                        self.ledger.set_halted(utc_day, halt_msg)
+                        self.ledger.set_reconciliation_lock(halt_msg)
+                        self._log(f"[HALT] {halt_msg}")
+                        return False
+
                 self.resting_alo.pop(pair, None)
                 self.last_alo_action_ms[pair] = int(time.time() * 1000)
-                self._log(f"[LIVE ALO_TERMINAL] {pair} oid={ro.oid} reason={reason} cancel_err={cancel_err}")
+                if cancel_ok:
+                    self._log(f"[LIVE ALO_CANCEL] {pair} oid={ro.oid} reason={reason}")
+                else:
+                    self._log(f"[LIVE ALO_TERMINAL] {pair} oid={ro.oid} reason={reason} cancel_err={cancel_err}")
                 return True
 
             now_ms = int(time.time() * 1000)
@@ -2833,14 +3040,18 @@ class Hip3ArbRuntime:
             self._exec_in_flight -= 1
             self._exec_epoch += 1
 
-    async def _cancel_all_resting_alo(self, *, reason: str) -> None:
+    async def _cancel_all_resting_alo(self, *, reason: str) -> bool:
+        all_ok = True
         for pair in list(self.resting_alo.keys()):
             pm = self.pairs_by_name.get(pair)
             if pm is None:
                 continue
             async with self.pair_locks[pair]:
                 if pair in self.resting_alo:
-                    await self._cancel_resting_alo_locked(pm, reason=reason)
+                    ok = await self._cancel_resting_alo_locked(pm, reason=reason)
+                    if not ok:
+                        all_ok = False
+        return all_ok
 
     async def _manage_resting_alo_locked(
         self,
@@ -2854,221 +3065,262 @@ class Hip3ArbRuntime:
         """Maintain at most one passive reduceOnly Alo exit order per pair while Taker exit is not firing."""
         pair = pair_meta.pair
         stale_ms = int(self.plan.runtime.quote_stale_secs * Decimal("1000"))
-        quotes_stale = (now_ms - tq.local_ms) > stale_ms or (now_ms - xq.local_ms) > stale_ms
-        if quotes_stale or not pair_pos:
-            if pair in self.resting_alo:
-                await self._cancel_resting_alo_locked(pair_meta, reason="stale_or_flat")
-            return
-
-        direction = pair_pos[0].direction
-        adverse_exit = False
-        if xyz_prev_1s is not None and xyz_prev_1s > 0:
-            xyz_mid = xq.mid_px
-            adv_exit_bps = (
-                ((xyz_mid - xyz_prev_1s) / xyz_prev_1s * Decimal("10000"))
-                if direction == "buy_thin"
-                else ((xyz_prev_1s - xyz_mid) / xyz_prev_1s * Decimal("10000"))
-            )
-            adverse_exit = adv_exit_bps >= self.plan.policy.adverse_xyz_1s_block_bps
-        if adverse_exit:
-            if pair in self.resting_alo:
-                await self._cancel_resting_alo_locked(pair_meta, reason="adverse_xyz_momentum")
-            return
-
-        thin_ref = tq.ask_px if direction == "sell_thin" else tq.bid_px
-        xyz_ref = xq.ask_px if direction == "buy_thin" else xq.bid_px
-
-        def _is_normal(lot: PositionRecord) -> bool:
-            if thin_ref <= 0 or xyz_ref <= 0:
-                return True
-            return min(lot.thin_qty * thin_ref, lot.xyz_qty * xyz_ref) >= MIN_EXIT_ORDER_USD
-
-        def _is_mature(lot: PositionRecord) -> bool:
-            return (Decimal(now_ms - lot.opened_ms) / Decimal("1000")) >= Decimal(self.plan.policy.min_hold_secs)
-
-        same_dir = [p for p in pair_pos if p.direction == direction and p.thin_qty > 0 and p.xyz_qty > 0]
-        normal_lots = [p for p in same_dir if _is_normal(p)]
-        dust_lots = [p for p in same_dir if not _is_normal(p)]
-        mature_normals = [p for p in normal_lots if _is_mature(p)]
-        mature_dust = [p for p in dust_lots if _is_mature(p)]
-
-        if mature_normals:
-            eligible_lots = self._sort_exit_lots(pair_meta, mature_normals + mature_dust)
-        elif not normal_lots and len(mature_dust) == len(same_dir) and mature_dust:
-            eligible_lots = self._sort_exit_lots(pair_meta, mature_dust)
-        else:
-            eligible_lots = []
-
-        if not eligible_lots:
-            if pair in self.resting_alo:
-                await self._cancel_resting_alo_locked(pair_meta, reason="no_eligible_lots")
-            return
-
-        total_pair_thin = sum((p.thin_qty for p in same_dir), Decimal("0"))
-        orig_thin = sum((p.thin_qty for p in eligible_lots), Decimal("0"))
-        orig_xyz = sum((p.xyz_qty for p in eligible_lots), Decimal("0"))
         thin_step = Decimal(10) ** (-pair_meta.thin_sz_dec)
-        target_qty = (orig_thin // thin_step) * thin_step
-        carried_excess_xyz = max(Decimal("0"), orig_xyz - orig_thin)
-        if thin_ref > 0:
-            avail_usd = self.plan.limits.max_unhedged_usd - carried_excess_xyz * thin_ref
-            if avail_usd <= 0:
-                target_qty = Decimal("0")
-            else:
-                max_slice_thin = ((avail_usd / thin_ref) // thin_step) * thin_step
-                target_qty = min(target_qty, max_slice_thin)
-        if target_qty < thin_step:
-            if pair in self.resting_alo:
-                await self._cancel_resting_alo_locked(pair_meta, reason="qty_below_step")
-            return
-
-        oldest_opened = min(p.opened_ms for p in eligible_lots)
-        ro = self.resting_alo.get(pair)
-        quote_res = compute_alo_exit_quote(
-            direction=direction,
-            thin_quote=tq,
-            xyz_quote=xq,
-            thin_sz_dec=pair_meta.thin_sz_dec,
-            oldest_opened_ms=oldest_opened,
-            now_ms=now_ms,
-            plan=self.plan,
-            current_resting=ro,
-        )
-        if quote_res is None:
-            if ro is not None:
-                await self._cancel_resting_alo_locked(pair_meta, reason="invalid_alo_quote")
-            return
-
-        alo_px, lag_bps, breached_safety_cap = quote_res
         max_lag = self.plan.policy.alo_max_touch_lag_bps
         min_reprice_ms = self.plan.policy.alo_min_reprice_ms
+        bypass_min_reprice = False
 
-        if ro is not None:
-            if lag_bps > max_lag * Decimal("2") or ro.rem_qty > total_pair_thin + thin_step or ro.direction != direction:
-                await self._cancel_resting_alo_locked(pair_meta, reason="drift_or_qty_change")
+        for _alo_pass in range(2):
+            if _alo_pass > 0:
+                now_ms = int(time.time() * 1000)
+                ds_after = self.ledger.get_or_init_daily(utc_day_from_ms(now_ms))
+                if ds_after.halted or self.ledger.reconciliation_lock() is not None:
+                    return
+                tq_fresh = self.quotes.get(pair_meta.thin_coin)
+                xq_fresh = self.quotes.get(pair_meta.xyz_coin)
+                if tq_fresh is None or xq_fresh is None:
+                    return
+                tq, xq = tq_fresh, xq_fresh
+                xyz_prev_1s = _select_xyz_mid_1s(self.xyz_mid_hist.get(pair_meta.xyz_coin), now_ms)
+                pair_pos = [
+                    p
+                    for p in self.ledger.open_positions()
+                    if p.pair == pair and p.thin_qty > 0 and p.xyz_qty > 0
+                ]
+
+            quotes_stale = (now_ms - tq.local_ms) > stale_ms or (now_ms - xq.local_ms) > stale_ms
+            if quotes_stale or not pair_pos:
+                if pair in self.resting_alo:
+                    await self._cancel_resting_alo_locked(pair_meta, reason="stale_or_flat")
                 return
-            shift_bps = abs(alo_px - ro.px) / ro.px * Decimal("10000") if ro.px > 0 else Decimal("0")
-            needs_reprice = breached_safety_cap or (
-                shift_bps >= self.plan.policy.alo_reprice_threshold_bps
-                and (now_ms - ro.placed_ms) >= min_reprice_ms
-            )
-            if not needs_reprice:
+
+            direction = pair_pos[0].direction
+            adverse_exit = False
+            if xyz_prev_1s is not None and xyz_prev_1s > 0:
+                xyz_mid = xq.mid_px
+                adv_exit_bps = (
+                    ((xyz_mid - xyz_prev_1s) / xyz_prev_1s * Decimal("10000"))
+                    if direction == "buy_thin"
+                    else ((xyz_prev_1s - xyz_mid) / xyz_prev_1s * Decimal("10000"))
+                )
+                adverse_exit = adv_exit_bps >= self.plan.policy.adverse_xyz_1s_block_bps
+            if adverse_exit:
+                if pair in self.resting_alo:
+                    await self._cancel_resting_alo_locked(pair_meta, reason="adverse_xyz_momentum")
                 return
-            ok = await self._cancel_resting_alo_locked(
-                pair_meta,
-                reason="safety_pullback" if breached_safety_cap else "reprice",
-            )
-            if not ok:
+
+            thin_ref = tq.ask_px if direction == "sell_thin" else tq.bid_px
+            xyz_ref = xq.ask_px if direction == "buy_thin" else xq.bid_px
+
+            def _is_normal(lot: PositionRecord) -> bool:
+                if thin_ref <= 0 or xyz_ref <= 0:
+                    return True
+                return min(lot.thin_qty * thin_ref, lot.xyz_qty * xyz_ref) >= MIN_EXIT_ORDER_USD
+
+            def _is_mature(lot: PositionRecord) -> bool:
+                return (Decimal(now_ms - lot.opened_ms) / Decimal("1000")) >= Decimal(self.plan.policy.min_hold_secs)
+
+            same_dir = [p for p in pair_pos if p.direction == direction and p.thin_qty > 0 and p.xyz_qty > 0]
+            normal_lots = [p for p in same_dir if _is_normal(p)]
+            dust_lots = [p for p in same_dir if not _is_normal(p)]
+            mature_normals = [p for p in normal_lots if _is_mature(p)]
+            mature_dust = [p for p in dust_lots if _is_mature(p)]
+
+            if mature_normals:
+                eligible_lots = self._sort_exit_lots(pair_meta, mature_normals + mature_dust)
+            elif not normal_lots and len(mature_dust) == len(same_dir) and mature_dust:
+                eligible_lots = self._sort_exit_lots(pair_meta, mature_dust)
+            else:
+                eligible_lots = []
+
+            if not eligible_lots:
+                if pair in self.resting_alo:
+                    await self._cancel_resting_alo_locked(pair_meta, reason="no_eligible_lots")
                 return
-            # Re-verify open lots and halt status after cancel + fill sync before placing replacement
-            now_after = int(time.time() * 1000)
-            ds_after = self.ledger.get_or_init_daily(utc_day_from_ms(now_after))
-            if ds_after.halted or self.ledger.reconciliation_lock() is not None:
-                return
-            fresh_pos = [p for p in self.ledger.open_positions() if p.pair == pair and p.thin_qty > 0 and p.xyz_qty > 0]
-            if not fresh_pos or lag_bps > max_lag:
-                return
-            rem_thin_fresh = sum((p.thin_qty for p in fresh_pos if p.direction == direction), Decimal("0"))
-            target_qty = min(target_qty, (rem_thin_fresh // thin_step) * thin_step)
+
+            total_pair_thin = sum((p.thin_qty for p in same_dir), Decimal("0"))
+            orig_thin = sum((p.thin_qty for p in eligible_lots), Decimal("0"))
+            orig_xyz = sum((p.xyz_qty for p in eligible_lots), Decimal("0"))
+            target_qty = (orig_thin // thin_step) * thin_step
+            carried_excess_xyz = max(Decimal("0"), orig_xyz - orig_thin)
+            if thin_ref > 0:
+                other_carried_usd = self._global_carried_unhedged_usd(exclude_pair=pair)
+                avail_usd = (
+                    self.plan.limits.max_unhedged_usd
+                    - carried_excess_xyz * thin_ref
+                    - other_carried_usd
+                )
+                if avail_usd <= 0:
+                    target_qty = Decimal("0")
+                else:
+                    max_slice_thin = ((avail_usd / thin_ref) // thin_step) * thin_step
+                    target_qty = min(target_qty, max_slice_thin)
             if target_qty < thin_step:
-                return
-            now_ms = now_after
-
-        if lag_bps > max_lag:
-            return
-        last_alo = self.last_alo_action_ms.get(pair)
-        if not breached_safety_cap and last_alo is not None and (now_ms - last_alo) < min_reprice_ms:
-            return
-
-        assert self.exec_client is not None
-        thin_exit_buy = direction == "sell_thin"
-        cloid = make_alo_cloid()
-        px_str = format_hl_px(alo_px, pair_meta.thin_sz_dec, round_up=not thin_exit_buy)
-        sz_str = format_hl_sz(target_qty, pair_meta.thin_sz_dec)
-        wire = build_order_wire(
-            pair_meta.thin_asset,
-            thin_exit_buy,
-            px_str,
-            sz_str,
-            True,
-            "Alo",
-            cloid=cloid,
-        )
-        self._alo_cloid_to_pair[cloid.lower()] = pair
-        self.last_alo_action_ms[pair] = now_ms
-        self._exec_in_flight += 1
-        self._exec_epoch += 1
-        try:
-            try:
-                out = await self.exec_client.send_bulk_orders([wire])
-            except Exception as exc:
-                err_ts = int(time.time() * 1000)
-                err_day = utc_day_from_ms(err_ts)
-                reason = f"alo_place_ack_unknown:{pair}:{type(exc).__name__}"
-                self.ledger.record_execution(
-                    ts_ms=err_ts,
-                    pair=pair,
-                    action="CLOSE_ALO_ERR",
-                    direction=direction,
-                    target_qty=target_qty,
-                    thin_filled_qty=Decimal("0"),
-                    thin_avg_px=Decimal("0"),
-                    xyz_filled_qty=Decimal("0"),
-                    xyz_avg_px=Decimal("0"),
-                    ack_ms=0.0,
-                    thin_oid=None,
-                    xyz_oid=None,
-                    raw_statuses=(f"{type(exc).__name__}:{exc}",),
-                    outcome=f"error:{type(exc).__name__}",
-                )
-                self.ledger.set_halted(err_day, reason)
-                self.ledger.set_reconciliation_lock(reason)
-                self._log(f"[HALT] alo exit place ack unknown on {pair}: {type(exc).__name__}: {exc}")
+                if pair in self.resting_alo:
+                    await self._cancel_resting_alo_locked(pair_meta, reason="qty_below_step")
                 return
 
-            leg = _safe_leg(out, 0)
-            if leg.status == "resting" and leg.oid is not None:
-                self._alo_oid_to_pair[leg.oid] = pair
-                self.resting_alo[pair] = RestingAloOrder(
-                    pair=pair,
-                    thin_coin=pair_meta.thin_coin,
-                    thin_asset=pair_meta.thin_asset,
-                    direction=direction,
-                    is_buy=thin_exit_buy,
-                    oid=leg.oid,
-                    cloid=cloid,
-                    px=Decimal(px_str),
-                    orig_qty=target_qty,
-                    rem_qty=target_qty,
-                    placed_ms=int(time.time() * 1000),
+            oldest_opened = min(p.opened_ms for p in eligible_lots)
+            ro = self.resting_alo.get(pair)
+            quote_res = compute_alo_exit_quote(
+                direction=direction,
+                thin_quote=tq,
+                xyz_quote=xq,
+                thin_sz_dec=pair_meta.thin_sz_dec,
+                oldest_opened_ms=oldest_opened,
+                now_ms=now_ms,
+                plan=self.plan,
+                current_resting=ro,
+            )
+            if quote_res is None:
+                if ro is not None:
+                    await self._cancel_resting_alo_locked(pair_meta, reason="invalid_alo_quote")
+                return
+
+            alo_px, lag_bps, breached_safety_cap = quote_res
+
+            if ro is not None:
+                if lag_bps > max_lag * Decimal("2") or ro.rem_qty > total_pair_thin + thin_step or ro.direction != direction:
+                    await self._cancel_resting_alo_locked(pair_meta, reason="drift_or_qty_change")
+                    return
+                shift_bps = abs(alo_px - ro.px) / ro.px * Decimal("10000") if ro.px > 0 else Decimal("0")
+                needs_reprice = breached_safety_cap or (
+                    shift_bps >= self.plan.policy.alo_reprice_threshold_bps
+                    and (now_ms - ro.placed_ms) >= min_reprice_ms
                 )
-                self._log(
-                    f"[LIVE ALO_OPEN] {pair} {'BUY' if thin_exit_buy else 'SELL'} "
-                    f"qty={sz_str}@{px_str} lag={lag_bps:+.2f}bp oid={leg.oid} ack={out.ack_ms}ms"
-                )
-            elif leg.status == "filled" and leg.filled_sz > 0:
-                if leg.oid is not None:
-                    self._alo_oid_to_pair[leg.oid] = pair
-                sync_ok = await self._sync_alo_fills_from_rest_locked(
+                if not needs_reprice:
+                    return
+                ok = await self._cancel_resting_alo_locked(
                     pair_meta,
-                    since_ms=max(0, now_ms - 5000),
+                    reason="safety_pullback" if breached_safety_cap else "reprice",
                 )
-                if not sync_ok:
+                if not ok:
+                    return
+                bypass_min_reprice = breached_safety_cap
+                continue
+
+            if lag_bps > max_lag:
+                return
+            last_alo = self.last_alo_action_ms.get(pair)
+            if not (breached_safety_cap or bypass_min_reprice) and last_alo is not None and (now_ms - last_alo) < min_reprice_ms:
+                return
+
+            assert self.exec_client is not None
+            thin_exit_buy = direction == "sell_thin"
+            cloid = make_alo_cloid()
+            cloid_low = cloid.lower()
+            elig_ids = tuple(p.id for p in eligible_lots)
+            px_str = format_hl_px(alo_px, pair_meta.thin_sz_dec, round_up=not thin_exit_buy)
+            sz_str = format_hl_sz(target_qty, pair_meta.thin_sz_dec)
+            wire = build_order_wire(
+                pair_meta.thin_asset,
+                thin_exit_buy,
+                px_str,
+                sz_str,
+                True,
+                "Alo",
+                cloid=cloid,
+            )
+            submit_ms = int(time.time() * 1000)
+            provisional_ro = RestingAloOrder(
+                pair=pair,
+                thin_coin=pair_meta.thin_coin,
+                thin_asset=pair_meta.thin_asset,
+                direction=direction,
+                is_buy=thin_exit_buy,
+                oid=None,
+                cloid=cloid,
+                px=Decimal(px_str),
+                orig_qty=target_qty,
+                rem_qty=target_qty,
+                placed_ms=submit_ms,
+                eligible_lot_ids=elig_ids,
+            )
+            self.resting_alo[pair] = provisional_ro
+            self._alo_cloid_to_pair[cloid_low] = pair
+            self._alo_order_meta[cloid_low] = (direction, elig_ids)
+            self.last_alo_action_ms[pair] = submit_ms
+            self._exec_in_flight += 1
+            self._exec_epoch += 1
+            try:
+                try:
+                    out = await self.exec_client.send_bulk_orders([wire])
+                except Exception as exc:
                     err_ts = int(time.time() * 1000)
                     err_day = utc_day_from_ms(err_ts)
-                    halt_msg = f"alo_immediate_fill_sync_failed:{pair}"
-                    self.ledger.set_halted(err_day, halt_msg)
-                    self.ledger.set_reconciliation_lock(halt_msg)
-                    self._log(f"[HALT] {halt_msg}")
-            else:
-                self._alo_cloid_to_pair.pop(cloid.lower(), None)
-                self._log(
-                    f"[LIVE ALO_MISS] {pair} {'BUY' if thin_exit_buy else 'SELL'} "
-                    f"qty={sz_str}@{px_str} err={leg.error} ack={out.ack_ms}ms"
-                )
-        finally:
-            self._exec_in_flight -= 1
-            self._exec_epoch += 1
+                    reason = f"alo_place_ack_unknown:{pair}:{type(exc).__name__}"
+                    self.ledger.record_execution(
+                        ts_ms=err_ts,
+                        pair=pair,
+                        action="CLOSE_ALO_ERR",
+                        direction=direction,
+                        target_qty=target_qty,
+                        thin_filled_qty=Decimal("0"),
+                        thin_avg_px=Decimal("0"),
+                        xyz_filled_qty=Decimal("0"),
+                        xyz_avg_px=Decimal("0"),
+                        ack_ms=0.0,
+                        thin_oid=None,
+                        xyz_oid=None,
+                        raw_statuses=(f"{type(exc).__name__}:{exc}",),
+                        outcome=f"error:{type(exc).__name__}",
+                    )
+                    self.ledger.set_halted(err_day, reason)
+                    self.ledger.set_reconciliation_lock(reason)
+                    self._log(f"[HALT] alo exit place ack unknown on {pair}: {type(exc).__name__}: {exc}")
+                    # Immediately attempt cancel_by_cloid; if unconfirmed, provisional_ro stays tracked for shutdown
+                    await self._cancel_resting_alo_locked(pair_meta, reason="alo_place_ack_unknown")
+                    return
+
+                leg = _safe_leg(out, 0)
+                if leg.status == "resting" and leg.oid is not None:
+                    provisional_ro.oid = leg.oid
+                    self._alo_oid_to_pair[leg.oid] = pair
+                    self._alo_oid_to_cloid[leg.oid] = cloid_low
+                    self._log(
+                        f"[LIVE ALO_OPEN] {pair} {'BUY' if thin_exit_buy else 'SELL'} "
+                        f"qty={sz_str}@{px_str} lag={lag_bps:+.2f}bp oid={leg.oid} ack={out.ack_ms}ms"
+                    )
+                elif leg.status == "filled" and leg.filled_sz > 0:
+                    if leg.oid is not None:
+                        provisional_ro.oid = leg.oid
+                        self._alo_oid_to_pair[leg.oid] = pair
+                        self._alo_oid_to_cloid[leg.oid] = cloid_low
+                    sync_ok = await self._sync_alo_fills_from_rest_locked(
+                        pair_meta,
+                        since_ms=max(0, submit_ms - 15_000),
+                    )
+                    booked = self._booked_alo_qty(provisional_ro)
+                    if (not sync_ok) or (leg.filled_sz - booked) >= thin_step:
+                        await asyncio.sleep(0.25)
+                        sync_ok2 = await self._sync_alo_fills_from_rest_locked(
+                            pair_meta,
+                            since_ms=max(0, submit_ms - 15_000),
+                        )
+                        booked = self._booked_alo_qty(provisional_ro)
+                        if (not sync_ok2) or (leg.filled_sz - booked) >= thin_step:
+                            err_ts = int(time.time() * 1000)
+                            err_day = utc_day_from_ms(err_ts)
+                            halt_msg = f"alo_immediate_fills_missing:{pair}:{booked}/{leg.filled_sz}"
+                            self.ledger.set_halted(err_day, halt_msg)
+                            self.ledger.set_reconciliation_lock(halt_msg)
+                            self._log(f"[HALT] {halt_msg}")
+                            return
+                    if pair in self.resting_alo and self.resting_alo[pair].cloid == cloid:
+                        self.resting_alo.pop(pair, None)
+                else:
+                    if self.resting_alo.get(pair) is provisional_ro:
+                        self.resting_alo.pop(pair, None)
+                    self._alo_cloid_to_pair.pop(cloid_low, None)
+                    self._alo_order_meta.pop(cloid_low, None)
+                    self._log(
+                        f"[LIVE ALO_MISS] {pair} {'BUY' if thin_exit_buy else 'SELL'} "
+                        f"qty={sz_str}@{px_str} err={leg.error} ack={out.ack_ms}ms"
+                    )
+            finally:
+                self._exec_in_flight -= 1
+                self._exec_epoch += 1
+            return
 
     def _handle_order_updates(self, updates: list[dict[str, Any]]) -> None:
         for item in updates:
@@ -3084,18 +3336,26 @@ class Hip3ArbRuntime:
             pair: str | None = None
             if oid is not None and oid in self._alo_oid_to_pair:
                 pair = self._alo_oid_to_pair[oid]
+                if cloid_low is not None:
+                    self._alo_oid_to_cloid[oid] = cloid_low
             elif cloid_low is not None and cloid_low in self._alo_cloid_to_pair:
                 pair = self._alo_cloid_to_pair[cloid_low]
                 if oid is not None:
                     self._alo_oid_to_pair[oid] = pair
+                    self._alo_oid_to_cloid[oid] = cloid_low
             if pair is None:
                 continue
             pm = self.pairs_by_name.get(pair)
             if pm is None:
                 continue
             if status and status not in ("open", "resting", "triggered"):
-                # Terminal update (filled/canceled/rejected): sync REST fills & clear resting state under lock
-                self._schedule_alo_reconcile_cleanup(pm, reason=f"ws_order_update:{status}")
+                # Terminal update (filled/canceled/rejected): match exact oid/cloid under lock before canceling
+                self._schedule_alo_reconcile_cleanup(
+                    pm,
+                    reason=f"ws_order_update:{status}",
+                    target_oid=oid,
+                    target_cloid=cloid_low,
+                )
 
     async def _on_pair_update(self, pair_meta: PairMeta) -> None:
         lock = self.pair_locks[pair_meta.pair]
@@ -3221,8 +3481,17 @@ class Hip3ArbRuntime:
                         )
                         if not ok:
                             return
+                        tq_new = self.quotes.get(pair_meta.thin_coin)
+                        xq_new = self.quotes.get(pair_meta.xyz_coin)
+                        tc_new = self.ctxs.get(pair_meta.thin_coin)
+                        xc_new = self.ctxs.get(pair_meta.xyz_coin)
+                        if tq_new is None or xq_new is None or tc_new is None or xc_new is None:
+                            return
+                        tq, xq, tc, xc = tq_new, xq_new, tc_new, xc_new
                         now_ms = int(time.time() * 1000)
+                        now_utc = datetime.fromtimestamp(now_ms / 1000.0, tz=timezone.utc)
                         utc_day = utc_day_from_ms(now_ms)
+                        xyz_prev_1s = _select_xyz_mid_1s(self.xyz_mid_hist.get(pair_meta.xyz_coin), now_ms)
                         daily = self.ledger.get_or_init_daily(utc_day)
                         if daily.halted or self.ledger.reconciliation_lock() is not None:
                             return
@@ -3594,16 +3863,27 @@ class Hip3ArbRuntime:
                     for o in open_orders
                     if isinstance(o.get("oid"), int) and not isinstance(o.get("oid"), bool)
                 }
-                missing_alo_pairs = [
-                    p
+                live_cloids = {
+                    o["cloid"].lower()
+                    for o in open_orders
+                    if isinstance(o.get("cloid"), str)
+                }
+                missing_alo_entries = [
+                    (p, ro.oid, ro.cloid)
                     for p, ro in list(self.resting_alo.items())
-                    if ro.oid is not None and ro.oid not in live_oids
+                    if (ro.oid is not None and ro.oid not in live_oids)
+                    or (ro.oid is None and ro.cloid.lower() not in live_cloids)
                 ]
-                if missing_alo_pairs:
-                    for p in missing_alo_pairs:
+                if missing_alo_entries:
+                    for p, ro_oid, ro_cloid in missing_alo_entries:
                         pm = self.pairs_by_name.get(p)
                         if pm is not None:
-                            self._schedule_alo_reconcile_cleanup(pm, reason="missing_in_reconcile")
+                            self._schedule_alo_reconcile_cleanup(
+                                pm,
+                                reason="missing_in_reconcile",
+                                target_oid=ro_oid,
+                                target_cloid=ro_cloid,
+                            )
                     rec_tag = " rec=alo_resync"
                 else:
                     db_sizes = self.ledger.expected_net_coin_sizes()
@@ -3824,8 +4104,12 @@ class Hip3ArbRuntime:
                 await watchdog_task
             if self.in_flight_tasks:
                 await asyncio.gather(*list(self.in_flight_tasks), return_exceptions=True)
+            exit_rc = 0
             if self.execute_live and self.exec_client is not None and self.resting_alo:
-                await self._cancel_all_resting_alo(reason="shutdown")
+                if not await self._cancel_all_resting_alo(reason="shutdown"):
+                    exit_rc = 1
+            if self.execute_live and self.resting_alo:
+                exit_rc = 1
             if self.exec_client is not None:
                 await self.exec_client.close()
             elapsed = time.monotonic() - t_start
@@ -3835,4 +4119,4 @@ class Hip3ArbRuntime:
                 f"[shutdown] elapsed={elapsed:.1f}s bbo={self.md_bbo_count} open={len(self.ledger.open_positions())} "
                 f"daily_opened={daily.trades_opened} daily_closed={daily.trades_closed} daily_pnl=${daily.realized_pnl_usd:+.4f}"
             )
-        return 0
+        return exit_rc
