@@ -1,6 +1,6 @@
 # Multi-DEX (io + xyz) Growth Mode Wide-Spread Micro-Clip Market Making V3 — $450-$500 Live
 # Scheme B: 10 verified Growth Mode (0.30bp) second-tier markets, $40-$45 micro-clips,
-# A-S inventory skew + smooth step-quantized decaying unwind (no 150s cliff), wide 5m vol cap,
+# positioned-open lock (1 clip/coin) + smooth step-quantized decaying unwind (no 150s cliff), wide 5m vol cap,
 # and strict $8 daily / $10 cumulative loss breakers.
 schema_version = 1
 mode = "live"
@@ -151,7 +151,8 @@ min_refresh_ms = 500
 open_size_reprice_threshold = "0.15"
 unwind_size_reprice_threshold = "0.02"
 ro_true_improve_bbo = false
-inventory_skew_mult = "0.8"
+# V3 locks new opens while positioned (1 clip/coin max drawdown control), so open-quote skew is 0 here.
+inventory_skew_mult = "0"
 unwind_start_spread_ratio = "0.60"
 unwind_end_spread_bps = "1.5"
 unwind_decay_secs = 180

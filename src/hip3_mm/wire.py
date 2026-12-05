@@ -714,9 +714,10 @@ class WsMmExecClient:
             CancelItemStatus(ok=False, status="error", error="missing_status")
             for _ in cancels
         ]
-        merged_raw: list[Any] = []
-        outcomes: list[CancelBatchOutcome] = []
-        for entries in buckets.values():
+
+        async def _run_bucket(
+            entries: list[tuple[int, tuple[int, Any]]],
+        ) -> tuple[list[tuple[int, tuple[int, Any]]], CancelBatchOutcome]:
             sub_items = [item for _, item in entries]
             try:
                 out = await self._send_cancel_action(action_builder(sub_items), len(sub_items))
@@ -731,6 +732,12 @@ class WsMmExecClient:
                     raw_statuses=({"error": err_msg},),
                     error=err_msg,
                 )
+            return entries, out
+
+        results = await asyncio.gather(*(_run_bucket(entries) for entries in buckets.values()))
+        merged_raw: list[Any] = []
+        outcomes: list[CancelBatchOutcome] = []
+        for entries, out in results:
             outcomes.append(out)
             merged_raw.extend(out.raw_statuses)
             for pos, (orig_idx, _) in enumerate(entries):
@@ -749,7 +756,7 @@ class WsMmExecClient:
         return CancelBatchOutcome(
             ok=all_ok,
             top_status=top_status,
-            ack_ms=round(sum(o.ack_ms for o in outcomes), 2),
+            ack_ms=round(max((o.ack_ms for o in outcomes), default=0.0), 2),
             statuses=tuple(merged_statuses),
             raw_statuses=tuple(merged_raw),
             error=err_combined,

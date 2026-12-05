@@ -686,6 +686,15 @@ def evaluate_coin_quotes(
 
     desired: dict[str, DesiredQuote] = {}
     if has_pos:
+        fresh_xyz_mid = (
+            xyz_bbo.mid_px
+            if (
+                xyz_bbo is not None
+                and not md_unavailable
+                and (now_ms - xyz_bbo.local_ms) <= quote_stale_ms
+            )
+            else None
+        )
         unwind_q = compute_unwind_quote(
             coin_meta=coin_meta,
             bbo=bbo,
@@ -697,7 +706,7 @@ def evaluate_coin_quotes(
             unwind_profit_hold_secs=policy.unwind_profit_hold_secs,
             unwind_breakeven_hold_secs=policy.unwind_breakeven_hold_secs,
             coin_cfg=coin_cfg,
-            xyz_mid_px=(xyz_bbo.mid_px if xyz_bbo is not None else None),
+            xyz_mid_px=fresh_xyz_mid,
             use_xyz_fair_anchor=policy.use_xyz_fair_anchor,
             unwind_start_spread_ratio=policy.unwind_start_spread_ratio,
             unwind_end_spread_bps=policy.unwind_end_spread_bps,

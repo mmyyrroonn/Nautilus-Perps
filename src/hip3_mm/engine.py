@@ -331,7 +331,6 @@ class Hip3MmRuntime:
         self._paper_oid_seq = 1_000_000
 
         self.abstraction = ""
-        self._last_per_dex_av: dict[str, Decimal] = {}
         self.start_equity_usd: Decimal | None = None
         self.total_start_equity_usd: Decimal | None = None
         self.md_bbo_count = 0
@@ -490,13 +489,11 @@ class Hip3MmRuntime:
                     open_orders.append(oo)
 
         non_unified_av = Decimal("0")
-        per_dex_av: dict[str, Decimal] = {}
         positions: dict[str, CoinInventory] = {}
         now_ms = int(time.time() * 1000)
         for dex in active_dexes:
             st = self.info.clearinghouse_state(self.account_address, dex=dex)
             dex_av = Decimal(str((st.get("marginSummary") or {}).get("accountValue", "0")))
-            per_dex_av[dex] = dex_av
             non_unified_av += dex_av
             for ap in st.get("assetPositions", []):
                 p = ap.get("position") or {}
@@ -522,44 +519,51 @@ class Hip3MmRuntime:
                         unrealized_pnl=upnl,
                     )
 
-        self._last_per_dex_av = per_dex_av
         # In unifiedAccount, spot USDC already includes cross + isolated unrealizedPnL across all DEXes.
         usable_equity = spot_usdc if abstraction == "unifiedAccount" else non_unified_av
         return abstraction, usable_equity, positions, open_orders
 
     def _refresh_growth_modes(self) -> list[str]:
-        """Refresh Growth Mode status across active DEXes; returns coins that lost Growth Mode."""
-        gm_by_coin: dict[str, bool] = {}
-        for dex in self._active_dexes():
-            meta, _ = self.info.meta_and_asset_ctxs(dex)
-            for u in meta.get("universe", []):
-                delisted = bool(u.get("isDelisted", False))
-                gm_by_coin[str(u["name"])] = (not delisted) and (
-                    str(u.get("growthMode", "")).lower() == "enabled"
-                )
+        """Refresh Growth Mode status per active DEX; applies each DEX immediately on partial failure."""
         now_ms = int(time.time() * 1000)
-        self._last_growth_mode_ok_ms = now_ms
         lost: list[str] = []
-        for coin, cm in list(self.coins_meta.items()):
-            enabled = gm_by_coin.get(coin, False)
-            if cm.growth_mode_enabled != enabled:
-                self.coins_meta[coin] = CoinMeta(
-                    coin=cm.coin,
-                    asset=cm.asset,
-                    sz_decimals=cm.sz_decimals,
-                    only_isolated=cm.only_isolated,
-                    max_leverage=cm.max_leverage,
-                    growth_mode_enabled=enabled,
-                    xyz_twin=cm.xyz_twin,
-                )
-                if not enabled:
-                    self.growth_mode_lost_ms.setdefault(coin, now_ms)
-                    lost.append(coin)
-                    self.ledger.emit_event("growth_mode_lost", {"coin": coin})
-                    self._log(f"[WARN] {coin} lost Growth Mode! Suppressing new opens & winding down.")
-                else:
-                    self.growth_mode_lost_ms.pop(coin, None)
-                    self.ledger.emit_event("growth_mode_restored", {"coin": coin})
+        had_error = False
+        for dex in self._active_dexes():
+            try:
+                meta, _ = self.info.meta_and_asset_ctxs(dex)
+            except Exception as exc:
+                had_error = True
+                self._log(f"[ctx_refresh_warn] dex={dex}: {type(exc).__name__}: {exc}")
+                continue
+            gm_by_coin = {
+                str(u["name"]): (not bool(u.get("isDelisted", False)))
+                and (str(u.get("growthMode", "")).lower() == "enabled")
+                for u in meta.get("universe", [])
+            }
+            for coin, cm in list(self.coins_meta.items()):
+                if coin_dex(coin) != dex:
+                    continue
+                enabled = gm_by_coin.get(coin, False)
+                if cm.growth_mode_enabled != enabled:
+                    self.coins_meta[coin] = CoinMeta(
+                        coin=cm.coin,
+                        asset=cm.asset,
+                        sz_decimals=cm.sz_decimals,
+                        only_isolated=cm.only_isolated,
+                        max_leverage=cm.max_leverage,
+                        growth_mode_enabled=enabled,
+                        xyz_twin=cm.xyz_twin,
+                    )
+                    if not enabled:
+                        self.growth_mode_lost_ms.setdefault(coin, now_ms)
+                        lost.append(coin)
+                        self.ledger.emit_event("growth_mode_lost", {"coin": coin})
+                        self._log(f"[WARN] {coin} lost Growth Mode! Suppressing new opens & winding down.")
+                    else:
+                        self.growth_mode_lost_ms.pop(coin, None)
+                        self.ledger.emit_event("growth_mode_restored", {"coin": coin})
+        if not had_error:
+            self._last_growth_mode_ok_ms = now_ms
         return lost
 
     def _current_quote_fresh(
@@ -678,16 +682,11 @@ class Hip3MmRuntime:
 
         active_dexes = self._active_dexes()
         if abstraction != "unifiedAccount" and len(active_dexes) > 1:
-            unfunded = [
-                f"{d}=${self._last_per_dex_av.get(d, Decimal('0')):.2f}"
-                for d in active_dexes
-                if self._last_per_dex_av.get(d, Decimal("0")) < self.plan.limits.min_order_notional_usd
-            ]
-            if unfunded:
-                raise RuntimeError(
-                    f"Refusing multi-DEX live start without unifiedAccount: unfunded DEX collateral "
-                    f"{unfunded} (enable unifiedAccount or fund each configured DEX)"
-                )
+            raise RuntimeError(
+                f"Refusing multi-DEX live start with userAbstraction={abstraction!r} "
+                f"on dexes={active_dexes}: multi-DEX quoting requires 'unifiedAccount' "
+                "for atomic equity accounting and shared cross-DEX margin"
+            )
 
         self.start_equity_usd = self.ledger.ensure_daily_start_equity(today, usable_eq)
         eq_delta = usable_eq - self.start_equity_usd
