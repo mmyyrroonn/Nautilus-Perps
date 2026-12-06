@@ -5713,9 +5713,35 @@ def test_v22_codex_r3_final_guards(tmp_path: Path, monkeypatch):
         ledger.close()
 
 
-def test_xyz_l1_depth_caps_common_qty_and_bulk_entry(tmp_path: Path):
+def test_xyz_l1_depth_caps_common_qty_and_bulk_entry(tmp_path: Path, monkeypatch):
     """xyz L1 depth caps common_qty and gates OPEN_BULK so thin weekend xyz stub quotes never trigger chase fills."""
-    # Direct compute_common_qty checks: None preserves legacy behavior; <=0 rejects; stub xyz rejects; moderate xyz caps
+    # Direct compute_common_qty checks: None preserves legacy behavior; <=0 and non-finite reject; stub xyz rejects; moderate xyz caps
+    for bad_xyz in (Decimal("0"), Decimal("Infinity"), Decimal("-Infinity"), Decimal("NaN")):
+        assert (
+            compute_common_qty(
+                clip_usd=Decimal("45"),
+                thin_px=Decimal("100"),
+                xyz_px=Decimal("100"),
+                thin_sz_dec=2,
+                xyz_sz_dec=2,
+                thin_l1_sz=Decimal("2.0"),
+                max_l1_fraction=Decimal("0.8"),
+                xyz_l1_sz=bad_xyz,
+            )
+            is None
+        )
+    assert (
+        compute_common_qty(
+            clip_usd=Decimal("45"),
+            thin_px=Decimal("100"),
+            xyz_px=Decimal("100"),
+            thin_sz_dec=2,
+            xyz_sz_dec=2,
+            thin_l1_sz=Decimal("NaN"),
+            max_l1_fraction=Decimal("0.8"),
+        )
+        is None
+    )
     assert (
         compute_common_qty(
             clip_usd=Decimal("45"),
@@ -5851,3 +5877,62 @@ def test_xyz_l1_depth_caps_common_qty_and_bulk_entry(tmp_path: Path):
         assert dec_bulk.approved and dec_bulk.qty == Decimal("0.35") and dec_bulk.use_bulk is True
     finally:
         ledger.close()
+
+    # 5) One-sided WS bbo update invalidates cached xyz quote so a thin-leg tick cannot authorize entry against withdrawn depth
+    plan_ws = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "bbo_onesided"))
+    ledger_ws = Hip3ArbLedger(plan_ws.state_path, plan_ws.log_dir)
+    try:
+        exec_ws = _FakeExec(responses=[])
+        rt = Hip3ArbRuntime(
+            plan=plan_ws,
+            info_client=_FakeInfo(),
+            ledger=ledger_ws,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_ws,
+            execute_live=True,
+        )
+
+        async def _run_onesided():
+            await rt.preflight(live_mode=True)
+            monkeypatch.setattr("src.hip3_arb.engine.time.time", lambda: now_ms / 1000.0)
+            pm = rt.pairs_by_name["ANTH_SHARE"]
+            rt.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00001"), now_ms)
+            rt.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00002"), now_ms)
+
+            # Ingest valid two-sided xyz BBO -> cached
+            pms = rt._ingest_bbo_message(
+                {
+                    "coin": pm.xyz_coin,
+                    "time": now_ms,
+                    "bbo": [{"px": "127.25", "sz": "5.0"}, {"px": "127.27", "sz": "5.0"}],
+                },
+                now_ms,
+            )
+            assert len(pms) == 1 and pm.xyz_coin in rt.quotes
+
+            # Exchange withdraws xyz bid (one-sided bbo with None) -> cache immediately invalidated
+            pms_null = rt._ingest_bbo_message(
+                {
+                    "coin": pm.xyz_coin,
+                    "time": now_ms + 50,
+                    "bbo": [None, {"px": "127.27", "sz": "5.0"}],
+                },
+                now_ms + 50,
+            )
+            assert pms_null == [] and pm.xyz_coin not in rt.quotes
+
+            # Subsequent thin-leg tick within freshness window must NOT fire against the withdrawn xyz quote
+            rt._ingest_bbo_message(
+                {
+                    "coin": pm.thin_coin,
+                    "time": now_ms + 100,
+                    "bbo": [{"px": "126.90", "sz": "5.0"}, {"px": "127.00", "sz": "5.0"}],
+                },
+                now_ms + 100,
+            )
+            await rt._on_pair_update(pm)
+            assert len(exec_ws.sent_batches) == 0
+
+        asyncio.run(_run_onesided())
+    finally:
+        ledger_ws.close()

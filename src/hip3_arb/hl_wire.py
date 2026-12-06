@@ -172,9 +172,18 @@ def compute_common_qty(
     xyz_l1_sz: Decimal | None = None,
 ) -> Decimal | None:
     """Compute common delta-neutral quantity capped by thin & xyz L1 depth and valid on both DEXes."""
-    if thin_px <= 0 or xyz_px <= 0 or thin_l1_sz <= 0:
+    if not (
+        clip_usd.is_finite()
+        and thin_px.is_finite()
+        and xyz_px.is_finite()
+        and thin_l1_sz.is_finite()
+        and max_l1_fraction.is_finite()
+        and min_notional_usd.is_finite()
+    ):
         return None
-    if xyz_l1_sz is not None and xyz_l1_sz <= 0:
+    if xyz_l1_sz is not None and (not xyz_l1_sz.is_finite() or xyz_l1_sz <= 0):
+        return None
+    if thin_px <= 0 or xyz_px <= 0 or thin_l1_sz <= 0:
         return None
     eff_l1_sz = min(thin_l1_sz, xyz_l1_sz) if xyz_l1_sz is not None else thin_l1_sz
     common_dec = min(thin_sz_dec, xyz_sz_dec)

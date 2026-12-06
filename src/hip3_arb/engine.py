@@ -4118,6 +4118,35 @@ class Hip3ArbRuntime:
                 last_rec_mono = now_m
                 await self._run_periodic_reconcile()
 
+    def _ingest_bbo_message(self, data: dict[str, Any], local_ms: int) -> list[PairMeta]:
+        coin = data.get("coin")
+        if coin not in self.coin_to_pairs:
+            return []
+        bb = data.get("bbo") or []
+        b0 = bb[0] if len(bb) > 0 and isinstance(bb[0], dict) else None
+        a0 = bb[1] if len(bb) > 1 and isinstance(bb[1], dict) else None
+        if b0 is None or a0 is None:
+            self.quotes.pop(coin, None)
+            if self.execute_live:
+                for pm in self.coin_to_pairs[coin]:
+                    if pm.pair in self.resting_alo:
+                        self._schedule_alo_reconcile_cleanup(pm, reason="one_sided_bbo")
+            return []
+        q = BboQuote(
+            coin=coin,
+            l1_ms=int(data["time"]),
+            local_ms=local_ms,
+            bid_px=Decimal(str(b0["px"])),
+            bid_sz=Decimal(str(b0["sz"])),
+            ask_px=Decimal(str(a0["px"])),
+            ask_sz=Decimal(str(a0["sz"])),
+        )
+        self.quotes[coin] = q
+        self.md_bbo_count += 1
+        if coin in self.xyz_mid_hist:
+            self.xyz_mid_hist[coin].append((local_ms, q.mid_px))
+        return list(self.coin_to_pairs[coin])
+
     async def run(self, duration_secs: int | None = None) -> int:
         eff_duration = duration_secs if duration_secs is not None else self.plan.runtime.duration_secs
         await self.preflight(live_mode=self.execute_live, allow_positions=False)
@@ -4209,28 +4238,7 @@ class Hip3ArbRuntime:
                                 continue
                             if not isinstance(data, dict):
                                 continue
-                            coin = data.get("coin")
-                            if coin not in self.coin_to_pairs:
-                                continue
-                            bb = data.get("bbo") or []
-                            b0 = bb[0] if len(bb) > 0 and isinstance(bb[0], dict) else None
-                            a0 = bb[1] if len(bb) > 1 and isinstance(bb[1], dict) else None
-                            if b0 is None or a0 is None:
-                                continue
-                            q = BboQuote(
-                                coin=coin,
-                                l1_ms=int(data["time"]),
-                                local_ms=local_ms,
-                                bid_px=Decimal(str(b0["px"])),
-                                bid_sz=Decimal(str(b0["sz"])),
-                                ask_px=Decimal(str(a0["px"])),
-                                ask_sz=Decimal(str(a0["sz"])),
-                            )
-                            self.quotes[coin] = q
-                            self.md_bbo_count += 1
-                            if coin in self.xyz_mid_hist:
-                                self.xyz_mid_hist[coin].append((local_ms, q.mid_px))
-                            for pm in self.coin_to_pairs[coin]:
+                            for pm in self._ingest_bbo_message(data, local_ms):
                                 task = asyncio.create_task(self._on_pair_update(pm))
                                 self.in_flight_tasks.add(task)
                                 task.add_done_callback(self._on_pair_task_done)
