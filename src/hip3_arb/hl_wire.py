@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
 import http.client
 import json
 import os
@@ -333,6 +334,45 @@ class CancelOutcome:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class UserRateLimit:
+    cum_vlm_usd: Decimal
+    requests_used: int
+    requests_cap: int
+    requests_surplus: int = 0
+
+    @property
+    def headroom(self) -> int:
+        return self.requests_cap + max(0, self.requests_surplus) - self.requests_used
+
+
+def parse_user_rate_limit(raw: Mapping[str, Any]) -> UserRateLimit:
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Expected mapping for userRateLimit, got {type(raw).__name__}")
+    raw_used = raw.get("nRequestsUsed")
+    raw_cap = raw.get("nRequestsCap")
+    if raw_used is None or raw_cap is None or isinstance(raw_used, bool) or isinstance(raw_cap, bool):
+        raise ValueError(f"Malformed userRateLimit payload missing counters: {dict(raw)!r}")
+    raw_surplus = raw.get("nRequestsSurplus", 0)
+    if isinstance(raw_surplus, bool):
+        raise ValueError(f"Malformed userRateLimit nRequestsSurplus: {raw_surplus!r}")
+    raw_vlm = raw.get("cumVlm")
+    if isinstance(raw_vlm, bool):
+        raise ValueError(f"Malformed userRateLimit cumVlm: {raw_vlm!r}")
+    try:
+        cum_vlm = Decimal(str(raw_vlm if raw_vlm is not None and str(raw_vlm) != "" else "0"))
+    except InvalidOperation as exc:
+        raise ValueError(f"Malformed userRateLimit cumVlm: {raw_vlm!r}") from exc
+    if not cum_vlm.is_finite():
+        raise ValueError(f"Non-finite userRateLimit cumVlm: {raw_vlm!r}")
+    return UserRateLimit(
+        cum_vlm_usd=cum_vlm,
+        requests_used=int(raw_used),
+        requests_cap=int(raw_cap),
+        requests_surplus=int(raw_surplus or 0),
+    )
+
+
 def parse_cancel_status(raw_st: Any) -> str:
     if raw_st == "success":
         return "success"
@@ -479,6 +519,9 @@ class KeepAliveInfoClient:
                 "aggregateByTime": bool(aggregate_by_time),
             }
         )
+
+    def user_rate_limit(self, user: str) -> UserRateLimit:
+        return parse_user_rate_limit(self.post_info({"type": "userRateLimit", "user": user}))
 
     def close(self) -> None:
         with self._lock:

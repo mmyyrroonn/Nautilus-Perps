@@ -24,6 +24,7 @@ from .hl_wire import (
     HL_WS_URL,
     KeepAliveInfoClient,
     LegFillResult,
+    UserRateLimit,
     WsExecClient,
     build_order_wire,
     compute_common_qty,
@@ -780,6 +781,7 @@ class Hip3ArbRuntime:
 
         self.quotes: dict[str, BboQuote] = {}
         self._one_sided_quotes: dict[str, tuple[int, Decimal | None, Decimal, Decimal | None, Decimal]] = {}
+        self._bbo_ws_seq: dict[str, int] = {}
         self.ctxs: dict[str, AssetCtx] = {}
         self.xyz_mid_hist: dict[str, deque[tuple[int, Decimal]]] = {}
         self.last_pair_action_ms: dict[str, int] = {}
@@ -799,6 +801,11 @@ class Hip3ArbRuntime:
         self._seen_alo_fill_fifo: deque[str] = deque()
         self._pending_alo_fills: dict[str, list[dict[str, Any]]] = {}
         self.last_alo_action_ms: dict[str, int] = {}
+        self.last_alo_pullback_ms: dict[str, int] = {}
+        self._alo_cycle_state: dict[str, tuple[str, frozenset[int], int, int, bool]] = {}
+        self._last_rate_limit: UserRateLimit | None = None
+        self._rl_local_actions_since_sync: int = 0
+        self._rl_suppress_alo: bool = False
         self._alo_stream_ready: bool = False
         self._alo_reconnect_sync_needed: bool = False
         self._last_alo_rest_sync_ms: int = 0
@@ -976,10 +983,19 @@ class Hip3ArbRuntime:
                 lev_type = str(lev_info.get("type", ""))
                 lev_val = int(lev_info.get("value", 0) or 0)
                 if (only_iso or lev_type == "isolated") and lev_val > target_lev:
+                    self._note_l1_actions(1)
                     ok, msg = await self.exec_client.update_leverage(asset, is_cross=False, leverage=target_lev)
                     if not ok:
                         raise RuntimeError(f"Failed updateLeverage({coin}, {target_lev}x): {msg}")
                     adjusted.append(f"{coin}:{lev_val}x->{target_lev}x")
+
+        if hasattr(self.info, "user_rate_limit"):
+            rl_act_before = self._rl_local_actions_since_sync
+            with suppress(Exception):
+                self._apply_rate_limit_snapshot(
+                    self.info.user_rate_limit(self.account_address),
+                    actions_before=rl_act_before,
+                )
 
         self._log(
             f"[preflight] LIVE OK | acct={self.account_address} unifiedAccount=True "
@@ -990,6 +1006,126 @@ class Hip3ArbRuntime:
             "preflight_ok",
             {"spot_usdc": str(spot_usdc), "total_eq": str(total_eq), "pairs": len(self.pairs), "adjusted": adjusted},
         )
+
+    def _effective_rl_headroom(self) -> int | None:
+        if self._last_rate_limit is None:
+            return None
+        return self._last_rate_limit.headroom - self._rl_local_actions_since_sync
+
+    def _refresh_rl_suppression_flag(self) -> bool:
+        floor_hr = self.plan.policy.min_rate_limit_headroom
+        if floor_hr <= 0:
+            self._rl_suppress_alo = False
+            return False
+        eff_hr = self._effective_rl_headroom()
+        if eff_hr is None:
+            # Fail-closed until the first successful userRateLimit snapshot arrives
+            return True
+        resume_hr = floor_hr + max(100, floor_hr // 2)
+        if eff_hr < floor_hr:
+            if not self._rl_suppress_alo:
+                self._rl_suppress_alo = True
+                self._log(
+                    f"[WARN] Low HL request headroom ({eff_hr} < {floor_hr}); suppressing passive Alo"
+                )
+        elif self._rl_suppress_alo and eff_hr >= resume_hr:
+            self._rl_suppress_alo = False
+            self._log(
+                f"[INFO] HL request headroom recovered ({eff_hr} >= {resume_hr}); resuming passive Alo"
+            )
+        return self._rl_suppress_alo
+
+    def _is_alo_cycle_budget_exhausted(self, pair: str) -> bool:
+        max_per_lot = self.plan.policy.alo_max_places_per_cycle
+        if max_per_lot <= 0 or pair not in self._alo_cycle_state:
+            return False
+        _, _, c_peak, c_cnt, _ = self._alo_cycle_state[pair]
+        return c_cnt >= max_per_lot * max(1, c_peak)
+
+    def _note_l1_actions(self, count: int) -> None:
+        if count > 0:
+            self._rl_local_actions_since_sync += count
+            self._refresh_rl_suppression_flag()
+
+    def _apply_rate_limit_snapshot(self, rl: UserRateLimit, *, actions_before: int | None = None) -> bool:
+        was_sup = self._rl_suppress_alo
+        self._last_rate_limit = rl
+        if actions_before is None:
+            self._rl_local_actions_since_sync = 0
+        else:
+            self._rl_local_actions_since_sync = max(0, self._rl_local_actions_since_sync - actions_before)
+        now_sup = self._refresh_rl_suppression_flag()
+        return now_sup and not was_sup
+
+    async def _refresh_quote_from_rest_if_quiet(self, coin: str) -> BboQuote | None:
+        """Refresh a quiet coin's BBO via free /info l2Book without overwriting newer WS updates."""
+        stale_ms = int(self.plan.runtime.quote_stale_secs * Decimal("1000"))
+        cur_q = self.quotes.get(coin)
+        if cur_q is not None and (int(time.time() * 1000) - cur_q.local_ms) <= stale_ms:
+            return cur_q
+        seq_before = self._bbo_ws_seq.get(coin, 0)
+        try:
+            bk = await asyncio.to_thread(self.info.l2_book, coin)
+        except Exception:
+            if self._bbo_ws_seq.get(coin, 0) == seq_before:
+                self.quotes.pop(coin, None)
+            return self.quotes.get(coin)
+        if self._bbo_ws_seq.get(coin, 0) != seq_before:
+            return self.quotes.get(coin)
+        lv = bk.get("levels", [[], []]) if isinstance(bk, dict) else [[], []]
+        now_ms = int(time.time() * 1000)
+        l1_ms = int(bk.get("time", now_ms)) if isinstance(bk, dict) else now_ms
+        b0 = lv[0][0] if len(lv) > 0 and lv[0] and isinstance(lv[0][0], dict) else None
+        a0 = lv[1][0] if len(lv) > 1 and lv[1] and isinstance(lv[1][0], dict) else None
+        if b0 is not None and a0 is not None:
+            try:
+                b_px, b_sz = Decimal(str(b0["px"])), Decimal(str(b0["sz"]))
+                a_px, a_sz = Decimal(str(a0["px"])), Decimal(str(a0["sz"]))
+            except Exception:
+                self.quotes.pop(coin, None)
+                return None
+            if (
+                b_px.is_finite()
+                and b_sz.is_finite()
+                and a_px.is_finite()
+                and a_sz.is_finite()
+                and b_px > 0
+                and b_sz > 0
+                and a_px > 0
+                and a_sz > 0
+            ):
+                cur_live = self.quotes.get(coin)
+                if cur_live is not None and l1_ms < cur_live.l1_ms:
+                    return cur_live
+                q = BboQuote(
+                    coin=coin,
+                    l1_ms=l1_ms,
+                    local_ms=now_ms,
+                    bid_px=b_px,
+                    bid_sz=b_sz,
+                    ask_px=a_px,
+                    ask_sz=a_sz,
+                )
+                self.quotes[coin] = q
+                self._bbo_ws_seq[coin] = self._bbo_ws_seq.get(coin, 0) + 1
+                self._one_sided_quotes.pop(coin, None)
+                if coin in self.xyz_mid_hist:
+                    self.xyz_mid_hist[coin].append((now_ms, q.mid_px))
+                return q
+        self.quotes.pop(coin, None)
+        self._bbo_ws_seq[coin] = self._bbo_ws_seq.get(coin, 0) + 1
+        if b0 is not None or a0 is not None:
+            with suppress(Exception):
+                self._one_sided_quotes[coin] = (
+                    now_ms,
+                    Decimal(str(b0["px"])) if b0 is not None else None,
+                    Decimal(str(b0["sz"])) if b0 is not None else Decimal("0"),
+                    Decimal(str(a0["px"])) if a0 is not None else None,
+                    Decimal(str(a0["sz"])) if a0 is not None else Decimal("0"),
+                )
+        else:
+            self._one_sided_quotes.pop(coin, None)
+        return None
 
     def _current_quote_fresh(
         self,
@@ -1026,7 +1162,10 @@ class Hip3ArbRuntime:
                 ask_sz=Decimal(str(lv[1][0]["sz"])),
             )
             self.quotes[coin] = q
+            self._bbo_ws_seq[coin] = self._bbo_ws_seq.get(coin, 0) + 1
             self._one_sided_quotes.pop(coin, None)
+            if coin in self.xyz_mid_hist:
+                self.xyz_mid_hist[coin].append((now_ms, q.mid_px))
             return q
         if side == "sell" and lv[0]:
             b_px = Decimal(str(lv[0][0]["px"]))
@@ -1182,6 +1321,7 @@ class Hip3ArbRuntime:
                             False,
                             "Ioc",
                         )
+                        self._note_l1_actions(1)
                         out = await self.exec_client.send_bulk_orders([wire])
                         leg = _safe_leg(out, 0)
                         self.ledger.record_execution(
@@ -1233,6 +1373,7 @@ class Hip3ArbRuntime:
                             True,
                             "Ioc",
                         )
+                        self._note_l1_actions(1)
                         out = await self.exec_client.send_bulk_orders([wire])
                         leg = _safe_leg(out, 0)
                         self.ledger.record_execution(
@@ -1272,6 +1413,7 @@ class Hip3ArbRuntime:
                             True,
                             "Ioc",
                         )
+                        self._note_l1_actions(1)
                         out = await self.exec_client.send_bulk_orders([wire])
                         leg = _safe_leg(out, 0)
                         self.ledger.record_execution(
@@ -1343,6 +1485,7 @@ class Hip3ArbRuntime:
                     is_exit,
                     "Ioc",
                 )
+                self._note_l1_actions(1)
                 out = await self.exec_client.send_bulk_orders([wire])
                 leg = _safe_leg(out, 0)
                 self.ledger.record_execution(
@@ -1384,6 +1527,7 @@ class Hip3ArbRuntime:
                         True,
                         "Ioc",
                     )
+                    self._note_l1_actions(1)
                     out = await self.exec_client.send_bulk_orders([wire])
                     leg = _safe_leg(out, 0)
                     self.ledger.record_execution(
@@ -1436,6 +1580,7 @@ class Hip3ArbRuntime:
                 slippage_bps=Decimal("40.0"),
                 reduce_only=True,
             )
+            self._note_l1_actions(1)
             dust_out = await self.exec_client.send_bulk_orders([dust_wire])
             dust_leg = _safe_leg(dust_out, 0)
             self.ledger.record_execution(
@@ -1665,6 +1810,7 @@ class Hip3ArbRuntime:
                     xyz_slippage_bps=self.plan.limits.xyz_ioc_slippage_bps,
                 )
                 try:
+                    self._note_l1_actions(len(wires))
                     out = await self.exec_client.send_bulk_orders(wires)
                 except Exception as exc:
                     reason = f"bulk_entry_ack_unknown:{pair_meta.pair}:{type(exc).__name__}"
@@ -1740,6 +1886,7 @@ class Hip3ArbRuntime:
                     reduce_only=False,
                 )
                 try:
+                    self._note_l1_actions(1)
                     out_thin = await self.exec_client.send_bulk_orders([thin_wire])
                 except Exception as exc:
                     reason = f"serial_entry_thin_ack_unknown:{pair_meta.pair}:{type(exc).__name__}"
@@ -1863,6 +2010,7 @@ class Hip3ArbRuntime:
                                 slippage_bps=self.plan.policy.serial_xyz_hedge_slippage_bps,
                                 reduce_only=False,
                             )
+                            self._note_l1_actions(1)
                             out_xyz = await self.exec_client.send_bulk_orders([xyz_wire])
                             xyz_fill = _safe_leg(out_xyz, 0)
                             total_ack = round(out_thin.ack_ms + out_xyz.ack_ms, 2)
@@ -2226,6 +2374,7 @@ class Hip3ArbRuntime:
                 reduce_only=True,
             )
             try:
+                self._note_l1_actions(1)
                 out_thin = await self.exec_client.send_bulk_orders([thin_wire])
             except Exception as exc:
                 reason = f"serial_exit_thin_ack_unknown:{pair_meta.pair}:{type(exc).__name__}"
@@ -2518,6 +2667,7 @@ class Hip3ArbRuntime:
                         slippage_bps=self.plan.policy.serial_xyz_hedge_slippage_bps * slippage_scale,
                         reduce_only=True,
                     )
+                    self._note_l1_actions(1)
                     out_xyz = await self.exec_client.send_bulk_orders([xyz_wire])
                     xyz_fill = _safe_leg(out_xyz, 0)
                     total_ack = round(thin_ack_ms + out_xyz.ack_ms, 2)
@@ -2893,6 +3043,8 @@ class Hip3ArbRuntime:
                         and (now_chk_ms - xq_chk.local_ms) <= stale_ms
                     ):
                         return
+                if reason == "rate_limit_headroom" and not self._refresh_rl_suppression_flag():
+                    return
                 await self._cancel_resting_alo_locked(pair_meta, reason=reason)
 
         task = asyncio.create_task(_worker())
@@ -3115,8 +3267,10 @@ class Hip3ArbRuntime:
             cancel_err: str | None = None
             try:
                 if hasattr(self.exec_client, "cancel_by_cloid"):
+                    self._note_l1_actions(1)
                     c_out = await self.exec_client.cancel_by_cloid([(ro.thin_asset, ro.cloid)])
                 elif ro.oid is not None and hasattr(self.exec_client, "cancel_orders"):
+                    self._note_l1_actions(1)
                     c_out = await self.exec_client.cancel_orders([(ro.thin_asset, ro.oid)])
                 else:
                     raise RuntimeError("exec_client missing cancel_by_cloid/cancel_orders")
@@ -3306,25 +3460,90 @@ class Hip3ArbRuntime:
                     if p.pair == pair and p.thin_qty > 0 and p.xyz_qty > 0
                 ]
 
+            if not pair_pos:
+                self._alo_cycle_state.pop(pair, None)
+                self.last_alo_pullback_ms.pop(pair, None)
+                if pair in self.resting_alo:
+                    await self._cancel_resting_alo_locked(pair_meta, reason="stale_or_flat")
+                return
+
+            if self._refresh_rl_suppression_flag():
+                if pair in self.resting_alo:
+                    await self._cancel_resting_alo_locked(pair_meta, reason="rate_limit_headroom")
+                return
+
+            def _is_adverse_xyz(direction_: str, xyz_mid_: Decimal, prev_mid_: Decimal | None) -> bool:
+                if prev_mid_ is None or prev_mid_ <= 0:
+                    return False
+                adv_bps = (
+                    ((xyz_mid_ - prev_mid_) / prev_mid_ * Decimal("10000"))
+                    if direction_ == "buy_thin"
+                    else ((prev_mid_ - xyz_mid_) / prev_mid_ * Decimal("10000"))
+                )
+                return adv_bps >= self.plan.policy.adverse_xyz_1s_block_bps
+
+            did_rest_refresh = False
+            pre_refresh_now_ms = now_ms
+            if pair in self.resting_alo:
+                if (now_ms - xq.local_ms) <= stale_ms and _is_adverse_xyz(
+                    pair_pos[0].direction, xq.mid_px, xyz_prev_1s
+                ):
+                    await self._cancel_resting_alo_locked(pair_meta, reason="adverse_xyz_momentum")
+                    self.last_alo_pullback_ms[pair] = int(time.time() * 1000)
+                    return
+                if (now_ms - tq.local_ms) > stale_ms:
+                    await self._refresh_quote_from_rest_if_quiet(pair_meta.thin_coin)
+                    did_rest_refresh = True
+                    now_ms = int(time.time() * 1000)
+                    xq_live = self.quotes.get(pair_meta.xyz_coin)
+                    if xq_live is not None:
+                        xq = xq_live
+                if self.quotes.get(pair_meta.xyz_coin) is not None and (now_ms - xq.local_ms) > stale_ms:
+                    await self._refresh_quote_from_rest_if_quiet(pair_meta.xyz_coin)
+                    did_rest_refresh = True
+                if did_rest_refresh:
+                    await self._drain_alo_fills_locked(pair_meta)
+                    now_ms = int(time.time() * 1000)
+                    ds_chk = self.ledger.get_or_init_daily(utc_day_from_ms(now_ms))
+                    if ds_chk.halted or self.ledger.reconciliation_lock() is not None:
+                        if pair in self.resting_alo:
+                            await self._cancel_resting_alo_locked(pair_meta, reason="halted_or_locked")
+                        return
+                    tq_cur = self.quotes.get(pair_meta.thin_coin)
+                    xq_cur = self.quotes.get(pair_meta.xyz_coin)
+                    if tq_cur is None or xq_cur is None:
+                        if pair in self.resting_alo:
+                            await self._cancel_resting_alo_locked(pair_meta, reason="stale_or_flat")
+                        return
+                    tq, xq = tq_cur, xq_cur
+                    xyz_prev_1s = _select_xyz_mid_1s(self.xyz_mid_hist.get(pair_meta.xyz_coin), now_ms)
+                    pair_pos = [
+                        p
+                        for p in self.ledger.open_positions()
+                        if p.pair == pair and p.thin_qty > 0 and p.xyz_qty > 0
+                    ]
+                    if not pair_pos:
+                        self._alo_cycle_state.pop(pair, None)
+                        self.last_alo_pullback_ms.pop(pair, None)
+                        if pair in self.resting_alo:
+                            await self._cancel_resting_alo_locked(pair_meta, reason="stale_or_flat")
+                        return
+
             quotes_stale = (now_ms - tq.local_ms) > stale_ms or (now_ms - xq.local_ms) > stale_ms
-            if quotes_stale or not pair_pos:
+            if quotes_stale:
                 if pair in self.resting_alo:
                     await self._cancel_resting_alo_locked(pair_meta, reason="stale_or_flat")
                 return
 
             direction = pair_pos[0].direction
-            adverse_exit = False
-            if xyz_prev_1s is not None and xyz_prev_1s > 0:
-                xyz_mid = xq.mid_px
-                adv_exit_bps = (
-                    ((xyz_mid - xyz_prev_1s) / xyz_prev_1s * Decimal("10000"))
-                    if direction == "buy_thin"
-                    else ((xyz_prev_1s - xyz_mid) / xyz_prev_1s * Decimal("10000"))
-                )
-                adverse_exit = adv_exit_bps >= self.plan.policy.adverse_xyz_1s_block_bps
+            adverse_exit = _is_adverse_xyz(direction, xq.mid_px, xyz_prev_1s)
+            if not adverse_exit and did_rest_refresh and xq.local_ms >= pre_refresh_now_ms:
+                xyz_prev_at_tick = _select_xyz_mid_1s(self.xyz_mid_hist.get(pair_meta.xyz_coin), xq.local_ms)
+                adverse_exit = _is_adverse_xyz(direction, xq.mid_px, xyz_prev_at_tick)
             if adverse_exit:
                 if pair in self.resting_alo:
                     await self._cancel_resting_alo_locked(pair_meta, reason="adverse_xyz_momentum")
+                    self.last_alo_pullback_ms[pair] = int(time.time() * 1000)
                 return
 
             thin_ref = tq.ask_px if direction == "sell_thin" else tq.bid_px
@@ -3339,6 +3558,21 @@ class Hip3ArbRuntime:
                 return (Decimal(now_ms - lot.opened_ms) / Decimal("1000")) >= Decimal(self.plan.policy.min_hold_secs)
 
             same_dir = [p for p in pair_pos if p.direction == direction and p.thin_qty > 0 and p.xyz_qty > 0]
+            if not same_dir:
+                self._alo_cycle_state.pop(pair, None)
+            else:
+                cur_ids = frozenset(p.id for p in same_dir)
+                prev_cyc = self._alo_cycle_state.get(pair)
+                if prev_cyc is None or prev_cyc[0] != direction or not (prev_cyc[1] & cur_ids):
+                    self._alo_cycle_state[pair] = (direction, cur_ids, len(cur_ids), 0, False)
+                else:
+                    self._alo_cycle_state[pair] = (
+                        direction,
+                        prev_cyc[1] | cur_ids,
+                        max(prev_cyc[2], len(cur_ids)),
+                        prev_cyc[3],
+                        prev_cyc[4],
+                    )
             normal_lots = [p for p in same_dir if _is_normal(p)]
             dust_lots = [p for p in same_dir if not _is_normal(p)]
             mature_normals = [p for p in normal_lots if _is_mature(p)]
@@ -3402,8 +3636,10 @@ class Hip3ArbRuntime:
                     await self._cancel_resting_alo_locked(pair_meta, reason="drift_or_qty_change")
                     return
                 shift_bps = abs(alo_px - ro.px) / ro.px * Decimal("10000") if ro.px > 0 else Decimal("0")
+                budget_exhausted = self._is_alo_cycle_budget_exhausted(pair)
                 needs_reprice = breached_safety_cap or (
-                    shift_bps >= self.plan.policy.alo_reprice_threshold_bps
+                    not budget_exhausted
+                    and shift_bps >= self.plan.policy.alo_reprice_threshold_bps
                     and (now_ms - ro.placed_ms) >= min_reprice_ms
                 )
                 if not needs_reprice:
@@ -3414,14 +3650,44 @@ class Hip3ArbRuntime:
                 )
                 if not ok:
                     return
+                if breached_safety_cap:
+                    self.last_alo_pullback_ms[pair] = int(time.time() * 1000)
                 bypass_min_reprice = breached_safety_cap
                 continue
 
             if lag_bps > max_lag:
                 return
-            last_alo = self.last_alo_action_ms.get(pair)
-            if not (breached_safety_cap or bypass_min_reprice) and last_alo is not None and (now_ms - last_alo) < min_reprice_ms:
+            pb_cd = self.plan.policy.alo_pullback_cooldown_ms
+            last_pb = self.last_alo_pullback_ms.get(pair)
+            if pb_cd > 0 and last_pb is not None and (now_ms - last_pb) < pb_cd:
                 return
+            last_alo = self.last_alo_action_ms.get(pair)
+            was_pullback_cancel = (
+                pb_cd > 0
+                and last_pb is not None
+                and last_alo is not None
+                and last_pb >= last_alo
+            )
+            if (
+                not (breached_safety_cap or bypass_min_reprice or was_pullback_cancel)
+                and last_alo is not None
+                and (now_ms - last_alo) < min_reprice_ms
+            ):
+                return
+            if self._refresh_rl_suppression_flag():
+                return
+            max_per_lot = self.plan.policy.alo_max_places_per_cycle
+            if max_per_lot > 0 and pair in self._alo_cycle_state:
+                c_dir, c_ids, c_peak, c_cnt, c_logged = self._alo_cycle_state[pair]
+                cap_places = max_per_lot * max(1, c_peak)
+                if c_cnt >= cap_places:
+                    if not c_logged:
+                        self._alo_cycle_state[pair] = (c_dir, c_ids, c_peak, c_cnt, True)
+                        self._log(
+                            f"[ALO_BUDGET_CAP] {pair} placed={c_cnt}/{cap_places} (lots={c_peak}); "
+                            "pausing new passive Alo for this position cycle"
+                        )
+                    return
 
             assert self.exec_client is not None
             thin_exit_buy = direction == "sell_thin"
@@ -3458,10 +3724,14 @@ class Hip3ArbRuntime:
             self._alo_cloid_to_pair[cloid_low] = pair
             self._alo_order_meta[cloid_low] = (direction, elig_ids)
             self.last_alo_action_ms[pair] = submit_ms
+            if pair in self._alo_cycle_state:
+                c_dir, c_ids, c_peak, c_cnt, c_logged = self._alo_cycle_state[pair]
+                self._alo_cycle_state[pair] = (c_dir, c_ids, c_peak, c_cnt + 1, c_logged)
             self._exec_in_flight += 1
             self._exec_epoch += 1
             try:
                 try:
+                    self._note_l1_actions(1)
                     out = await self.exec_client.send_bulk_orders([wire])
                 except Exception as exc:
                     err_ts = int(time.time() * 1000)
@@ -3629,8 +3899,11 @@ class Hip3ArbRuntime:
             open_pos = self.ledger.open_positions()
             pair_pos = [p for p in open_pos if p.pair == pair_meta.pair]
 
-            if not pair_pos and pair_meta.pair in self.resting_alo:
-                await self._cancel_resting_alo_locked(pair_meta, reason="no_open_pos")
+            if not pair_pos:
+                self._alo_cycle_state.pop(pair_meta.pair, None)
+                self.last_alo_pullback_ms.pop(pair_meta.pair, None)
+                if pair_meta.pair in self.resting_alo:
+                    await self._cancel_resting_alo_locked(pair_meta, reason="no_open_pos")
 
             # 1. Evaluate exits on any open lot for this pair first (bundling <$10.5 dust lots)
             for _exit_pass in range(2):
@@ -3868,6 +4141,7 @@ class Hip3ArbRuntime:
             ]
             if alo_cancels and hasattr(self.exec_client, "cancel_orders"):
                 with suppress(Exception):
+                    self._note_l1_actions(len(alo_cancels))
                     c_out = await self.exec_client.cancel_orders(alo_cancels)
                     self._log(f"[flatten] canceled {len(alo_cancels)} hip3_arb Alo open orders: {c_out.statuses}")
                 _, raw_exch_sizes, open_orders, _ = self.fetch_exchange_snapshot()
@@ -3968,6 +4242,7 @@ class Hip3ArbRuntime:
                         continue
 
                     try:
+                        self._note_l1_actions(len(wires))
                         out = await self.exec_client.send_bulk_orders(wires)
                     except Exception as exc:
                         self._log(
@@ -4165,11 +4440,30 @@ class Hip3ArbRuntime:
                     rec_tag = ""
             else:
                 rec_tag = " rec=skipped_in_flight"
+            if hasattr(self.info, "user_rate_limit"):
+                try:
+                    rl_act_before = 0 if self._exec_in_flight > 0 else self._rl_local_actions_since_sync
+                    rl = await asyncio.to_thread(self.info.user_rate_limit, self.account_address)
+                    self._apply_rate_limit_snapshot(rl, actions_before=rl_act_before)
+                    if self._rl_suppress_alo and self.resting_alo:
+                        for p, ro in list(self.resting_alo.items()):
+                            pm = self.pairs_by_name.get(p)
+                            if pm is not None:
+                                self._schedule_alo_reconcile_cleanup(
+                                    pm,
+                                    reason="rate_limit_headroom",
+                                    target_oid=ro.oid,
+                                    target_cloid=ro.cloid,
+                                )
+                except Exception as exc:
+                    self._log(f"[WARN] userRateLimit query failed: {type(exc).__name__}: {exc}")
             daily = self.ledger.get_or_init_daily(check_day)
             alo_tag = f" alo={len(self.resting_alo)}" if self.resting_alo else ""
+            eff_hr = self._effective_rl_headroom()
+            rl_tag = f" rl_hr={eff_hr}" if eff_hr is not None else ""
             self._log(
                 f"[heartbeat] bbo={self.md_bbo_count} open={open_cnt} exch_coins={len(exch_sizes)} "
-                f"eq=${total_eq:.2f} daily_pnl=${daily.realized_pnl_usd:+.4f} ws_pongs={pong_cnt} halted={daily.halted}{alo_tag}{rec_tag}"
+                f"eq=${total_eq:.2f} daily_pnl=${daily.realized_pnl_usd:+.4f} ws_pongs={pong_cnt} halted={daily.halted}{alo_tag}{rl_tag}{rec_tag}"
             )
         except Exception as exc:
             self._log(f"[reconcile_warn] {type(exc).__name__}: {exc}")
@@ -4193,15 +4487,27 @@ class Hip3ArbRuntime:
                         continue
                     tq = self.quotes.get(pm.thin_coin)
                     xq = self.quotes.get(pm.xyz_coin)
+                    if halted_now:
+                        self._schedule_alo_reconcile_cleanup(pm, reason="periodic_halt")
+                        continue
+                    refreshed_quiet = False
+                    if tq is not None and (now_ms - tq.local_ms) > stale_ms:
+                        tq = await self._refresh_quote_from_rest_if_quiet(pm.thin_coin)
+                        refreshed_quiet = True
+                        now_ms = int(time.time() * 1000)
+                        xq = self.quotes.get(pm.xyz_coin)
+                    if xq is not None and (now_ms - xq.local_ms) > stale_ms:
+                        xq = await self._refresh_quote_from_rest_if_quiet(pm.xyz_coin)
+                        refreshed_quiet = True
+                    if refreshed_quiet:
+                        now_ms = int(time.time() * 1000)
                     is_stale = (
                         tq is None
                         or xq is None
                         or (now_ms - tq.local_ms) > stale_ms
                         or (now_ms - xq.local_ms) > stale_ms
                     )
-                    if halted_now:
-                        self._schedule_alo_reconcile_cleanup(pm, reason="periodic_halt")
-                    elif is_stale:
+                    if is_stale:
                         ro_st = self.resting_alo.get(pair)
                         if ro_st is not None:
                             self._schedule_alo_reconcile_cleanup(
@@ -4210,6 +4516,10 @@ class Hip3ArbRuntime:
                                 target_oid=ro_st.oid,
                                 target_cloid=ro_st.cloid,
                             )
+                    elif refreshed_quiet:
+                        task = asyncio.create_task(self._on_pair_update(pm))
+                        self.in_flight_tasks.add(task)
+                        task.add_done_callback(self._on_pair_task_done)
             if (
                 self.execute_live
                 and (self.resting_alo or self._alo_oid_to_pair)
@@ -4234,6 +4544,7 @@ class Hip3ArbRuntime:
         coin = data.get("coin")
         if coin not in self.coin_to_pairs:
             return []
+        self._bbo_ws_seq[coin] = self._bbo_ws_seq.get(coin, 0) + 1
         bb = data.get("bbo") or []
         b0 = bb[0] if len(bb) > 0 and isinstance(bb[0], dict) else None
         a0 = bb[1] if len(bb) > 1 and isinstance(bb[1], dict) else None

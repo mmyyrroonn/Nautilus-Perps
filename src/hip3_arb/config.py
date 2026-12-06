@@ -54,6 +54,9 @@ _POLICY_KEYS = {
     "alo_safety_buffer_bps",
     "alo_reprice_threshold_bps",
     "alo_min_reprice_ms",
+    "alo_pullback_cooldown_ms",
+    "alo_max_places_per_cycle",
+    "min_rate_limit_headroom",
     "max_oracle_divergence_bps",
     "min_net_funding_bps_h",
     "neg_funding_exit_hold_h",
@@ -175,6 +178,9 @@ class Hip3ArbPolicy:
     max_l1_fraction: Decimal
     pair_cooldown_secs: int
     taker_fee_bps_per_leg: Decimal
+    alo_pullback_cooldown_ms: int = 0
+    alo_max_places_per_cycle: int = 0
+    min_rate_limit_headroom: int = 0
 
 
 @dataclass(frozen=True)
@@ -403,6 +409,21 @@ def load_hip3_arb_plan(config_path: Path) -> Hip3ArbPlan:
             raise Hip3ArbConfigError(
                 f"policy.alo_min_reprice_ms must be non-negative int, got {alo_min_reprice_ms!r}"
             )
+        alo_pullback_cooldown_ms = pol.get("alo_pullback_cooldown_ms", 0)
+        if type(alo_pullback_cooldown_ms) is not int or alo_pullback_cooldown_ms < 0:
+            raise Hip3ArbConfigError(
+                f"policy.alo_pullback_cooldown_ms must be non-negative int, got {alo_pullback_cooldown_ms!r}"
+            )
+        alo_max_places_per_cycle = pol.get("alo_max_places_per_cycle", 0)
+        if type(alo_max_places_per_cycle) is not int or alo_max_places_per_cycle < 0:
+            raise Hip3ArbConfigError(
+                f"policy.alo_max_places_per_cycle must be non-negative int, got {alo_max_places_per_cycle!r}"
+            )
+        min_rate_limit_headroom = pol.get("min_rate_limit_headroom", 0)
+        if type(min_rate_limit_headroom) is not int or min_rate_limit_headroom < 0:
+            raise Hip3ArbConfigError(
+                f"policy.min_rate_limit_headroom must be non-negative int, got {min_rate_limit_headroom!r}"
+            )
 
         policy_obj = Hip3ArbPolicy(
             offhours_entry_edge_bps=max(
@@ -499,6 +520,9 @@ def load_hip3_arb_plan(config_path: Path) -> Hip3ArbPlan:
             taker_fee_bps_per_leg=exact_decimal(
                 pol["taker_fee_bps_per_leg"], "policy.taker_fee_bps_per_leg", nonnegative=True
             ),
+            alo_pullback_cooldown_ms=alo_pullback_cooldown_ms,
+            alo_max_places_per_cycle=alo_max_places_per_cycle,
+            min_rate_limit_headroom=min_rate_limit_headroom,
         )
 
         rec_int = rt["reconcile_interval_secs"]
