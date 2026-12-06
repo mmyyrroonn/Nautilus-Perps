@@ -296,9 +296,11 @@ def evaluate_entry(
     eff_clip_usd = min(clip_usd, plan.limits.max_unhedged_usd)
 
     if direction == "buy_thin":
-        thin_px, thin_l1_sz, xyz_px = thin_quote.ask_px, thin_quote.ask_sz, xyz_quote.bid_px
+        thin_px, thin_l1_sz = thin_quote.ask_px, thin_quote.ask_sz
+        xyz_px, xyz_l1_sz = xyz_quote.bid_px, xyz_quote.bid_sz
     else:
-        thin_px, thin_l1_sz, xyz_px = thin_quote.bid_px, thin_quote.bid_sz, xyz_quote.ask_px
+        thin_px, thin_l1_sz = thin_quote.bid_px, thin_quote.bid_sz
+        xyz_px, xyz_l1_sz = xyz_quote.ask_px, xyz_quote.ask_sz
 
     qty = compute_common_qty(
         clip_usd=eff_clip_usd,
@@ -308,6 +310,7 @@ def evaluate_entry(
         xyz_sz_dec=pair_meta.xyz_sz_dec,
         thin_l1_sz=thin_l1_sz,
         max_l1_fraction=plan.policy.max_l1_fraction,
+        xyz_l1_sz=xyz_l1_sz,
     )
     if qty is None:
         return EntryDecision(
@@ -321,7 +324,7 @@ def evaluate_entry(
 
     eff_bulk_req = plan.policy.bulk_lead_lag_edge_bps if lead_lag_boosted else plan.policy.bulk_entry_edge_bps
     bulk_allowed = bulk_disabled_until_ms is None or now_ms >= bulk_disabled_until_ms
-    l1_depth_ok = thin_l1_sz >= qty * plan.policy.bulk_min_l1_mult
+    l1_depth_ok = min(thin_l1_sz, xyz_l1_sz) >= qty * plan.policy.bulk_min_l1_mult
     use_bulk = bulk_allowed and (edge_bps >= max(req_edge, eff_bulk_req)) and l1_depth_ok
 
     return EntryDecision(

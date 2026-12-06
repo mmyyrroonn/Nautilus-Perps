@@ -5711,3 +5711,143 @@ def test_v22_codex_r3_final_guards(tmp_path: Path, monkeypatch):
         asyncio.run(_run_r3())
     finally:
         ledger.close()
+
+
+def test_xyz_l1_depth_caps_common_qty_and_bulk_entry(tmp_path: Path):
+    """xyz L1 depth caps common_qty and gates OPEN_BULK so thin weekend xyz stub quotes never trigger chase fills."""
+    # Direct compute_common_qty checks: None preserves legacy behavior; <=0 rejects; stub xyz rejects; moderate xyz caps
+    assert (
+        compute_common_qty(
+            clip_usd=Decimal("45"),
+            thin_px=Decimal("100"),
+            xyz_px=Decimal("100"),
+            thin_sz_dec=2,
+            xyz_sz_dec=2,
+            thin_l1_sz=Decimal("2.0"),
+            max_l1_fraction=Decimal("0.8"),
+        )
+        == Decimal("0.45")
+    )
+    assert (
+        compute_common_qty(
+            clip_usd=Decimal("45"),
+            thin_px=Decimal("100"),
+            xyz_px=Decimal("100"),
+            thin_sz_dec=2,
+            xyz_sz_dec=2,
+            thin_l1_sz=Decimal("2.0"),
+            max_l1_fraction=Decimal("0.8"),
+            xyz_l1_sz=Decimal("0"),
+        )
+        is None
+    )
+    assert (
+        compute_common_qty(
+            clip_usd=Decimal("45"),
+            thin_px=Decimal("378.32"),
+            xyz_px=Decimal("378.95"),
+            thin_sz_dec=2,
+            xyz_sz_dec=2,
+            thin_l1_sz=Decimal("2.0"),
+            max_l1_fraction=Decimal("0.8"),
+            xyz_l1_sz=Decimal("0.02"),
+        )
+        is None
+    )
+    assert (
+        compute_common_qty(
+            clip_usd=Decimal("45"),
+            thin_px=Decimal("14.00"),
+            xyz_px=Decimal("14.00"),
+            thin_sz_dec=1,
+            xyz_sz_dec=1,
+            thin_l1_sz=Decimal("130.0"),
+            max_l1_fraction=Decimal("0.8"),
+            xyz_l1_sz=Decimal("1.7"),
+        )
+        == Decimal("1.3")
+    )
+
+    plan = _live_plan(tmp_path)
+    now_utc = datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc)
+    now_ms = int(now_utc.timestamp() * 1000)
+    ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
+    try:
+        daily = ledger.get_or_init_daily(utc_day_from_ms(now_ms))
+
+        # 1) Weekend NET buy_thin stub quote on xyz bid (0.02 @ 378.95 = $7.58) blocked despite deep para ask
+        pm_net = _make_pair("NET", "para")
+        tc_net = AssetCtx("para:NET", Decimal("378.5"), Decimal("378.5"), Decimal("0.00001"), now_ms)
+        xc_net = AssetCtx("xyz:NET", Decimal("378.5"), Decimal("378.5"), Decimal("0.00002"), now_ms)
+        dec_net_buy = evaluate_entry(
+            pair_meta=pm_net,
+            thin_quote=BboQuote("para:NET", now_ms, now_ms, Decimal("378.20"), Decimal("2.0"), Decimal("378.32"), Decimal("2.0")),
+            xyz_quote=BboQuote("xyz:NET", now_ms, now_ms, Decimal("378.95"), Decimal("0.02"), Decimal("379.10"), Decimal("5.0")),
+            thin_ctx=tc_net,
+            xyz_ctx=xc_net,
+            xyz_prev_mid_1s=None,
+            now_ms=now_ms,
+            now_utc=now_utc,
+            plan=plan,
+            daily_state=daily,
+            open_positions=[],
+            last_pair_action_ms=None,
+        )
+        assert (not dec_net_buy.approved) and dec_net_buy.reason == "insufficient_depth_or_min_notional"
+
+        # 2) Symmetric sell_thin stub quote on xyz ask (0.02 @ 378.60) blocked despite deep para bid
+        dec_net_sell = evaluate_entry(
+            pair_meta=pm_net,
+            thin_quote=BboQuote("para:NET", now_ms, now_ms, Decimal("379.56"), Decimal("2.0"), Decimal("379.70"), Decimal("2.0")),
+            xyz_quote=BboQuote("xyz:NET", now_ms, now_ms, Decimal("378.50"), Decimal("5.0"), Decimal("378.60"), Decimal("0.02")),
+            thin_ctx=tc_net,
+            xyz_ctx=xc_net,
+            xyz_prev_mid_1s=None,
+            now_ms=now_ms,
+            now_utc=now_utc,
+            plan=plan,
+            daily_state=daily,
+            open_positions=[],
+            last_pair_action_ms=None,
+        )
+        assert (not dec_net_sell.approved) and dec_net_sell.reason == "insufficient_depth_or_min_notional"
+
+        # 3) ANTH_SHARE with deep para ask (5.0) and moderate xyz bid (0.50): 0.50*0.8=0.40 >= 0.35 approves serial, but 0.50 < 0.70 blocks OPEN_BULK
+        pm_anth = _make_pair("ANTH_SHARE", "para")
+        tq_anth = BboQuote("para:ANTH", now_ms, now_ms, Decimal("126.90"), Decimal("5.0"), Decimal("127.00"), Decimal("5.0"))
+        tc_anth = AssetCtx("para:ANTH", Decimal("127.0"), Decimal("127.0"), Decimal("0.00001"), now_ms)
+        xc_anth = AssetCtx("xyz:ANT", Decimal("127.0"), Decimal("127.0"), Decimal("0.00002"), now_ms)
+        dec_serial = evaluate_entry(
+            pair_meta=pm_anth,
+            thin_quote=tq_anth,
+            xyz_quote=BboQuote("xyz:ANT", now_ms, now_ms, Decimal("127.25"), Decimal("0.50"), Decimal("127.27"), Decimal("5.0")),
+            thin_ctx=tc_anth,
+            xyz_ctx=xc_anth,
+            xyz_prev_mid_1s=None,
+            now_ms=now_ms,
+            now_utc=now_utc,
+            plan=plan,
+            daily_state=daily,
+            open_positions=[],
+            last_pair_action_ms=None,
+        )
+        assert dec_serial.approved and dec_serial.qty == Decimal("0.35") and dec_serial.use_bulk is False
+
+        # 4) Once xyz bid depth reaches 2.0x clip (0.70 >= 0.35*2), OPEN_BULK is enabled
+        dec_bulk = evaluate_entry(
+            pair_meta=pm_anth,
+            thin_quote=tq_anth,
+            xyz_quote=BboQuote("xyz:ANT", now_ms, now_ms, Decimal("127.25"), Decimal("0.70"), Decimal("127.27"), Decimal("5.0")),
+            thin_ctx=tc_anth,
+            xyz_ctx=xc_anth,
+            xyz_prev_mid_1s=None,
+            now_ms=now_ms,
+            now_utc=now_utc,
+            plan=plan,
+            daily_state=daily,
+            open_positions=[],
+            last_pair_action_ms=None,
+        )
+        assert dec_bulk.approved and dec_bulk.qty == Decimal("0.35") and dec_bulk.use_bulk is True
+    finally:
+        ledger.close()
