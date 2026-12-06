@@ -5711,3 +5711,474 @@ def test_v22_codex_r3_final_guards(tmp_path: Path, monkeypatch):
         asyncio.run(_run_r3())
     finally:
         ledger.close()
+
+
+def test_xyz_l1_depth_caps_common_qty_and_bulk_entry(tmp_path: Path, monkeypatch):
+    """xyz L1 depth caps common_qty and gates OPEN_BULK so thin weekend xyz stub quotes never trigger chase fills."""
+    # Direct compute_common_qty checks: None preserves legacy behavior; <=0 and non-finite reject; stub xyz rejects; moderate xyz caps
+    for bad_xyz in (Decimal("0"), Decimal("Infinity"), Decimal("-Infinity"), Decimal("NaN")):
+        assert (
+            compute_common_qty(
+                clip_usd=Decimal("45"),
+                thin_px=Decimal("100"),
+                xyz_px=Decimal("100"),
+                thin_sz_dec=2,
+                xyz_sz_dec=2,
+                thin_l1_sz=Decimal("2.0"),
+                max_l1_fraction=Decimal("0.8"),
+                xyz_l1_sz=bad_xyz,
+            )
+            is None
+        )
+    assert (
+        compute_common_qty(
+            clip_usd=Decimal("45"),
+            thin_px=Decimal("100"),
+            xyz_px=Decimal("100"),
+            thin_sz_dec=2,
+            xyz_sz_dec=2,
+            thin_l1_sz=Decimal("NaN"),
+            max_l1_fraction=Decimal("0.8"),
+        )
+        is None
+    )
+    assert (
+        compute_common_qty(
+            clip_usd=Decimal("45"),
+            thin_px=Decimal("100"),
+            xyz_px=Decimal("100"),
+            thin_sz_dec=2,
+            xyz_sz_dec=2,
+            thin_l1_sz=Decimal("2.0"),
+            max_l1_fraction=Decimal("0.8"),
+        )
+        == Decimal("0.45")
+    )
+    assert (
+        compute_common_qty(
+            clip_usd=Decimal("45"),
+            thin_px=Decimal("100"),
+            xyz_px=Decimal("100"),
+            thin_sz_dec=2,
+            xyz_sz_dec=2,
+            thin_l1_sz=Decimal("2.0"),
+            max_l1_fraction=Decimal("0.8"),
+            xyz_l1_sz=Decimal("0"),
+        )
+        is None
+    )
+    assert (
+        compute_common_qty(
+            clip_usd=Decimal("45"),
+            thin_px=Decimal("378.32"),
+            xyz_px=Decimal("378.95"),
+            thin_sz_dec=2,
+            xyz_sz_dec=2,
+            thin_l1_sz=Decimal("2.0"),
+            max_l1_fraction=Decimal("0.8"),
+            xyz_l1_sz=Decimal("0.02"),
+        )
+        is None
+    )
+    assert (
+        compute_common_qty(
+            clip_usd=Decimal("45"),
+            thin_px=Decimal("14.00"),
+            xyz_px=Decimal("14.00"),
+            thin_sz_dec=1,
+            xyz_sz_dec=1,
+            thin_l1_sz=Decimal("130.0"),
+            max_l1_fraction=Decimal("0.8"),
+            xyz_l1_sz=Decimal("1.7"),
+        )
+        == Decimal("1.3")
+    )
+
+    plan = _live_plan(tmp_path)
+    now_utc = datetime(2026, 12, 3, 16, 0, tzinfo=timezone.utc)
+    now_ms = int(now_utc.timestamp() * 1000)
+    ledger = Hip3ArbLedger(plan.state_path, plan.log_dir)
+    try:
+        daily = ledger.get_or_init_daily(utc_day_from_ms(now_ms))
+
+        # 1) Weekend NET buy_thin stub quote on xyz bid (0.02 @ 378.95 = $7.58) blocked despite deep para ask
+        pm_net = _make_pair("NET", "para")
+        tc_net = AssetCtx("para:NET", Decimal("378.5"), Decimal("378.5"), Decimal("0.00001"), now_ms)
+        xc_net = AssetCtx("xyz:NET", Decimal("378.5"), Decimal("378.5"), Decimal("0.00002"), now_ms)
+        dec_net_buy = evaluate_entry(
+            pair_meta=pm_net,
+            thin_quote=BboQuote("para:NET", now_ms, now_ms, Decimal("378.20"), Decimal("2.0"), Decimal("378.32"), Decimal("2.0")),
+            xyz_quote=BboQuote("xyz:NET", now_ms, now_ms, Decimal("378.95"), Decimal("0.02"), Decimal("379.10"), Decimal("5.0")),
+            thin_ctx=tc_net,
+            xyz_ctx=xc_net,
+            xyz_prev_mid_1s=None,
+            now_ms=now_ms,
+            now_utc=now_utc,
+            plan=plan,
+            daily_state=daily,
+            open_positions=[],
+            last_pair_action_ms=None,
+        )
+        assert (not dec_net_buy.approved) and dec_net_buy.reason == "insufficient_depth_or_min_notional"
+
+        # 2) Symmetric sell_thin stub quote on xyz ask (0.02 @ 378.60) blocked despite deep para bid
+        dec_net_sell = evaluate_entry(
+            pair_meta=pm_net,
+            thin_quote=BboQuote("para:NET", now_ms, now_ms, Decimal("379.56"), Decimal("2.0"), Decimal("379.70"), Decimal("2.0")),
+            xyz_quote=BboQuote("xyz:NET", now_ms, now_ms, Decimal("378.50"), Decimal("5.0"), Decimal("378.60"), Decimal("0.02")),
+            thin_ctx=tc_net,
+            xyz_ctx=xc_net,
+            xyz_prev_mid_1s=None,
+            now_ms=now_ms,
+            now_utc=now_utc,
+            plan=plan,
+            daily_state=daily,
+            open_positions=[],
+            last_pair_action_ms=None,
+        )
+        assert (not dec_net_sell.approved) and dec_net_sell.reason == "insufficient_depth_or_min_notional"
+
+        # 3) ANTH_SHARE with deep para ask (5.0) and moderate xyz bid (0.50): 0.50*0.8=0.40 >= 0.35 approves serial, but 0.50 < 0.70 blocks OPEN_BULK
+        pm_anth = _make_pair("ANTH_SHARE", "para")
+        tq_anth = BboQuote("para:ANTH", now_ms, now_ms, Decimal("126.90"), Decimal("5.0"), Decimal("127.00"), Decimal("5.0"))
+        tc_anth = AssetCtx("para:ANTH", Decimal("127.0"), Decimal("127.0"), Decimal("0.00001"), now_ms)
+        xc_anth = AssetCtx("xyz:ANT", Decimal("127.0"), Decimal("127.0"), Decimal("0.00002"), now_ms)
+        dec_serial = evaluate_entry(
+            pair_meta=pm_anth,
+            thin_quote=tq_anth,
+            xyz_quote=BboQuote("xyz:ANT", now_ms, now_ms, Decimal("127.25"), Decimal("0.50"), Decimal("127.27"), Decimal("5.0")),
+            thin_ctx=tc_anth,
+            xyz_ctx=xc_anth,
+            xyz_prev_mid_1s=None,
+            now_ms=now_ms,
+            now_utc=now_utc,
+            plan=plan,
+            daily_state=daily,
+            open_positions=[],
+            last_pair_action_ms=None,
+        )
+        assert dec_serial.approved and dec_serial.qty == Decimal("0.35") and dec_serial.use_bulk is False
+
+        # 4) Once xyz bid depth reaches 2.0x clip (0.70 >= 0.35*2), OPEN_BULK is enabled
+        dec_bulk = evaluate_entry(
+            pair_meta=pm_anth,
+            thin_quote=tq_anth,
+            xyz_quote=BboQuote("xyz:ANT", now_ms, now_ms, Decimal("127.25"), Decimal("0.70"), Decimal("127.27"), Decimal("5.0")),
+            thin_ctx=tc_anth,
+            xyz_ctx=xc_anth,
+            xyz_prev_mid_1s=None,
+            now_ms=now_ms,
+            now_utc=now_utc,
+            plan=plan,
+            daily_state=daily,
+            open_positions=[],
+            last_pair_action_ms=None,
+        )
+        assert dec_bulk.approved and dec_bulk.qty == Decimal("0.35") and dec_bulk.use_bulk is True
+    finally:
+        ledger.close()
+
+    # 5) One-sided WS bbo update invalidates cached xyz quote so a thin-leg tick cannot authorize entry against withdrawn depth
+    plan_ws = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "bbo_onesided"))
+    ledger_ws = Hip3ArbLedger(plan_ws.state_path, plan_ws.log_dir)
+    try:
+        exec_ws = _FakeExec(responses=[])
+        rt = Hip3ArbRuntime(
+            plan=plan_ws,
+            info_client=_FakeInfo(),
+            ledger=ledger_ws,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_ws,
+            execute_live=True,
+        )
+
+        async def _run_onesided():
+            await rt.preflight(live_mode=True)
+            monkeypatch.setattr("src.hip3_arb.engine.time.time", lambda: now_ms / 1000.0)
+            pm = rt.pairs_by_name["ANTH_SHARE"]
+            rt.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00001"), now_ms)
+            rt.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00002"), now_ms)
+
+            # Ingest valid two-sided xyz BBO -> cached
+            pms = rt._ingest_bbo_message(
+                {
+                    "coin": pm.xyz_coin,
+                    "time": now_ms,
+                    "bbo": [{"px": "127.25", "sz": "5.0"}, {"px": "127.27", "sz": "5.0"}],
+                },
+                now_ms,
+            )
+            assert len(pms) == 1 and pm.xyz_coin in rt.quotes
+
+            # Exchange withdraws xyz bid (one-sided bbo with None) -> cache immediately invalidated
+            pms_null = rt._ingest_bbo_message(
+                {
+                    "coin": pm.xyz_coin,
+                    "time": now_ms + 50,
+                    "bbo": [None, {"px": "127.27", "sz": "5.0"}],
+                },
+                now_ms + 50,
+            )
+            assert pms_null == [] and pm.xyz_coin not in rt.quotes
+
+            # Subsequent thin-leg tick within freshness window must NOT fire against the withdrawn xyz quote
+            rt._ingest_bbo_message(
+                {
+                    "coin": pm.thin_coin,
+                    "time": now_ms + 100,
+                    "bbo": [{"px": "126.90", "sz": "5.0"}, {"px": "127.00", "sz": "5.0"}],
+                },
+                now_ms + 100,
+            )
+            await rt._on_pair_update(pm)
+            assert len(exec_ws.sent_batches) == 0
+
+        asyncio.run(_run_onesided())
+    finally:
+        ledger_ws.close()
+
+    # 6) Codex R2 regressions: (a) serial hedge succeeds when non-executable xyz side withdraws;
+    # (b) fully filled bulk entry (delta==0) does not halt on empty book;
+    # (c) queued one_sided_bbo cleanup does not cancel replacement Alo order 402.
+    plan_r2 = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "bbo_onesided_r2"))
+    ledger_r2 = Hip3ArbLedger(plan_r2.state_path, plan_r2.log_dir)
+    try:
+        class _EmptyBookInfo(_FakeInfo):
+            def __init__(self):
+                super().__init__()
+                self.empty_xyz_book = False
+
+            def l2_book(self, coin: str):
+                if self.empty_xyz_book and coin == "xyz:ANT":
+                    return {"time": now_ms, "levels": [[], []]}
+                return super().l2_book(coin)
+
+            def user_fills_by_time(self, address: str, start_time: int, end_time: int | None = None):
+                return []
+
+            def order_status(self, address: str, oid: int | str):
+                return {
+                    "status": "order",
+                    "order": {"status": "canceled", "order": {"oid": oid, "origSz": "0.23", "sz": "0.23"}},
+                }
+
+        info_r2 = _EmptyBookInfo()
+        alo_orders: list[str] = []
+        alo_cancels: list[str] = []
+
+        class _R2Exec(_FakeExec):
+            def __init__(self):
+                super().__init__(responses=[])
+                self.mode = "serial_onesided"
+                self.rt_ref: Hip3ArbRuntime | None = None
+                self.pm_ref: PairMeta | None = None
+
+            async def send_bulk_orders(self, wires: list[dict[str, Any]]) -> BulkOrderOutcome:
+                self.sent_batches.append(wires)
+                assert self.rt_ref is not None and self.pm_ref is not None
+                if self.mode == "serial_onesided":
+                    if len(self.sent_batches) == 1:
+                        # Withdraw xyz ASK while xyz BID stays live for the SELL hedge
+                        self.rt_ref._ingest_bbo_message(
+                            {
+                                "coin": self.pm_ref.xyz_coin,
+                                "time": now_ms + 10,
+                                "bbo": [{"px": "127.18", "sz": "5.0"}, None],
+                            },
+                            now_ms + 10,
+                        )
+                        return BulkOrderOutcome(True, "ok", 5.0, (LegFillResult(Decimal("0.23"), Decimal("127.00"), 11, "filled"),), ())
+                    return BulkOrderOutcome(True, "ok", 5.0, (LegFillResult(Decimal("0.23"), Decimal("127.18"), 12, "filled"),), ())
+                if self.mode == "bulk_empty_book":
+                    # Both sides vanish mid-flight + REST book empty, yet both legs filled cleanly (delta == 0)
+                    info_r2.empty_xyz_book = True
+                    self.rt_ref._ingest_bbo_message(
+                        {"coin": self.pm_ref.xyz_coin, "time": now_ms + 20, "bbo": [None, None]},
+                        now_ms + 20,
+                    )
+                    return BulkOrderOutcome(
+                        True,
+                        "ok",
+                        5.0,
+                        (
+                            LegFillResult(Decimal("0.23"), Decimal("127.00"), 21, "filled"),
+                            LegFillResult(Decimal("0.23"), Decimal("127.25"), 22, "filled"),
+                        ),
+                        ({"filled": {}}, {"filled": {}}),
+                    )
+                alo_orders.append(str(wires[0]["c"]))
+                return BulkOrderOutcome(True, "ok", 1.0, (LegFillResult(Decimal("0"), Decimal("0"), 400 + len(alo_orders), "resting"),), ())
+
+            async def cancel_by_cloid(self, cancels: list[tuple[int, str]]) -> CancelOutcome:
+                alo_cancels.append(cancels[0][1])
+                assert self.rt_ref is not None and self.pm_ref is not None
+                if len(alo_cancels) == 1:
+                    # One-sided withdrawal queues cleanup for order 401, then book recovers before 402 is placed
+                    self.rt_ref._ingest_bbo_message(
+                        {"coin": self.pm_ref.xyz_coin, "time": now_ms + 50, "bbo": [{"px": "126.70", "sz": "5.0"}, None]},
+                        now_ms + 50,
+                    )
+                    self.rt_ref._ingest_bbo_message(
+                        {
+                            "coin": self.pm_ref.xyz_coin,
+                            "time": now_ms + 55,
+                            "bbo": [{"px": "126.70", "sz": "5.0"}, {"px": "126.72", "sz": "5.0"}],
+                        },
+                        now_ms + 55,
+                    )
+                    self.rt_ref._ingest_bbo_message(
+                        {
+                            "coin": self.pm_ref.thin_coin,
+                            "time": now_ms + 56,
+                            "bbo": [{"px": "126.65", "sz": "5.0"}, {"px": "126.90", "sz": "5.0"}],
+                        },
+                        now_ms + 56,
+                    )
+                return CancelOutcome(True, "ok", 1.0, ("success",), ())
+
+        exec_r2 = _R2Exec()
+        rt2 = Hip3ArbRuntime(
+            plan=plan_r2,
+            info_client=info_r2,
+            ledger=ledger_r2,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_r2,
+            execute_live=True,
+        )
+        exec_r2.rt_ref = rt2
+
+        async def _run_r2_cases():
+            await rt2.preflight(live_mode=True)
+            monkeypatch.setattr("src.hip3_arb.engine.time.time", lambda: now_ms / 1000.0)
+            pm = rt2.pairs_by_name["ANTH_SHARE"]
+            exec_r2.pm_ref = pm
+            rt2.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00001"), now_ms)
+            rt2.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00002"), now_ms)
+
+            # (a) Serial entry (14bp < 15bp bulk) with xyz ask disappearing mid-flight -> hedges on live xyz bid, no halt
+            info_r2.empty_xyz_book = True
+            rt2._ingest_bbo_message(
+                {"coin": pm.thin_coin, "time": now_ms, "bbo": [{"px": "126.90", "sz": "5.0"}, {"px": "127.00", "sz": "5.0"}]},
+                now_ms,
+            )
+            rt2._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": now_ms, "bbo": [{"px": "127.18", "sz": "5.0"}, {"px": "127.20", "sz": "5.0"}]},
+                now_ms,
+            )
+            await rt2._on_pair_update(pm)
+            assert len(exec_r2.sent_batches) == 2
+            assert pm.xyz_coin not in rt2.quotes
+            open_a = ledger_r2.open_positions()
+            assert len(open_a) == 1 and open_a[0].thin_qty == Decimal("0.23") and open_a[0].xyz_qty == Decimal("0.23")
+            assert not ledger_r2.get_or_init_daily(utc_day_from_ms(now_ms)).halted
+
+            # (b) Fully filled OPEN_BULK (19.7bp) with empty book mid-flight -> delta==0 skips quote fetch, no halt
+            exec_r2.mode = "bulk_empty_book"
+            rt2.last_pair_action_ms.clear()
+            rt2._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": now_ms + 15, "bbo": [{"px": "127.25", "sz": "5.0"}, {"px": "127.27", "sz": "5.0"}]},
+                now_ms + 15,
+            )
+            await rt2._on_pair_update(pm)
+            open_b = ledger_r2.open_positions()
+            assert len(open_b) == 2 and open_b[-1].thin_qty == Decimal("0.23") and open_b[-1].xyz_qty == Decimal("0.23")
+            assert not ledger_r2.get_or_init_daily(utc_day_from_ms(now_ms)).halted
+
+            # (c) Queued one_sided_bbo cleanup during reprice (401 -> 402) must NOT cancel replacement order 402
+            info_r2.empty_xyz_book = False
+            ledger_r2.mark_all_open_flattened("reset", now_ms)
+            ledger_r2.add_open_position(
+                pair=pm.pair,
+                group_name="para",
+                thin_coin=pm.thin_coin,
+                xyz_coin=pm.xyz_coin,
+                direction="sell_thin",
+                qty=Decimal("0.23"),
+                thin_qty=Decimal("0.23"),
+                xyz_qty=Decimal("0.23"),
+                thin_entry_px=Decimal("127.20"),
+                xyz_entry_px=Decimal("127.00"),
+                entry_edge_bps=Decimal("15.7"),
+                opened_ms=now_ms - 60_000,
+            )
+            exec_r2.mode = "alo_reprice"
+            rt2._alo_stream_ready = True
+            rt2.last_pair_action_ms.clear()
+            rt2._ingest_bbo_message(
+                {"coin": pm.thin_coin, "time": now_ms + 30, "bbo": [{"px": "126.80", "sz": "5.0"}, {"px": "127.05", "sz": "5.0"}]},
+                now_ms + 30,
+            )
+            rt2._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": now_ms + 30, "bbo": [{"px": "126.85", "sz": "5.0"}, {"px": "126.87", "sz": "5.0"}]},
+                now_ms + 30,
+            )
+            await rt2._on_pair_update(pm)
+            assert len(alo_orders) == 1 and pm.pair in rt2.resting_alo and rt2.resting_alo[pm.pair].oid == 401
+            # Move xyz down -> safety_pullback cancels 401 (during which one-sided withdrawal queues cleanup) and places 402
+            rt2._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": now_ms + 40, "bbo": [{"px": "126.78", "sz": "5.0"}, {"px": "126.80", "sz": "5.0"}]},
+                now_ms + 40,
+            )
+            await rt2._on_pair_update(pm)
+            if rt2.in_flight_tasks:
+                await asyncio.gather(*list(rt2.in_flight_tasks))
+            assert len(alo_orders) == 2 and alo_cancels == [alo_orders[0]]
+            assert pm.pair in rt2.resting_alo and rt2.resting_alo[pm.pair].oid == 402
+
+            # (e) Queued periodic_stale_bbo bound to 401 (or after fresh quotes return) must NOT cancel replacement order 402
+            rt2._schedule_alo_reconcile_cleanup(
+                pm,
+                reason="periodic_stale_bbo",
+                target_oid=401,
+                target_cloid=alo_orders[0],
+            )
+            rt2._schedule_alo_reconcile_cleanup(
+                pm,
+                reason="periodic_stale_bbo",
+                target_oid=402,
+                target_cloid=alo_orders[1],
+            )
+            if rt2.in_flight_tasks:
+                await asyncio.gather(*list(rt2.in_flight_tasks))
+            assert alo_cancels == [alo_orders[0]]
+            assert pm.pair in rt2.resting_alo and rt2.resting_alo[pm.pair].oid == 402
+
+            # (d) Serial buy_thin where BOTH xyz bid and ask disappear mid-flight -> pre-submit empty_xyz_book unwinds thin cleanly without hedge_unknown halt
+            rt2.resting_alo.clear()
+            ledger_r2.mark_all_open_flattened("reset2", now_ms + 60)
+            rt2.last_pair_action_ms.clear()
+            info_r2.empty_xyz_book = True
+
+            class _EmptyXyzUnwindExec(_FakeExec):
+                async def send_bulk_orders(self, wires: list[dict[str, Any]]) -> BulkOrderOutcome:
+                    self.sent_batches.append(wires)
+                    if len(self.sent_batches) == 1:
+                        # Thin leg fills 0.23; simultaneously xyz book goes completely empty [None, None]
+                        rt2._ingest_bbo_message(
+                            {"coin": pm.xyz_coin, "time": now_ms + 70, "bbo": [None, None]},
+                            now_ms + 70,
+                        )
+                        return BulkOrderOutcome(True, "ok", 5.0, (LegFillResult(Decimal("0.23"), Decimal("127.00"), 31, "filled"),), ())
+                    # Second order must be RECOVER_UNWIND_THIN (sell thin, reduceOnly=True), NOT an xyz hedge!
+                    assert wires[0]["a"] == pm.thin_asset and wires[0]["b"] is False and wires[0]["r"] is True
+                    return BulkOrderOutcome(True, "ok", 5.0, (LegFillResult(Decimal("0.23"), Decimal("126.95"), 32, "filled"),), ())
+
+            unwind_exec = _EmptyXyzUnwindExec(responses=[])
+            rt2.exec_client = unwind_exec
+            rt2._ingest_bbo_message(
+                {"coin": pm.thin_coin, "time": now_ms + 65, "bbo": [{"px": "126.90", "sz": "5.0"}, {"px": "127.00", "sz": "5.0"}]},
+                now_ms + 65,
+            )
+            rt2._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": now_ms + 65, "bbo": [{"px": "127.18", "sz": "5.0"}, {"px": "127.20", "sz": "5.0"}]},
+                now_ms + 65,
+            )
+            await rt2._on_pair_update(pm)
+            assert len(unwind_exec.sent_batches) == 2
+            assert ledger_r2.open_positions() == []
+            assert not ledger_r2.get_or_init_daily(utc_day_from_ms(now_ms)).halted
+            assert ledger_r2.reconciliation_lock() is None
+
+        asyncio.run(_run_r2_cases())
+    finally:
+        ledger_r2.close()
