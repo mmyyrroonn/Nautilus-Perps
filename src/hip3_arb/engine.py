@@ -1059,6 +1059,10 @@ class Hip3ArbRuntime:
 
     async def _refresh_quote_from_rest_if_quiet(self, coin: str) -> BboQuote | None:
         """Refresh a quiet coin's BBO via free /info l2Book without overwriting newer WS updates."""
+        stale_ms = int(self.plan.runtime.quote_stale_secs * Decimal("1000"))
+        cur_q = self.quotes.get(coin)
+        if cur_q is not None and (int(time.time() * 1000) - cur_q.local_ms) <= stale_ms:
+            return cur_q
         seq_before = self._bbo_ws_seq.get(coin, 0)
         try:
             bk = await asyncio.to_thread(self.info.l2_book, coin)
@@ -1101,6 +1105,8 @@ class Hip3ArbRuntime:
                 )
                 self.quotes[coin] = q
                 self._one_sided_quotes.pop(coin, None)
+                if coin in self.xyz_mid_hist:
+                    self.xyz_mid_hist[coin].append((now_ms, q.mid_px))
                 return q
         self.quotes.pop(coin, None)
         if b0 is not None or a0 is not None:
@@ -1152,6 +1158,8 @@ class Hip3ArbRuntime:
             )
             self.quotes[coin] = q
             self._one_sided_quotes.pop(coin, None)
+            if coin in self.xyz_mid_hist:
+                self.xyz_mid_hist[coin].append((now_ms, q.mid_px))
             return q
         if side == "sell" and lv[0]:
             b_px = Decimal(str(lv[0][0]["px"]))
@@ -3463,7 +3471,11 @@ class Hip3ArbRuntime:
                 if (now_ms - tq.local_ms) > stale_ms:
                     await self._refresh_quote_from_rest_if_quiet(pair_meta.thin_coin)
                     did_rest_refresh = True
-                if (now_ms - xq.local_ms) > stale_ms:
+                    now_ms = int(time.time() * 1000)
+                    xq_live = self.quotes.get(pair_meta.xyz_coin)
+                    if xq_live is not None:
+                        xq = xq_live
+                if self.quotes.get(pair_meta.xyz_coin) is not None and (now_ms - xq.local_ms) > stale_ms:
                     await self._refresh_quote_from_rest_if_quiet(pair_meta.xyz_coin)
                     did_rest_refresh = True
                 if did_rest_refresh:
@@ -4412,7 +4424,7 @@ class Hip3ArbRuntime:
                 rec_tag = " rec=skipped_in_flight"
             if hasattr(self.info, "user_rate_limit"):
                 try:
-                    rl_act_before = self._rl_local_actions_since_sync
+                    rl_act_before = 0 if self._exec_in_flight > 0 else self._rl_local_actions_since_sync
                     rl = await asyncio.to_thread(self.info.user_rate_limit, self.account_address)
                     self._apply_rate_limit_snapshot(rl, actions_before=rl_act_before)
                     if self._rl_suppress_alo and self.resting_alo:
@@ -4464,6 +4476,8 @@ class Hip3ArbRuntime:
                     if tq is not None and (now_ms - tq.local_ms) > stale_ms:
                         tq = await self._refresh_quote_from_rest_if_quiet(pm.thin_coin)
                         refreshed_quiet = True
+                        now_ms = int(time.time() * 1000)
+                        xq = self.quotes.get(pm.xyz_coin)
                     if xq is not None and (now_ms - xq.local_ms) > stale_ms:
                         xq = await self._refresh_quote_from_rest_if_quiet(pm.xyz_coin)
                         refreshed_quiet = True

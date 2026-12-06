@@ -6350,21 +6350,27 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
             await rt._on_pair_update(pm)
             assert placed_oids == [501] and pm.pair in rt.resting_alo
 
-            # 2) Quiet-book >15s without WS ticks -> silent REST refresh keeps resting Alo alive with ZERO cancels
+            # 2) Quiet-book >15s without WS ticks -> silent REST refresh keeps resting Alo alive with ZERO cancels and updates xyz_mid_hist (R2 #3)
             now_s[0] += 20.0
             t1 = int(now_s[0] * 1000)
             rt.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00001"), t1)
             rt.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00002"), t1)
+            hist_len_before = len(rt.xyz_mid_hist[pm.xyz_coin])
             await rt._on_pair_update(pm)
             assert info.l2_calls >= 2
+            assert len(rt.xyz_mid_hist[pm.xyz_coin]) > hist_len_before
+            assert rt.xyz_mid_hist[pm.xyz_coin][-1] == (t1, Decimal("126.86"))
             assert canceled_cloids == [] and placed_oids == [501] and rt.resting_alo[pm.pair].oid == 501
 
             # 2b) Race guard: newer WS update arriving during in-flight REST refresh must NOT be overwritten
+            now_s[0] += 20.0
+            t1b = int(now_s[0] * 1000)
+
             def _inject_newer_ws(coin: str):
                 if coin == pm.xyz_coin:
                     rt._ingest_bbo_message(
-                        {"coin": pm.xyz_coin, "time": t1 + 5, "bbo": [{"px": "126.99", "sz": "5.0"}, {"px": "127.01", "sz": "5.0"}]},
-                        t1 + 5,
+                        {"coin": pm.xyz_coin, "time": t1b + 5, "bbo": [{"px": "126.99", "sz": "5.0"}, {"px": "127.01", "sz": "5.0"}]},
+                        t1b + 5,
                     )
 
             info.on_l2_hook = _inject_newer_ws
@@ -6373,16 +6379,12 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
             assert q_after is not None and q_after.bid_px == Decimal("126.99")
             assert rt.quotes[pm.xyz_coin].bid_px == Decimal("126.99")
 
-            # 3) R1 #1: WS xyz safety-cap breach arriving DURING thin REST refresh must be observed and cancel 501 immediately!
+            # 3) R1 #1 + R2 #1: BOTH thin and xyz start stale; WS xyz breach arriving DURING thin REST must skip xyz REST and cancel 501!
             now_s[0] += 20.0
             t2 = int(now_s[0] * 1000)
             rt.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00001"), t2)
             rt.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00002"), t2)
-            # Keep xyz fresh while thin is stale; during thin REST l2Book, xyz drops below 501's safety cap!
-            rt._ingest_bbo_message(
-                {"coin": pm.xyz_coin, "time": t2, "bbo": [{"px": "126.85", "sz": "5.0"}, {"px": "126.87", "sz": "5.0"}]},
-                t2,
-            )
+            xyz_l2_called = [False]
 
             def _inject_xyz_drop(coin: str):
                 if coin == pm.thin_coin:
@@ -6390,10 +6392,14 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
                         {"coin": pm.xyz_coin, "time": t2 + 10, "bbo": [{"px": "126.70", "sz": "5.0"}, {"px": "126.72", "sz": "5.0"}]},
                         t2 + 10,
                     )
+                elif coin == pm.xyz_coin:
+                    xyz_l2_called[0] = True
 
             info.on_l2_hook = _inject_xyz_drop
             await rt._on_pair_update(pm)
             info.on_l2_hook = None
+            assert xyz_l2_called[0] is False
+            assert rt.quotes[pm.xyz_coin].bid_px == Decimal("126.70")
             assert len(canceled_cloids) == 1 and pm.pair not in rt.resting_alo
 
             # 4) R1 #4: After pullback cancel, 5s is blocked, and 11s (< 15s alo_min_reprice_ms!) succeeds -> places 502 (2/2)
@@ -6515,7 +6521,19 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
             assert rt._effective_rl_headroom() == 2999
             assert rt._rl_suppress_alo is True
 
-            # Clean sync with headroom=3002 (>= resume_hr=3000) resumes passive Alo -> places 504
+            # 7b) R2 #2: Pre-existing in-flight action (_exec_in_flight > 0) stays conservatively deducted across reconcile
+            info.rl = UserRateLimit(Decimal("4800"), 11800, 14800, 0)  # raw headroom=3000
+            rt._rl_local_actions_since_sync = 1
+            rt._exec_in_flight = 1
+            try:
+                await rt._run_periodic_reconcile()
+            finally:
+                rt._exec_in_flight = 0
+            assert rt._effective_rl_headroom() == 2999
+            assert rt._rl_suppress_alo is True
+
+            # Clean idle sync with headroom=3002 (>= resume_hr=3000) resumes passive Alo -> places 504
+            info.rl = UserRateLimit(Decimal("4802"), 11800, 14802, 0)
             await rt._run_periodic_reconcile()
             assert rt._effective_rl_headroom() == 3002
             assert rt._rl_suppress_alo is False
