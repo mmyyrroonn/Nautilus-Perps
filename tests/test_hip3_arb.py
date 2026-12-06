@@ -6219,10 +6219,12 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
         with pytest.raises(ValueError):
             parse_user_rate_limit(bad_payload)
 
-    # Build runtime config with pullback cooldown=10s, cycle cap=2/lot, rate limit floor=2000
+    # Build runtime config matching live timer interplay: min_reprice=15s, threshold=5bp, pullback=10s, cycle cap=2/lot, rl_floor=2000
     cfg_p = _single_pair_runtime_cfg(tmp_path, "quota_guard")
     cfg_p.write_text(
         cfg_p.read_text(encoding="utf-8")
+        .replace('alo_reprice_threshold_bps = "3.0"', 'alo_reprice_threshold_bps = "5.0"')
+        .replace("alo_min_reprice_ms = 3000", "alo_min_reprice_ms = 15000")
         .replace("alo_pullback_cooldown_ms = 0", "alo_pullback_cooldown_ms = 10000")
         .replace("alo_max_places_per_cycle = 0", "alo_max_places_per_cycle = 2")
         .replace("min_rate_limit_headroom = 0", "min_rate_limit_headroom = 2000"),
@@ -6237,12 +6239,18 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
             def __init__(self):
                 super().__init__()
                 self.rl = UserRateLimit(Decimal("3700"), 9000, 13700, 0)  # headroom=4700
+                self.fail_rl = True  # Test R1 #6 fail-closed startup first
+                self.on_rl_hook = None
                 self.l2_calls = 0
                 self.thin_book = (Decimal("126.80"), Decimal("5.0"), Decimal("127.05"), Decimal("5.0"))
                 self.xyz_book = (Decimal("126.85"), Decimal("5.0"), Decimal("126.87"), Decimal("5.0"))
                 self.on_l2_hook = None
 
             def user_rate_limit(self, user: str) -> UserRateLimit:
+                if self.fail_rl:
+                    raise RuntimeError("transient_rl_503")
+                if self.on_rl_hook is not None:
+                    self.on_rl_hook()
                 return self.rl
 
             def l2_book(self, coin: str):
@@ -6267,6 +6275,7 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
         info = _QuotaInfo()
         placed_oids: list[int] = []
         canceled_cloids: list[str] = []
+        logs: list[str] = []
 
         class _QuotaExec(_FakeExec):
             async def send_bulk_orders(self, wires: list[dict[str, Any]]) -> BulkOrderOutcome:
@@ -6290,11 +6299,19 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
             exec_client=exec_cli,
             execute_live=True,
         )
+        orig_log = rt._log
+
+        def _cap_log(msg: str) -> None:
+            logs.append(msg)
+            orig_log(msg)
+
+        rt._log = _cap_log  # type: ignore[method-assign]
 
         async def _run_quota():
             monkeypatch.setattr("src.hip3_arb.engine.time.time", lambda: now_s[0])
+            # 1b) R1 #6: initial user_rate_limit failure holds passive Alo fail-closed until first snapshot succeeds
             await rt.preflight(live_mode=True)
-            assert rt._effective_rl_headroom() == 4700
+            assert rt._effective_rl_headroom() is None
             rt._alo_stream_ready = True
             pm = rt.pairs_by_name["ANTH_SHARE"]
             t0 = int(now_s[0] * 1000)
@@ -6322,8 +6339,14 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
                 {"coin": pm.xyz_coin, "time": t0, "bbo": [{"px": "126.85", "sz": "5.0"}, {"px": "126.87", "sz": "5.0"}]},
                 t0,
             )
+            await rt._on_pair_update(pm)
+            assert placed_oids == [] and pm.pair not in rt.resting_alo
 
-            # Place initial Alo order (placed_count=1/2)
+            # First valid userRateLimit snapshot (headroom=4700) unlocks passive Alo -> places 501 (placed_count=1/2)
+            info.fail_rl = False
+            info.exchange_sizes = {pm.thin_coin: "-0.23", pm.xyz_coin: "0.23"}
+            await rt._run_periodic_reconcile()
+            assert rt._effective_rl_headroom() == 4700
             await rt._on_pair_update(pm)
             assert placed_oids == [501] and pm.pair in rt.resting_alo
 
@@ -6350,19 +6373,30 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
             assert q_after is not None and q_after.bid_px == Decimal("126.99")
             assert rt.quotes[pm.xyz_coin].bid_px == Decimal("126.99")
 
-            # 3) safety_pullback cancels immediately (0ms), then alo_pullback_cooldown_ms=10000 blocks re-open for 10s
-            t2 = t1 + 100
+            # 3) R1 #1: WS xyz safety-cap breach arriving DURING thin REST refresh must be observed and cancel 501 immediately!
+            now_s[0] += 20.0
+            t2 = int(now_s[0] * 1000)
+            rt.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00001"), t2)
+            rt.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00002"), t2)
+            # Keep xyz fresh while thin is stale; during thin REST l2Book, xyz drops below 501's safety cap!
             rt._ingest_bbo_message(
-                {"coin": pm.xyz_coin, "time": t2, "bbo": [{"px": "126.70", "sz": "5.0"}, {"px": "126.72", "sz": "5.0"}]},
+                {"coin": pm.xyz_coin, "time": t2, "bbo": [{"px": "126.85", "sz": "5.0"}, {"px": "126.87", "sz": "5.0"}]},
                 t2,
             )
-            rt._ingest_bbo_message(
-                {"coin": pm.thin_coin, "time": t2, "bbo": [{"px": "126.65", "sz": "5.0"}, {"px": "126.90", "sz": "5.0"}]},
-                t2,
-            )
+
+            def _inject_xyz_drop(coin: str):
+                if coin == pm.thin_coin:
+                    rt._ingest_bbo_message(
+                        {"coin": pm.xyz_coin, "time": t2 + 10, "bbo": [{"px": "126.70", "sz": "5.0"}, {"px": "126.72", "sz": "5.0"}]},
+                        t2 + 10,
+                    )
+
+            info.on_l2_hook = _inject_xyz_drop
             await rt._on_pair_update(pm)
+            info.on_l2_hook = None
             assert len(canceled_cloids) == 1 and pm.pair not in rt.resting_alo
-            # 5s later: still blocked by 10s pullback cooldown
+
+            # 4) R1 #4: After pullback cancel, 5s is blocked, and 11s (< 15s alo_min_reprice_ms!) succeeds -> places 502 (2/2)
             now_s[0] += 5.0
             t3 = int(now_s[0] * 1000)
             rt._ingest_bbo_message(
@@ -6375,8 +6409,8 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
             )
             await rt._on_pair_update(pm)
             assert placed_oids == [501] and pm.pair not in rt.resting_alo
-            # 6s later (11s total): cooldown elapsed -> places 2nd Alo (placed_count=2/2)
-            now_s[0] += 6.0
+
+            now_s[0] += 6.0  # 11s total > 10s pullback cooldown, < 15s min_reprice_ms
             t4 = int(now_s[0] * 1000)
             rt._ingest_bbo_message(
                 {"coin": pm.xyz_coin, "time": t4, "bbo": [{"px": "126.70", "sz": "5.0"}, {"px": "126.72", "sz": "5.0"}]},
@@ -6389,7 +6423,23 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
             await rt._on_pair_update(pm)
             assert placed_oids == [501, 502] and rt.resting_alo[pm.pair].oid == 502
 
-            # 4) Cycle budget reached (2/2): after a pullback cancel + 15s wait, 3rd Alo is blocked until lot added or cycle resets
+            # 5) R1 #3: At 2/2 budget, ordinary favorable reprice (>=5bp after 20s) must NOT cancel safe resting order 502!
+            now_s[0] += 20.0
+            t4b = int(now_s[0] * 1000)
+            rt.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00001"), t4b)
+            rt.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00002"), t4b)
+            rt._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": t4b, "bbo": [{"px": "126.82", "sz": "5.0"}, {"px": "126.84", "sz": "5.0"}]},
+                t4b,
+            )
+            rt._ingest_bbo_message(
+                {"coin": pm.thin_coin, "time": t4b, "bbo": [{"px": "126.75", "sz": "5.0"}, {"px": "126.95", "sz": "5.0"}]},
+                t4b,
+            )
+            await rt._on_pair_update(pm)
+            assert len(canceled_cloids) == 1 and rt.resting_alo[pm.pair].oid == 502
+
+            # Safety pullback STILL cancels 502 immediately even at 2/2 budget; 3rd open blocked until lot #2 added
             now_s[0] += 2.0
             t5 = int(now_s[0] * 1000)
             rt._ingest_bbo_message(
@@ -6413,9 +6463,9 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
                 t6,
             )
             await rt._on_pair_update(pm)
-            assert placed_oids == [501, 502] and pm.pair not in rt.resting_alo  # capped at 2/2!
+            assert placed_oids == [501, 502] and pm.pair not in rt.resting_alo
 
-            # Adding a 2nd lot scales peak_lots to 2 (cap=4) -> allows placing 3rd Alo (503)
+            # Adding lot #2 scales peak_lots to 2 (cap=4) -> allows placing 503
             ledger.add_open_position(
                 pair=pm.pair,
                 group_name="para",
@@ -6433,21 +6483,46 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
             await rt._on_pair_update(pm)
             assert placed_oids == [501, 502, 503] and rt.resting_alo[pm.pair].oid == 503
 
-            # 5) userRateLimit headroom < 2000 cancels resting Alo once and suppresses new Alo until >= 3000 (hysteresis)
+            # 6) R1 #7: Include live order 503 in openOrders so rate_limit_headroom (NOT missing_in_reconcile) cancels it!
+            ro_503 = rt.resting_alo[pm.pair]
+            info.open_orders_list = [
+                {
+                    "coin": pm.thin_coin,
+                    "side": "B",
+                    "sz": str(ro_503.rem_qty),
+                    "oid": 503,
+                    "cloid": ro_503.cloid,
+                    "reduceOnly": True,
+                }
+            ]
             info.rl = UserRateLimit(Decimal("3700"), 11800, 13700, 0)  # headroom=1900 < 2000
             info.exchange_sizes = {pm.thin_coin: "-0.46", pm.xyz_coin: "0.46"}
+            logs.clear()
             await rt._run_periodic_reconcile()
             if rt.in_flight_tasks:
                 await asyncio.gather(*list(rt.in_flight_tasks))
             assert rt._rl_suppress_alo is True
             assert len(canceled_cloids) == 3 and pm.pair not in rt.resting_alo
+            assert any("reason=rate_limit_headroom" in m for m in logs)
+            assert not any("reason=missing_in_reconcile" in m for m in logs)
+            info.open_orders_list = []
 
-            # Headroom 2500 (< resume_hr=3000) keeps Alo suppressed
-            info.rl = UserRateLimit(Decimal("4300"), 11800, 14300, 0)  # headroom=2500
+            # 7) R1 #2: Concurrent L1 deductions submitted during user_rate_limit query are preserved (3002 - 3 = 2999 < 3000 stays suppressed)
+            info.rl = UserRateLimit(Decimal("4802"), 11800, 14802, 0)  # raw headroom=3002
+            info.on_rl_hook = lambda: rt._note_l1_actions(3)
             await rt._run_periodic_reconcile()
+            info.on_rl_hook = None
+            assert rt._effective_rl_headroom() == 2999
             assert rt._rl_suppress_alo is True
-            now_s[0] += 15.0
+
+            # Clean sync with headroom=3002 (>= resume_hr=3000) resumes passive Alo -> places 504
+            await rt._run_periodic_reconcile()
+            assert rt._effective_rl_headroom() == 3002
+            assert rt._rl_suppress_alo is False
+            now_s[0] += 16.0
             t7 = int(now_s[0] * 1000)
+            rt.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00001"), t7)
+            rt.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00002"), t7)
             rt._ingest_bbo_message(
                 {"coin": pm.xyz_coin, "time": t7, "bbo": [{"px": "126.55", "sz": "5.0"}, {"px": "126.57", "sz": "5.0"}]},
                 t7,
@@ -6456,13 +6531,6 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
                 {"coin": pm.thin_coin, "time": t7, "bbo": [{"px": "126.50", "sz": "5.0"}, {"px": "126.75", "sz": "5.0"}]},
                 t7,
             )
-            await rt._on_pair_update(pm)
-            assert placed_oids == [501, 502, 503]
-
-            # Headroom 3000 (>= resume_hr=3000) resumes passive Alo -> places 504
-            info.rl = UserRateLimit(Decimal("4800"), 11800, 14800, 0)  # headroom=3000
-            await rt._run_periodic_reconcile()
-            assert rt._rl_suppress_alo is False
             await rt._on_pair_update(pm)
             assert placed_oids == [501, 502, 503, 504] and rt.resting_alo[pm.pair].oid == 504
 

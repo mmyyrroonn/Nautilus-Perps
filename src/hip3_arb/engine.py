@@ -990,8 +990,12 @@ class Hip3ArbRuntime:
                     adjusted.append(f"{coin}:{lev_val}x->{target_lev}x")
 
         if hasattr(self.info, "user_rate_limit"):
+            rl_act_before = self._rl_local_actions_since_sync
             with suppress(Exception):
-                self._apply_rate_limit_snapshot(self.info.user_rate_limit(self.account_address))
+                self._apply_rate_limit_snapshot(
+                    self.info.user_rate_limit(self.account_address),
+                    actions_before=rl_act_before,
+                )
 
         self._log(
             f"[preflight] LIVE OK | acct={self.account_address} unifiedAccount=True "
@@ -1015,7 +1019,8 @@ class Hip3ArbRuntime:
             return False
         eff_hr = self._effective_rl_headroom()
         if eff_hr is None:
-            return self._rl_suppress_alo
+            # Fail-closed until the first successful userRateLimit snapshot arrives
+            return True
         resume_hr = floor_hr + max(100, floor_hr // 2)
         if eff_hr < floor_hr:
             if not self._rl_suppress_alo:
@@ -1030,15 +1035,25 @@ class Hip3ArbRuntime:
             )
         return self._rl_suppress_alo
 
+    def _is_alo_cycle_budget_exhausted(self, pair: str) -> bool:
+        max_per_lot = self.plan.policy.alo_max_places_per_cycle
+        if max_per_lot <= 0 or pair not in self._alo_cycle_state:
+            return False
+        _, _, c_peak, c_cnt, _ = self._alo_cycle_state[pair]
+        return c_cnt >= max_per_lot * max(1, c_peak)
+
     def _note_l1_actions(self, count: int) -> None:
         if count > 0:
             self._rl_local_actions_since_sync += count
             self._refresh_rl_suppression_flag()
 
-    def _apply_rate_limit_snapshot(self, rl: UserRateLimit) -> bool:
+    def _apply_rate_limit_snapshot(self, rl: UserRateLimit, *, actions_before: int | None = None) -> bool:
         was_sup = self._rl_suppress_alo
         self._last_rate_limit = rl
-        self._rl_local_actions_since_sync = 0
+        if actions_before is None:
+            self._rl_local_actions_since_sync = 0
+        else:
+            self._rl_local_actions_since_sync = max(0, self._rl_local_actions_since_sync - actions_before)
         now_sup = self._refresh_rl_suppression_flag()
         return now_sup and not was_sup
 
@@ -3444,15 +3459,40 @@ class Hip3ArbRuntime:
                 return
 
             if pair in self.resting_alo:
+                did_rest_refresh = False
                 if (now_ms - tq.local_ms) > stale_ms:
-                    tq_refreshed = await self._refresh_quote_from_rest_if_quiet(pair_meta.thin_coin)
-                    if tq_refreshed is not None:
-                        tq = tq_refreshed
+                    await self._refresh_quote_from_rest_if_quiet(pair_meta.thin_coin)
+                    did_rest_refresh = True
                 if (now_ms - xq.local_ms) > stale_ms:
-                    xq_refreshed = await self._refresh_quote_from_rest_if_quiet(pair_meta.xyz_coin)
-                    if xq_refreshed is not None:
-                        xq = xq_refreshed
-                now_ms = int(time.time() * 1000)
+                    await self._refresh_quote_from_rest_if_quiet(pair_meta.xyz_coin)
+                    did_rest_refresh = True
+                if did_rest_refresh:
+                    await self._drain_alo_fills_locked(pair_meta)
+                    now_ms = int(time.time() * 1000)
+                    ds_chk = self.ledger.get_or_init_daily(utc_day_from_ms(now_ms))
+                    if ds_chk.halted or self.ledger.reconciliation_lock() is not None:
+                        if pair in self.resting_alo:
+                            await self._cancel_resting_alo_locked(pair_meta, reason="halted_or_locked")
+                        return
+                    tq_cur = self.quotes.get(pair_meta.thin_coin)
+                    xq_cur = self.quotes.get(pair_meta.xyz_coin)
+                    if tq_cur is None or xq_cur is None:
+                        if pair in self.resting_alo:
+                            await self._cancel_resting_alo_locked(pair_meta, reason="stale_or_flat")
+                        return
+                    tq, xq = tq_cur, xq_cur
+                    xyz_prev_1s = _select_xyz_mid_1s(self.xyz_mid_hist.get(pair_meta.xyz_coin), now_ms)
+                    pair_pos = [
+                        p
+                        for p in self.ledger.open_positions()
+                        if p.pair == pair and p.thin_qty > 0 and p.xyz_qty > 0
+                    ]
+                    if not pair_pos:
+                        self._alo_cycle_state.pop(pair, None)
+                        self.last_alo_pullback_ms.pop(pair, None)
+                        if pair in self.resting_alo:
+                            await self._cancel_resting_alo_locked(pair_meta, reason="stale_or_flat")
+                        return
 
             quotes_stale = (now_ms - tq.local_ms) > stale_ms or (now_ms - xq.local_ms) > stale_ms
             if quotes_stale:
@@ -3566,8 +3606,10 @@ class Hip3ArbRuntime:
                     await self._cancel_resting_alo_locked(pair_meta, reason="drift_or_qty_change")
                     return
                 shift_bps = abs(alo_px - ro.px) / ro.px * Decimal("10000") if ro.px > 0 else Decimal("0")
+                budget_exhausted = self._is_alo_cycle_budget_exhausted(pair)
                 needs_reprice = breached_safety_cap or (
-                    shift_bps >= self.plan.policy.alo_reprice_threshold_bps
+                    not budget_exhausted
+                    and shift_bps >= self.plan.policy.alo_reprice_threshold_bps
                     and (now_ms - ro.placed_ms) >= min_reprice_ms
                 )
                 if not needs_reprice:
@@ -3590,7 +3632,17 @@ class Hip3ArbRuntime:
             if pb_cd > 0 and last_pb is not None and (now_ms - last_pb) < pb_cd:
                 return
             last_alo = self.last_alo_action_ms.get(pair)
-            if not (breached_safety_cap or bypass_min_reprice) and last_alo is not None and (now_ms - last_alo) < min_reprice_ms:
+            was_pullback_cancel = (
+                pb_cd > 0
+                and last_pb is not None
+                and last_alo is not None
+                and last_pb >= last_alo
+            )
+            if (
+                not (breached_safety_cap or bypass_min_reprice or was_pullback_cancel)
+                and last_alo is not None
+                and (now_ms - last_alo) < min_reprice_ms
+            ):
                 return
             if self._refresh_rl_suppression_flag():
                 return
@@ -4360,8 +4412,9 @@ class Hip3ArbRuntime:
                 rec_tag = " rec=skipped_in_flight"
             if hasattr(self.info, "user_rate_limit"):
                 try:
+                    rl_act_before = self._rl_local_actions_since_sync
                     rl = await asyncio.to_thread(self.info.user_rate_limit, self.account_address)
-                    self._apply_rate_limit_snapshot(rl)
+                    self._apply_rate_limit_snapshot(rl, actions_before=rl_act_before)
                     if self._rl_suppress_alo and self.resting_alo:
                         for p, ro in list(self.resting_alo.items()):
                             pm = self.pairs_by_name.get(p)
