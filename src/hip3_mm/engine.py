@@ -1137,6 +1137,11 @@ class Hip3MmRuntime:
                 size_reprice_threshold=thr,
                 last_attempt_ms=self.last_slot_attempt_ms.get((coin, slot)),
                 open_chase_refresh_ms=self.plan.policy.open_chase_refresh_ms,
+                unwind_refresh_ms=(
+                    0
+                    if plan_res.session_phase == "wind_down"
+                    else self.plan.policy.unwind_refresh_ms
+                ),
             )
             if should_cancel and rest is not None:
                 if now_ms < self._rl_cancel_backoff_until_ms.get((coin, slot), 0):
@@ -1379,6 +1384,11 @@ class Hip3MmRuntime:
                 size_reprice_threshold=thr,
                 last_attempt_ms=self.last_slot_attempt_ms.get((coin, slot)),
                 open_chase_refresh_ms=self.plan.policy.open_chase_refresh_ms,
+                unwind_refresh_ms=(
+                    0
+                    if plan_res.session_phase == "wind_down"
+                    else self.plan.policy.unwind_refresh_ms
+                ),
             )
             if should_cancel:
                 self.resting_orders[coin].pop(slot, None)

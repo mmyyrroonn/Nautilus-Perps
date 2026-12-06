@@ -324,7 +324,11 @@ def compute_grid_open_quotes(
                         * (Decimal("1") - open_reprice_deadband_ratio)
                         / Decimal("10000")
                     )
-                    and abs(bid_px - eb.px) <= step
+                    and (
+                        (eb.px - bid_px <= step)
+                        if eb.px > bid_px
+                        else (bid_px - eb.px <= step * Decimal("2"))
+                    )
                 ):
                     bid_px = eb.px
             try:
@@ -364,7 +368,11 @@ def compute_grid_open_quotes(
                         * (Decimal("1") - open_reprice_deadband_ratio)
                         / Decimal("10000")
                     )
-                    and abs(ask_px - ea.px) <= step
+                    and (
+                        (ask_px - ea.px <= step)
+                        if ea.px < ask_px
+                        else (ea.px - ask_px <= step * Decimal("2"))
+                    )
                 ):
                     ask_px = ea.px
             try:
@@ -497,6 +505,8 @@ def compute_unwind_quote(
                 )
                 target_px = base_px if force_bbo_unwind else min(base_px, end_px)
 
+        cap_px: Decimal | None = None
+        floor_px: Decimal | None = None
         if min_edge_bps is not None:
             if is_buy:
                 raw_cap = inventory.entry_px * (Decimal("1") - min_edge_bps / Decimal("10000"))
@@ -508,6 +518,31 @@ def compute_unwind_quote(
                 raw_floor = inventory.entry_px * (Decimal("1") + min_edge_bps / Decimal("10000"))
                 floor_px = Decimal(format_hl_px(raw_floor, coin_meta.sz_decimals, round_up=True))
                 target_px = max(target_px, floor_px)
+
+        if (
+            not force_bbo_unwind
+            and existing_unwind is not None
+            and existing_unwind.reduce_only
+            and existing_unwind.is_buy == is_buy
+            and existing_unwind.px > 0
+            and abs(target_px - existing_unwind.px) < u_step
+        ):
+            if (
+                is_buy
+                and existing_unwind.px < bbo.ask_px
+                and (cap_px is None or existing_unwind.px <= cap_px)
+                and Decimal(format_hl_px(existing_unwind.px, coin_meta.sz_decimals, round_up=False))
+                == existing_unwind.px
+            ):
+                target_px = existing_unwind.px
+            elif (
+                (not is_buy)
+                and existing_unwind.px > bbo.bid_px
+                and (floor_px is None or existing_unwind.px >= floor_px)
+                and Decimal(format_hl_px(existing_unwind.px, coin_meta.sz_decimals, round_up=True))
+                == existing_unwind.px
+            ):
+                target_px = existing_unwind.px
 
         # Solo-BBO anti-self-penny guard: never outbid/undercut our own solo top-of-book quote.
         if is_buy:
@@ -613,6 +648,7 @@ def needs_order_replace(
     size_reprice_threshold: Decimal,
     last_attempt_ms: int | None = None,
     open_chase_refresh_ms: int = 0,
+    unwind_refresh_ms: int = 0,
 ) -> tuple[bool, bool]:
     """Return (should_place, should_cancel) honoring stickiness and refresh cooldown."""
     if desired is None:
@@ -637,17 +673,23 @@ def needs_order_replace(
     if not changed:
         return False, False
 
-    is_adverse_or_unwind = (
+    if (
         desired.slot == "unwind_ro"
-        or desired.is_buy != resting.is_buy
-        or desired.reduce_only != resting.reduce_only
-        or desired.sz < resting.sz
-        or (desired.is_buy and desired.px < resting.px)
-        or ((not desired.is_buy) and desired.px > resting.px)
-    )
-    eff_refresh_ms = (
-        min_refresh_ms if is_adverse_or_unwind else max(min_refresh_ms, open_chase_refresh_ms)
-    )
+        and desired.is_buy == resting.is_buy
+        and desired.reduce_only == resting.reduce_only
+    ):
+        eff_refresh_ms = max(min_refresh_ms, unwind_refresh_ms)
+    else:
+        is_adverse_open = (
+            desired.is_buy != resting.is_buy
+            or desired.reduce_only != resting.reduce_only
+            or (desired.sz < resting.sz and sz_diff_ratio >= size_reprice_threshold)
+            or (desired.is_buy and desired.px < resting.px)
+            or ((not desired.is_buy) and desired.px > resting.px)
+        )
+        eff_refresh_ms = (
+            min_refresh_ms if is_adverse_open else max(min_refresh_ms, open_chase_refresh_ms)
+        )
     if (now_ms - resting.placed_ms) < eff_refresh_ms:
         return False, False
     return True, True

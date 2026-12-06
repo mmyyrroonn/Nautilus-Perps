@@ -77,6 +77,7 @@ _POLICY_KEYS = {
     "unwind_step_bps",
     "open_reprice_deadband_ratio",
     "open_chase_refresh_ms",
+    "unwind_refresh_ms",
     "vol_pause_cooldown_secs",
     "min_rate_limit_headroom",
 }
@@ -210,6 +211,7 @@ class Hip3MmPolicy:
     unwind_step_bps: Decimal = Decimal("1.5")
     open_reprice_deadband_ratio: Decimal = Decimal("0")
     open_chase_refresh_ms: int = 0
+    unwind_refresh_ms: int = 0
     vol_pause_cooldown_secs: Decimal = Decimal("0")
     min_rate_limit_headroom: int = 0
 
@@ -490,6 +492,9 @@ def load_hip3_mm_plan(config_path: Path) -> Hip3MmPlan:
         open_chase_ms = req_int(
             pol.get("open_chase_refresh_ms", 0), "policy.open_chase_refresh_ms", 0
         )
+        unwind_ref_ms = req_int(
+            pol.get("unwind_refresh_ms", 0), "policy.unwind_refresh_ms", 0
+        )
         vol_cooldown_s = exact_decimal(
             pol.get("vol_pause_cooldown_secs", "0"),
             "policy.vol_pause_cooldown_secs",
@@ -531,6 +536,7 @@ def load_hip3_mm_plan(config_path: Path) -> Hip3MmPlan:
         unwind_step_bps=unwind_step,
         open_reprice_deadband_ratio=open_deadband,
         open_chase_refresh_ms=open_chase_ms,
+        unwind_refresh_ms=unwind_ref_ms,
         vol_pause_cooldown_secs=vol_cooldown_s,
         min_rate_limit_headroom=min_rl_headroom,
     )
