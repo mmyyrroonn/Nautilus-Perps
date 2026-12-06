@@ -3583,17 +3583,22 @@ def test_v3_skewed_open_and_step_decay_unwind_with_solo_bbo_guard() -> None:
 
 def test_v3_1_sticky_open_deadband_and_asymmetric_chase_refresh(tmp_path: Path) -> None:
     plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-v3.toml")
-    assert plan.policy.open_reprice_deadband_ratio == Decimal("0.30")
-    assert plan.policy.open_chase_refresh_ms == 5000
+    assert plan.policy.open_reprice_deadband_ratio == Decimal("0.40")
+    assert plan.policy.open_chase_refresh_ms == 20000
+    assert plan.policy.unwind_refresh_ms == 5000
+    assert plan.policy.unwind_step_bps == Decimal("3.0")
     assert plan.policy.vol_pause_cooldown_secs == Decimal("15.0")
     assert plan.policy.min_rate_limit_headroom == 300
+    assert plan.limits.max_gross_notional_usd == Decimal("1000")
+    assert any(c.coin == "xyz:SMH" for c in plan.coins)
+    assert all(c.coin != "xyz:MINIMAX" for c in plan.coins)
 
     # Invalid open_reprice_deadband_ratio >= 1 must fail fast
     bad_cfg = tmp_path / "bad_deadband.toml"
     bad_cfg.write_text(
         (REPO_ROOT / "config" / "hip3-mm-500-v3.toml")
         .read_text()
-        .replace('open_reprice_deadband_ratio = "0.30"', 'open_reprice_deadband_ratio = "1.0"')
+        .replace('open_reprice_deadband_ratio = "0.40"', 'open_reprice_deadband_ratio = "1.0"')
     )
     with pytest.raises(Hip3MmConfigError):
         load_hip3_mm_plan(bad_cfg)
@@ -4196,4 +4201,197 @@ def test_v3_1_rate_limit_preflight_reactive_trip_and_reconcile_recovery(tmp_path
 
     asyncio.run(_exercise_reactive_and_reconcile())
     ledger2.close()
+
+
+def test_v3_2_unwind_refresh_anti_jitter_and_two_step_chase_deadband() -> None:
+    plan = load_hip3_mm_plan(REPO_ROOT / "config" / "hip3-mm-500-v3.toml")
+    kioxia_cfg = next(c for c in plan.coins if c.coin == "xyz:KIOXIA")
+    kioxia_meta = CoinMeta("xyz:KIOXIA", 110046, 3, True, 10, True, "")
+
+    # 1. unwind_refresh_ms throttles resting unwind_ro reprices to 5s, while resting=None stays 0ms/500ms
+    rest_u = RestingOrder("unwind_ro", 301, "0xa10cu1", False, Decimal("100.06"), Decimal("0.95"), True, 10_000)
+    des_u = DesiredQuote("unwind_ro", False, Decimal("100.03"), Decimal("0.95"), True)
+    assert needs_order_replace(
+        desired=des_u,
+        resting=rest_u,
+        now_ms=13_000,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.02"),
+        open_chase_refresh_ms=20_000,
+        unwind_refresh_ms=5_000,
+    ) == (False, False)
+    assert needs_order_replace(
+        desired=des_u,
+        resting=rest_u,
+        now_ms=15_100,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.02"),
+        open_chase_refresh_ms=20_000,
+        unwind_refresh_ms=5_000,
+    ) == (True, True)
+    # Side flip on unwind_ro stays fast (500ms), never delayed by 5s
+    des_u_flip = DesiredQuote("unwind_ro", True, Decimal("99.97"), Decimal("0.95"), True)
+    assert needs_order_replace(
+        desired=des_u_flip,
+        resting=rest_u,
+        now_ms=10_600,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.02"),
+        open_chase_refresh_ms=20_000,
+        unwind_refresh_ms=5_000,
+    ) == (True, True)
+    # Initial placement (resting=None, last_attempt_ms=None) is 0ms; failed retry is 500ms
+    assert needs_order_replace(
+        desired=des_u,
+        resting=None,
+        now_ms=10_000,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.02"),
+        last_attempt_ms=None,
+        unwind_refresh_ms=5_000,
+    ) == (True, False)
+    assert needs_order_replace(
+        desired=des_u,
+        resting=None,
+        now_ms=10_600,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.02"),
+        last_attempt_ms=10_000,
+        unwind_refresh_ms=5_000,
+    ) == (True, False)
+
+    # 2. Sub-u_step anti-jitter stickiness in compute_unwind_quote (u_step = 3bp on $100 = $0.03)
+    inv_long = CoinInventory(szi=Decimal("0.950"), entry_px=Decimal("99.90"), opened_ms=10_000)
+    # Post-decay (progress=1.0 at t=200s): mid=100.025 -> end_px=100.04, ask=100.05 -> target=100.04 (diff 0.02 < 0.03 -> stays 100.06!)
+    bbo_wiggle = BboQuote("xyz:KIOXIA", 210_000, 210_000, Decimal("100.00"), Decimal("10"), Decimal("100.05"), Decimal("10"))
+    u_sticky = compute_unwind_quote(
+        coin_meta=kioxia_meta,
+        bbo=bbo_wiggle,
+        inventory=inv_long,
+        existing_unwind=rest_u,
+        ro_true_improve_bbo=False,
+        now_ms=210_000,
+        coin_cfg=kioxia_cfg,
+        unwind_start_spread_ratio=Decimal("0.60"),
+        unwind_end_spread_bps=Decimal("1.5"),
+        unwind_decay_secs=180,
+        unwind_step_bps=Decimal("3.0"),
+    )
+    assert u_sticky is not None and u_sticky.px == Decimal("100.06")
+    # Once target shifts >= u_step (mid=100.01 -> end_px=100.03, diff 0.03 >= 0.03), unwind steps down cleanly!
+    bbo_moved = BboQuote("xyz:KIOXIA", 210_000, 210_000, Decimal("99.98"), Decimal("10"), Decimal("100.04"), Decimal("10"))
+    u_stepped = compute_unwind_quote(
+        coin_meta=kioxia_meta,
+        bbo=bbo_moved,
+        inventory=inv_long,
+        existing_unwind=rest_u,
+        ro_true_improve_bbo=False,
+        now_ms=210_000,
+        coin_cfg=kioxia_cfg,
+        unwind_start_spread_ratio=Decimal("0.60"),
+        unwind_end_spread_bps=Decimal("1.5"),
+        unwind_decay_secs=180,
+        unwind_step_bps=Decimal("3.0"),
+    )
+    assert u_stepped is not None and u_stepped.px == Decimal("100.03")
+    # During wind_down (force_bbo_unwind=True), sub-u_step stickiness is bypassed to join BBO promptly
+    u_wd = compute_unwind_quote(
+        coin_meta=kioxia_meta,
+        bbo=bbo_wiggle,
+        inventory=inv_long,
+        existing_unwind=rest_u,
+        ro_true_improve_bbo=False,
+        now_ms=210_000,
+        coin_cfg=kioxia_cfg,
+        unwind_start_spread_ratio=Decimal("0.60"),
+        unwind_end_spread_bps=Decimal("1.5"),
+        unwind_decay_secs=180,
+        unwind_step_bps=Decimal("3.0"),
+        force_bbo_unwind=True,
+    )
+    assert u_wd is not None and u_wd.px == Decimal("100.05")
+
+    # 3. 2 * step inward chase deadband (step=0.06 at mid=100): bid stays glued up to +2*step, steps on >2*step
+    bbo_base = BboQuote("xyz:KIOXIA", 10_000, 10_000, Decimal("99.99"), Decimal("10"), Decimal("100.01"), Decimal("10"))
+    q_base = compute_grid_open_quotes(
+        coin_meta=kioxia_meta,
+        coin_cfg=kioxia_cfg,
+        bbo=bbo_base,
+        inventory=CoinInventory(),
+        portfolio_gross_usd=Decimal("0"),
+        max_gross_notional_usd=plan.limits.max_gross_notional_usd,
+        min_order_notional_usd=plan.limits.min_order_notional_usd,
+        open_reprice_deadband_ratio=Decimal("0.40"),
+    )
+    bid_base = q_base["bid_open"]  # 99.84 (floor(99.88 / 0.06) * 0.06)
+    ex_bid = {"bid_open": RestingOrder("bid_open", 401, "0xa10cb1", True, bid_base.px, bid_base.sz, False, 10_000)}
+    # Rally +0.10 -> raw_bid=99.98 -> new rung 99.96 (diff = +0.12 = 2 * step -> stays glued at 99.84!)
+    bbo_up_2 = BboQuote("xyz:KIOXIA", 20_000, 20_000, Decimal("100.09"), Decimal("10"), Decimal("100.11"), Decimal("10"))
+    q_up_2 = compute_grid_open_quotes(
+        coin_meta=kioxia_meta,
+        coin_cfg=kioxia_cfg,
+        bbo=bbo_up_2,
+        inventory=CoinInventory(),
+        portfolio_gross_usd=Decimal("0"),
+        max_gross_notional_usd=plan.limits.max_gross_notional_usd,
+        min_order_notional_usd=plan.limits.min_order_notional_usd,
+        existing_orders=ex_bid,
+        open_reprice_deadband_ratio=Decimal("0.40"),
+    )
+    assert q_up_2["bid_open"].px == bid_base.px
+    # Rally +0.18 -> raw_bid=100.06 -> new rung 100.02 (diff = +0.18 = 3 * step > 2 * step -> steps up!)
+    bbo_up_3 = BboQuote("xyz:KIOXIA", 30_000, 30_000, Decimal("100.17"), Decimal("10"), Decimal("100.19"), Decimal("10"))
+    q_up_3 = compute_grid_open_quotes(
+        coin_meta=kioxia_meta,
+        coin_cfg=kioxia_cfg,
+        bbo=bbo_up_3,
+        inventory=CoinInventory(),
+        portfolio_gross_usd=Decimal("0"),
+        max_gross_notional_usd=plan.limits.max_gross_notional_usd,
+        min_order_notional_usd=plan.limits.min_order_notional_usd,
+        existing_orders=ex_bid,
+        open_reprice_deadband_ratio=Decimal("0.40"),
+    )
+    assert q_up_3["bid_open"].px > bid_base.px
+
+    # 4. Fixed-dollar upward bid chase with tiny lot rounding drop (0.949 -> 0.948) MUST keep 20s chase cooldown!
+    rest_fixed = RestingOrder("bid_open", 501, "0xa10cf1", True, Decimal("100.02"), Decimal("0.949"), False, 10_000)
+    des_fixed_chase = DesiredQuote("bid_open", True, Decimal("100.20"), Decimal("0.948"), False)
+    assert needs_order_replace(
+        desired=des_fixed_chase,
+        resting=rest_fixed,
+        now_ms=11_500,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.15"),
+        open_chase_refresh_ms=20_000,
+    ) == (False, False)
+    assert needs_order_replace(
+        desired=des_fixed_chase,
+        resting=rest_fixed,
+        now_ms=30_100,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.15"),
+        open_chase_refresh_ms=20_000,
+    ) == (True, True)
+    # Whereas genuine >=15% exposure cut (0.949 -> 0.500) still fires fast at 500ms
+    des_real_cut = DesiredQuote("bid_open", True, Decimal("100.20"), Decimal("0.500"), False)
+    assert needs_order_replace(
+        desired=des_real_cut,
+        resting=rest_fixed,
+        now_ms=10_600,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.15"),
+        open_chase_refresh_ms=20_000,
+    ) == (True, True)
+    # Wind-down forces unwind_refresh_ms=0 so resting unwind_ro reprices at min_refresh_ms (500ms)
+    assert needs_order_replace(
+        desired=des_u,
+        resting=rest_u,
+        now_ms=10_600,
+        min_refresh_ms=500,
+        size_reprice_threshold=Decimal("0.02"),
+        open_chase_refresh_ms=20_000,
+        unwind_refresh_ms=0,
+    ) == (True, True)
+
 

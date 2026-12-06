@@ -1,7 +1,7 @@
-# Multi-DEX (io + xyz) Growth Mode Wide-Spread Micro-Clip Market Making V3 — $450-$500 Live
-# Scheme B: 10 verified Growth Mode (0.30bp) second-tier markets, $40-$45 micro-clips,
-# positioned-open lock (1 clip/coin) + smooth step-quantized decaying unwind (no 150s cliff), wide 5m vol cap,
-# and strict $8 daily / $10 cumulative loss breakers.
+# Multi-DEX (io + xyz) Growth Mode Wide-Spread Self-Balancing Market Making V3.2 — $450-$500 Live
+# 10 verified Growth Mode (0.30bp, 0.20x cumVlm credit) markets, $85-$95 clips (1 clip/coin lock),
+# $1000 gross cap (avoids open-order reserve starvation across 10 coins; <40% 5x margin hold),
+# 5s/3bp anti-jitter passive unwind + 20s/2-step inward chase throttling + 0ms risk cancels.
 schema_version = 1
 mode = "live"
 environment = "mainnet"
@@ -11,8 +11,8 @@ log_dir = "reports/hip3_mm"
 [[coins]]
 coin = "xyz:KIOXIA"
 xyz_twin = ""
-base_order_notional_usd = "45"
-max_coin_notional_usd = "80"
+base_order_notional_usd = "95"
+max_coin_notional_usd = "120"
 inventory_size_slope = "1.0"
 grid_step_bps = "6.0"
 min_grid_ticks = 2
@@ -23,8 +23,8 @@ disable_during_us_rth = false
 [[coins]]
 coin = "xyz:BABA"
 xyz_twin = ""
-base_order_notional_usd = "45"
-max_coin_notional_usd = "80"
+base_order_notional_usd = "95"
+max_coin_notional_usd = "120"
 inventory_size_slope = "1.0"
 grid_step_bps = "5.5"
 min_grid_ticks = 2
@@ -35,8 +35,8 @@ disable_during_us_rth = false
 [[coins]]
 coin = "xyz:NET"
 xyz_twin = ""
-base_order_notional_usd = "40"
-max_coin_notional_usd = "75"
+base_order_notional_usd = "85"
+max_coin_notional_usd = "110"
 inventory_size_slope = "1.0"
 grid_step_bps = "6.5"
 min_grid_ticks = 2
@@ -45,22 +45,22 @@ ro_false_behind_bbo_ticks = 2
 disable_during_us_rth = false
 
 [[coins]]
-coin = "xyz:MINIMAX"
+coin = "xyz:SMH"
 xyz_twin = ""
-base_order_notional_usd = "40"
-max_coin_notional_usd = "75"
+base_order_notional_usd = "95"
+max_coin_notional_usd = "120"
 inventory_size_slope = "1.0"
-grid_step_bps = "6.5"
+grid_step_bps = "6.0"
 min_grid_ticks = 2
-min_half_spread_bps = "13.0"
+min_half_spread_bps = "12.0"
 ro_false_behind_bbo_ticks = 2
 disable_during_us_rth = false
 
 [[coins]]
 coin = "xyz:MRNA"
 xyz_twin = ""
-base_order_notional_usd = "40"
-max_coin_notional_usd = "75"
+base_order_notional_usd = "85"
+max_coin_notional_usd = "110"
 inventory_size_slope = "1.0"
 grid_step_bps = "5.5"
 min_grid_ticks = 2
@@ -71,8 +71,8 @@ disable_during_us_rth = true
 [[coins]]
 coin = "xyz:CRCL"
 xyz_twin = ""
-base_order_notional_usd = "45"
-max_coin_notional_usd = "80"
+base_order_notional_usd = "95"
+max_coin_notional_usd = "120"
 inventory_size_slope = "1.0"
 grid_step_bps = "5.0"
 min_grid_ticks = 2
@@ -83,20 +83,20 @@ disable_during_us_rth = false
 [[coins]]
 coin = "io:ANTH"
 xyz_twin = ""
-base_order_notional_usd = "45"
-max_coin_notional_usd = "80"
+base_order_notional_usd = "95"
+max_coin_notional_usd = "120"
 inventory_size_slope = "1.0"
-grid_step_bps = "4.0"
+grid_step_bps = "4.5"
 min_grid_ticks = 2
-min_half_spread_bps = "8.0"
+min_half_spread_bps = "8.5"
 ro_false_behind_bbo_ticks = 2
 disable_during_us_rth = false
 
 [[coins]]
 coin = "io:OAI"
 xyz_twin = ""
-base_order_notional_usd = "40"
-max_coin_notional_usd = "75"
+base_order_notional_usd = "85"
+max_coin_notional_usd = "110"
 inventory_size_slope = "1.0"
 grid_step_bps = "7.5"
 min_grid_ticks = 2
@@ -107,8 +107,8 @@ disable_during_us_rth = false
 [[coins]]
 coin = "io:DRAM"
 xyz_twin = "xyz:DRAM"
-base_order_notional_usd = "40"
-max_coin_notional_usd = "75"
+base_order_notional_usd = "85"
+max_coin_notional_usd = "110"
 inventory_size_slope = "1.0"
 grid_step_bps = "5.0"
 min_grid_ticks = 2
@@ -119,12 +119,12 @@ disable_during_us_rth = false
 [[coins]]
 coin = "io:NBIS"
 xyz_twin = "xyz:NBIS"
-base_order_notional_usd = "40"
-max_coin_notional_usd = "75"
+base_order_notional_usd = "85"
+max_coin_notional_usd = "110"
 inventory_size_slope = "1.0"
-grid_step_bps = "5.0"
+grid_step_bps = "5.5"
 min_grid_ticks = 2
-min_half_spread_bps = "10.0"
+min_half_spread_bps = "11.0"
 ro_false_behind_bbo_ticks = 2
 disable_during_us_rth = true
 
@@ -148,8 +148,9 @@ weekdays = [0, 1, 2, 3, 4]
 
 [policy]
 min_refresh_ms = 500
-open_chase_refresh_ms = 5000
-open_reprice_deadband_ratio = "0.30"
+unwind_refresh_ms = 5000
+open_chase_refresh_ms = 20000
+open_reprice_deadband_ratio = "0.40"
 vol_pause_cooldown_secs = "15.0"
 min_rate_limit_headroom = 300
 open_size_reprice_threshold = "0.15"
@@ -160,7 +161,7 @@ inventory_skew_mult = "0"
 unwind_start_spread_ratio = "0.60"
 unwind_end_spread_bps = "1.5"
 unwind_decay_secs = 180
-unwind_step_bps = "1.5"
+unwind_step_bps = "3.0"
 unwind_min_profit_bps = "0"
 unwind_profit_hold_secs = 0
 unwind_breakeven_hold_secs = 0
@@ -175,19 +176,19 @@ xyz_lead_block_bps = "8.0"
 vol_pause_1m_bps = "25.0"
 vol_emergency_5m_bps = "180.0"
 max_hold_secs = 900
-slow_bleed_stop_usd = "1.2"
+slow_bleed_stop_usd = "1.8"
 coin_cooldown_secs = 900
 maker_fee_bps = "0.30"
 taker_fee_bps = "0.90"
 
 [risk]
 allowed_dexes = ["io", "xyz"]
-max_order_notional_usd = "60"
-max_coin_notional_usd = "90"
-max_gross_notional_usd = "600"
+max_order_notional_usd = "110"
+max_coin_notional_usd = "130"
+max_gross_notional_usd = "1000"
 max_daily_loss_usd = "8"
 max_total_loss_usd = "10"
-max_coin_stop_loss_usd = "2.0"
+max_coin_stop_loss_usd = "2.5"
 target_leverage = 5
 min_start_equity_usd = "300"
 emergency_ioc_slippage_bps = "35.0"
