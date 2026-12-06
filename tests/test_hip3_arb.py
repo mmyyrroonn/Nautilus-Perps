@@ -6552,6 +6552,73 @@ def test_alo_quota_efficiency_rate_limit_guard_and_cycle_budget(tmp_path: Path, 
             await rt._on_pair_update(pm)
             assert placed_oids == [501, 502, 503, 504] and rt.resting_alo[pm.pair].oid == 504
 
+            # R3 #2: In-flight quiet REST refresh must NOT overwrite a newer _current_quote_fresh REST quote or xyz_mid_hist
+            now_s[0] += 20.0
+            t7b = int(now_s[0] * 1000)
+            info.xyz_book = ("126.85", "5.0", "126.87", "5.0")
+            in_nested_fresh = [False]
+
+            def _inject_concurrent_fresh_rest(coin: str):
+                if coin == pm.xyz_coin and not in_nested_fresh[0]:
+                    in_nested_fresh[0] = True
+                    try:
+                        info.xyz_book = ("126.20", "5.0", "126.22", "5.0")
+                        now_s[0] += 0.01
+                        rt._current_quote_fresh(pm.xyz_coin, force_refresh=True)
+                    finally:
+                        info.xyz_book = ("126.85", "5.0", "126.87", "5.0")
+
+            info.on_l2_hook = _inject_concurrent_fresh_rest
+            q_r3 = await rt._refresh_quote_from_rest_if_quiet(pm.xyz_coin)
+            info.on_l2_hook = None
+            assert q_r3 is not None and q_r3.bid_px == Decimal("126.20")
+            assert rt.quotes[pm.xyz_coin].bid_px == Decimal("126.20")
+            assert rt.xyz_mid_hist[pm.xyz_coin][-1][1] == Decimal("126.21")
+
+            # R3 #1: Slow (>1s) thin REST refresh must NOT erase a fresh adverse xyz momentum signal
+            cur_504 = rt.resting_alo[pm.pair]
+            rt.resting_alo[pm.pair] = RestingAloOrder(
+                pair=cur_504.pair,
+                thin_coin=cur_504.thin_coin,
+                thin_asset=cur_504.thin_asset,
+                direction=cur_504.direction,
+                is_buy=cur_504.is_buy,
+                oid=cur_504.oid,
+                cloid=cur_504.cloid,
+                px=Decimal("125.00"),  # far below safety cap so only adverse_xyz_momentum can cancel
+                orig_qty=cur_504.orig_qty,
+                rem_qty=cur_504.rem_qty,
+                placed_ms=t7b,
+                eligible_lot_ids=cur_504.eligible_lot_ids,
+            )
+            now_s[0] += 20.0  # make thin stale
+            t8_prev = int(now_s[0] * 1000)
+            rt._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": t8_prev, "bbo": [{"px": "126.55", "sz": "5.0"}, {"px": "126.57", "sz": "5.0"}]},
+                t8_prev,
+            )
+            now_s[0] += 1.0  # 1s later, xyz drops ~15bp (exceeds 10bp adverse_xyz_1s_block_bps) while thin is still stale
+            t8 = int(now_s[0] * 1000)
+            rt.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("126.5"), Decimal("126.5"), Decimal("0.00001"), t8)
+            rt.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("126.5"), Decimal("126.5"), Decimal("0.00002"), t8)
+            rt._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": t8, "bbo": [{"px": "126.36", "sz": "5.0"}, {"px": "126.38", "sz": "5.0"}]},
+                t8,
+            )
+            thin_l2_called = [False]
+
+            def _slow_thin_l2(coin: str):
+                if coin == pm.thin_coin:
+                    thin_l2_called[0] = True
+                    now_s[0] += 1.5
+
+            cancels_before_r3 = len(canceled_cloids)
+            info.on_l2_hook = _slow_thin_l2
+            await rt._on_pair_update(pm)
+            info.on_l2_hook = None
+            assert thin_l2_called[0] is False
+            assert len(canceled_cloids) == cancels_before_r3 + 1 and pm.pair not in rt.resting_alo
+
             # Local optimistic deduction between reconciles triggers suppression right below 2000
             rt._apply_rate_limit_snapshot(UserRateLimit(Decimal("3700"), 11700, 13700, 0))  # headroom=2000
             assert rt._rl_suppress_alo is False

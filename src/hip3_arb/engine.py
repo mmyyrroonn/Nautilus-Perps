@@ -1094,6 +1094,9 @@ class Hip3ArbRuntime:
                 and a_px > 0
                 and a_sz > 0
             ):
+                cur_live = self.quotes.get(coin)
+                if cur_live is not None and l1_ms < cur_live.l1_ms:
+                    return cur_live
                 q = BboQuote(
                     coin=coin,
                     l1_ms=l1_ms,
@@ -1104,11 +1107,13 @@ class Hip3ArbRuntime:
                     ask_sz=a_sz,
                 )
                 self.quotes[coin] = q
+                self._bbo_ws_seq[coin] = self._bbo_ws_seq.get(coin, 0) + 1
                 self._one_sided_quotes.pop(coin, None)
                 if coin in self.xyz_mid_hist:
                     self.xyz_mid_hist[coin].append((now_ms, q.mid_px))
                 return q
         self.quotes.pop(coin, None)
+        self._bbo_ws_seq[coin] = self._bbo_ws_seq.get(coin, 0) + 1
         if b0 is not None or a0 is not None:
             with suppress(Exception):
                 self._one_sided_quotes[coin] = (
@@ -1157,6 +1162,7 @@ class Hip3ArbRuntime:
                 ask_sz=Decimal(str(lv[1][0]["sz"])),
             )
             self.quotes[coin] = q
+            self._bbo_ws_seq[coin] = self._bbo_ws_seq.get(coin, 0) + 1
             self._one_sided_quotes.pop(coin, None)
             if coin in self.xyz_mid_hist:
                 self.xyz_mid_hist[coin].append((now_ms, q.mid_px))
@@ -3466,8 +3472,25 @@ class Hip3ArbRuntime:
                     await self._cancel_resting_alo_locked(pair_meta, reason="rate_limit_headroom")
                 return
 
+            def _is_adverse_xyz(direction_: str, xyz_mid_: Decimal, prev_mid_: Decimal | None) -> bool:
+                if prev_mid_ is None or prev_mid_ <= 0:
+                    return False
+                adv_bps = (
+                    ((xyz_mid_ - prev_mid_) / prev_mid_ * Decimal("10000"))
+                    if direction_ == "buy_thin"
+                    else ((prev_mid_ - xyz_mid_) / prev_mid_ * Decimal("10000"))
+                )
+                return adv_bps >= self.plan.policy.adverse_xyz_1s_block_bps
+
+            did_rest_refresh = False
+            pre_refresh_now_ms = now_ms
             if pair in self.resting_alo:
-                did_rest_refresh = False
+                if (now_ms - xq.local_ms) <= stale_ms and _is_adverse_xyz(
+                    pair_pos[0].direction, xq.mid_px, xyz_prev_1s
+                ):
+                    await self._cancel_resting_alo_locked(pair_meta, reason="adverse_xyz_momentum")
+                    self.last_alo_pullback_ms[pair] = int(time.time() * 1000)
+                    return
                 if (now_ms - tq.local_ms) > stale_ms:
                     await self._refresh_quote_from_rest_if_quiet(pair_meta.thin_coin)
                     did_rest_refresh = True
@@ -3513,15 +3536,10 @@ class Hip3ArbRuntime:
                 return
 
             direction = pair_pos[0].direction
-            adverse_exit = False
-            if xyz_prev_1s is not None and xyz_prev_1s > 0:
-                xyz_mid = xq.mid_px
-                adv_exit_bps = (
-                    ((xyz_mid - xyz_prev_1s) / xyz_prev_1s * Decimal("10000"))
-                    if direction == "buy_thin"
-                    else ((xyz_prev_1s - xyz_mid) / xyz_prev_1s * Decimal("10000"))
-                )
-                adverse_exit = adv_exit_bps >= self.plan.policy.adverse_xyz_1s_block_bps
+            adverse_exit = _is_adverse_xyz(direction, xq.mid_px, xyz_prev_1s)
+            if not adverse_exit and did_rest_refresh and xq.local_ms >= pre_refresh_now_ms:
+                xyz_prev_at_tick = _select_xyz_mid_1s(self.xyz_mid_hist.get(pair_meta.xyz_coin), xq.local_ms)
+                adverse_exit = _is_adverse_xyz(direction, xq.mid_px, xyz_prev_at_tick)
             if adverse_exit:
                 if pair in self.resting_alo:
                     await self._cancel_resting_alo_locked(pair_meta, reason="adverse_xyz_momentum")
