@@ -5936,3 +5936,195 @@ def test_xyz_l1_depth_caps_common_qty_and_bulk_entry(tmp_path: Path, monkeypatch
         asyncio.run(_run_onesided())
     finally:
         ledger_ws.close()
+
+    # 6) Codex R2 regressions: (a) serial hedge succeeds when non-executable xyz side withdraws;
+    # (b) fully filled bulk entry (delta==0) does not halt on empty book;
+    # (c) queued one_sided_bbo cleanup does not cancel replacement Alo order 402.
+    plan_r2 = load_hip3_arb_plan(_single_pair_runtime_cfg(tmp_path, "bbo_onesided_r2"))
+    ledger_r2 = Hip3ArbLedger(plan_r2.state_path, plan_r2.log_dir)
+    try:
+        class _EmptyBookInfo(_FakeInfo):
+            def __init__(self):
+                super().__init__()
+                self.empty_xyz_book = False
+
+            def l2_book(self, coin: str):
+                if self.empty_xyz_book and coin == "xyz:ANT":
+                    return {"time": now_ms, "levels": [[], []]}
+                return super().l2_book(coin)
+
+            def user_fills_by_time(self, address: str, start_time: int, end_time: int | None = None):
+                return []
+
+            def order_status(self, address: str, oid: int | str):
+                return {
+                    "status": "order",
+                    "order": {"status": "canceled", "order": {"oid": oid, "origSz": "0.23", "sz": "0.23"}},
+                }
+
+        info_r2 = _EmptyBookInfo()
+        alo_orders: list[str] = []
+        alo_cancels: list[str] = []
+
+        class _R2Exec(_FakeExec):
+            def __init__(self):
+                super().__init__(responses=[])
+                self.mode = "serial_onesided"
+                self.rt_ref: Hip3ArbRuntime | None = None
+                self.pm_ref: PairMeta | None = None
+
+            async def send_bulk_orders(self, wires: list[dict[str, Any]]) -> BulkOrderOutcome:
+                self.sent_batches.append(wires)
+                assert self.rt_ref is not None and self.pm_ref is not None
+                if self.mode == "serial_onesided":
+                    if len(self.sent_batches) == 1:
+                        # Withdraw xyz ASK while xyz BID stays live for the SELL hedge
+                        self.rt_ref._ingest_bbo_message(
+                            {
+                                "coin": self.pm_ref.xyz_coin,
+                                "time": now_ms + 10,
+                                "bbo": [{"px": "127.18", "sz": "5.0"}, None],
+                            },
+                            now_ms + 10,
+                        )
+                        return BulkOrderOutcome(True, "ok", 5.0, (LegFillResult(Decimal("0.23"), Decimal("127.00"), 11, "filled"),), ())
+                    return BulkOrderOutcome(True, "ok", 5.0, (LegFillResult(Decimal("0.23"), Decimal("127.18"), 12, "filled"),), ())
+                if self.mode == "bulk_empty_book":
+                    # Both sides vanish mid-flight + REST book empty, yet both legs filled cleanly (delta == 0)
+                    info_r2.empty_xyz_book = True
+                    self.rt_ref._ingest_bbo_message(
+                        {"coin": self.pm_ref.xyz_coin, "time": now_ms + 20, "bbo": [None, None]},
+                        now_ms + 20,
+                    )
+                    return BulkOrderOutcome(
+                        True,
+                        "ok",
+                        5.0,
+                        (
+                            LegFillResult(Decimal("0.23"), Decimal("127.00"), 21, "filled"),
+                            LegFillResult(Decimal("0.23"), Decimal("127.25"), 22, "filled"),
+                        ),
+                        ({"filled": {}}, {"filled": {}}),
+                    )
+                alo_orders.append(str(wires[0]["c"]))
+                return BulkOrderOutcome(True, "ok", 1.0, (LegFillResult(Decimal("0"), Decimal("0"), 400 + len(alo_orders), "resting"),), ())
+
+            async def cancel_by_cloid(self, cancels: list[tuple[int, str]]) -> CancelOutcome:
+                alo_cancels.append(cancels[0][1])
+                assert self.rt_ref is not None and self.pm_ref is not None
+                if len(alo_cancels) == 1:
+                    # One-sided withdrawal queues cleanup for order 401, then book recovers before 402 is placed
+                    self.rt_ref._ingest_bbo_message(
+                        {"coin": self.pm_ref.xyz_coin, "time": now_ms + 50, "bbo": [{"px": "126.70", "sz": "5.0"}, None]},
+                        now_ms + 50,
+                    )
+                    self.rt_ref._ingest_bbo_message(
+                        {
+                            "coin": self.pm_ref.xyz_coin,
+                            "time": now_ms + 55,
+                            "bbo": [{"px": "126.70", "sz": "5.0"}, {"px": "126.72", "sz": "5.0"}],
+                        },
+                        now_ms + 55,
+                    )
+                    self.rt_ref._ingest_bbo_message(
+                        {
+                            "coin": self.pm_ref.thin_coin,
+                            "time": now_ms + 56,
+                            "bbo": [{"px": "126.65", "sz": "5.0"}, {"px": "126.90", "sz": "5.0"}],
+                        },
+                        now_ms + 56,
+                    )
+                return CancelOutcome(True, "ok", 1.0, ("success",), ())
+
+        exec_r2 = _R2Exec()
+        rt2 = Hip3ArbRuntime(
+            plan=plan_r2,
+            info_client=info_r2,
+            ledger=ledger_r2,
+            account_address="0x" + "22" * 20,
+            exec_client=exec_r2,
+            execute_live=True,
+        )
+        exec_r2.rt_ref = rt2
+
+        async def _run_r2_cases():
+            await rt2.preflight(live_mode=True)
+            monkeypatch.setattr("src.hip3_arb.engine.time.time", lambda: now_ms / 1000.0)
+            pm = rt2.pairs_by_name["ANTH_SHARE"]
+            exec_r2.pm_ref = pm
+            rt2.ctxs[pm.thin_coin] = AssetCtx(pm.thin_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00001"), now_ms)
+            rt2.ctxs[pm.xyz_coin] = AssetCtx(pm.xyz_coin, Decimal("127.0"), Decimal("127.0"), Decimal("0.00002"), now_ms)
+
+            # (a) Serial entry (14bp < 15bp bulk) with xyz ask disappearing mid-flight -> hedges on live xyz bid, no halt
+            info_r2.empty_xyz_book = True
+            rt2._ingest_bbo_message(
+                {"coin": pm.thin_coin, "time": now_ms, "bbo": [{"px": "126.90", "sz": "5.0"}, {"px": "127.00", "sz": "5.0"}]},
+                now_ms,
+            )
+            rt2._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": now_ms, "bbo": [{"px": "127.18", "sz": "5.0"}, {"px": "127.20", "sz": "5.0"}]},
+                now_ms,
+            )
+            await rt2._on_pair_update(pm)
+            assert len(exec_r2.sent_batches) == 2
+            assert pm.xyz_coin not in rt2.quotes
+            open_a = ledger_r2.open_positions()
+            assert len(open_a) == 1 and open_a[0].thin_qty == Decimal("0.23") and open_a[0].xyz_qty == Decimal("0.23")
+            assert not ledger_r2.get_or_init_daily(utc_day_from_ms(now_ms)).halted
+
+            # (b) Fully filled OPEN_BULK (19.7bp) with empty book mid-flight -> delta==0 skips quote fetch, no halt
+            exec_r2.mode = "bulk_empty_book"
+            rt2.last_pair_action_ms.clear()
+            rt2._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": now_ms + 15, "bbo": [{"px": "127.25", "sz": "5.0"}, {"px": "127.27", "sz": "5.0"}]},
+                now_ms + 15,
+            )
+            await rt2._on_pair_update(pm)
+            open_b = ledger_r2.open_positions()
+            assert len(open_b) == 2 and open_b[-1].thin_qty == Decimal("0.23") and open_b[-1].xyz_qty == Decimal("0.23")
+            assert not ledger_r2.get_or_init_daily(utc_day_from_ms(now_ms)).halted
+
+            # (c) Queued one_sided_bbo cleanup during reprice (401 -> 402) must NOT cancel replacement order 402
+            info_r2.empty_xyz_book = False
+            ledger_r2.mark_all_open_flattened("reset", now_ms)
+            ledger_r2.add_open_position(
+                pair=pm.pair,
+                group_name="para",
+                thin_coin=pm.thin_coin,
+                xyz_coin=pm.xyz_coin,
+                direction="sell_thin",
+                qty=Decimal("0.23"),
+                thin_qty=Decimal("0.23"),
+                xyz_qty=Decimal("0.23"),
+                thin_entry_px=Decimal("127.20"),
+                xyz_entry_px=Decimal("127.00"),
+                entry_edge_bps=Decimal("15.7"),
+                opened_ms=now_ms - 60_000,
+            )
+            exec_r2.mode = "alo_reprice"
+            rt2._alo_stream_ready = True
+            rt2.last_pair_action_ms.clear()
+            rt2._ingest_bbo_message(
+                {"coin": pm.thin_coin, "time": now_ms + 30, "bbo": [{"px": "126.80", "sz": "5.0"}, {"px": "127.05", "sz": "5.0"}]},
+                now_ms + 30,
+            )
+            rt2._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": now_ms + 30, "bbo": [{"px": "126.85", "sz": "5.0"}, {"px": "126.87", "sz": "5.0"}]},
+                now_ms + 30,
+            )
+            await rt2._on_pair_update(pm)
+            assert len(alo_orders) == 1 and pm.pair in rt2.resting_alo and rt2.resting_alo[pm.pair].oid == 401
+            # Move xyz down -> safety_pullback cancels 401 (during which one-sided withdrawal queues cleanup) and places 402
+            rt2._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": now_ms + 40, "bbo": [{"px": "126.78", "sz": "5.0"}, {"px": "126.80", "sz": "5.0"}]},
+                now_ms + 40,
+            )
+            await rt2._on_pair_update(pm)
+            if rt2.in_flight_tasks:
+                await asyncio.gather(*list(rt2.in_flight_tasks))
+            assert len(alo_orders) == 2 and alo_cancels == [alo_orders[0]]
+            assert pm.pair in rt2.resting_alo and rt2.resting_alo[pm.pair].oid == 402
+
+        asyncio.run(_run_r2_cases())
+    finally:
+        ledger_r2.close()
