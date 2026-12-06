@@ -1318,7 +1318,10 @@ class Hip3ArbRuntime:
                     break
 
                 if is_exit:
-                    xq = self._current_quote_fresh(pair_meta.xyz_coin, side="buy" if xyz_needed_is_buy else "sell")
+                    try:
+                        xq = self._current_quote_fresh(pair_meta.xyz_coin, side="buy" if xyz_needed_is_buy else "sell")
+                    except RuntimeError:
+                        break
                 else:
                     try:
                         tq = self._current_quote_fresh(pair_meta.thin_coin, side="buy" if thin_is_buy_orig else "sell")
@@ -1822,49 +1825,15 @@ class Hip3ArbRuntime:
                 xyz_step = Decimal(10) ** (-pair_meta.xyz_sz_dec)
                 hedge_qty = (thin_fill.filled_sz // xyz_step) * xyz_step
                 try:
-                    xq_now = self._current_quote_fresh(pair_meta.xyz_coin, side="buy" if xyz_is_buy else "sell")
-                    xyz_ref = xq_now.ask_px if xyz_is_buy else xq_now.bid_px
-                    if hedge_qty > 0 and hedge_qty * xyz_ref >= Decimal("10.1"):
-                        xyz_wire = build_single_leg_wire(
-                            asset=pair_meta.xyz_asset,
-                            sz_dec=pair_meta.xyz_sz_dec,
-                            is_buy=xyz_is_buy,
-                            qty=hedge_qty,
-                            quote=xq_now,
-                            slippage_bps=self.plan.policy.serial_xyz_hedge_slippage_bps,
-                            reduce_only=False,
-                        )
-                        out_xyz = await self.exec_client.send_bulk_orders([xyz_wire])
-                        xyz_fill = _safe_leg(out_xyz, 0)
-                        total_ack = round(out_thin.ack_ms + out_xyz.ack_ms, 2)
-                        self.ledger.record_execution(
-                            ts_ms=int(time.time() * 1000),
-                            pair=pair_meta.pair,
-                            action="OPEN_SERIAL_XYZ",
-                            direction=decision.direction,
-                            target_qty=hedge_qty,
-                            thin_filled_qty=Decimal("0"),
-                            thin_avg_px=Decimal("0"),
-                            xyz_filled_qty=xyz_fill.filled_sz,
-                            xyz_avg_px=xyz_fill.avg_px,
-                            ack_ms=out_xyz.ack_ms,
-                            thin_oid=None,
-                            xyz_oid=xyz_fill.oid,
-                            raw_statuses=out_xyz.raw_statuses,
-                            outcome=xyz_fill.status,
-                        )
-                        if xyz_fill.filled_sz > 0:
-                            self.ledger.update_open_position_legs(
-                                provisional_pos_id,
-                                qty=min(thin_fill.filled_sz, xyz_fill.filled_sz),
-                                thin_qty=thin_fill.filled_sz,
-                                xyz_qty=xyz_fill.filled_sz,
-                                thin_entry_px=thin_fill.avg_px,
-                                xyz_entry_px=xyz_fill.avg_px,
-                                entry_edge_bps=decision.edge_bps,
-                            )
-                    else:
-                        xyz_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "error", "below_min_notional_hedge")
+                    xq_now: BboQuote | None = self._current_quote_fresh(
+                        pair_meta.xyz_coin,
+                        side="buy" if xyz_is_buy else "sell",
+                    )
+                except RuntimeError:
+                    xq_now = None
+                try:
+                    if xq_now is None:
+                        xyz_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "error", "empty_xyz_book")
                         total_ack = out_thin.ack_ms
                         self.ledger.record_execution(
                             ts_ms=int(time.time() * 1000),
@@ -1880,8 +1849,68 @@ class Hip3ArbRuntime:
                             thin_oid=None,
                             xyz_oid=None,
                             raw_statuses=(),
-                            outcome="error:below_min_notional_hedge",
+                            outcome="error:empty_xyz_book",
                         )
+                    else:
+                        xyz_ref = xq_now.ask_px if xyz_is_buy else xq_now.bid_px
+                        if hedge_qty > 0 and hedge_qty * xyz_ref >= Decimal("10.1"):
+                            xyz_wire = build_single_leg_wire(
+                                asset=pair_meta.xyz_asset,
+                                sz_dec=pair_meta.xyz_sz_dec,
+                                is_buy=xyz_is_buy,
+                                qty=hedge_qty,
+                                quote=xq_now,
+                                slippage_bps=self.plan.policy.serial_xyz_hedge_slippage_bps,
+                                reduce_only=False,
+                            )
+                            out_xyz = await self.exec_client.send_bulk_orders([xyz_wire])
+                            xyz_fill = _safe_leg(out_xyz, 0)
+                            total_ack = round(out_thin.ack_ms + out_xyz.ack_ms, 2)
+                            self.ledger.record_execution(
+                                ts_ms=int(time.time() * 1000),
+                                pair=pair_meta.pair,
+                                action="OPEN_SERIAL_XYZ",
+                                direction=decision.direction,
+                                target_qty=hedge_qty,
+                                thin_filled_qty=Decimal("0"),
+                                thin_avg_px=Decimal("0"),
+                                xyz_filled_qty=xyz_fill.filled_sz,
+                                xyz_avg_px=xyz_fill.avg_px,
+                                ack_ms=out_xyz.ack_ms,
+                                thin_oid=None,
+                                xyz_oid=xyz_fill.oid,
+                                raw_statuses=out_xyz.raw_statuses,
+                                outcome=xyz_fill.status,
+                            )
+                            if xyz_fill.filled_sz > 0:
+                                self.ledger.update_open_position_legs(
+                                    provisional_pos_id,
+                                    qty=min(thin_fill.filled_sz, xyz_fill.filled_sz),
+                                    thin_qty=thin_fill.filled_sz,
+                                    xyz_qty=xyz_fill.filled_sz,
+                                    thin_entry_px=thin_fill.avg_px,
+                                    xyz_entry_px=xyz_fill.avg_px,
+                                    entry_edge_bps=decision.edge_bps,
+                                )
+                        else:
+                            xyz_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "error", "below_min_notional_hedge")
+                            total_ack = out_thin.ack_ms
+                            self.ledger.record_execution(
+                                ts_ms=int(time.time() * 1000),
+                                pair=pair_meta.pair,
+                                action="OPEN_SERIAL_XYZ",
+                                direction=decision.direction,
+                                target_qty=hedge_qty,
+                                thin_filled_qty=Decimal("0"),
+                                thin_avg_px=Decimal("0"),
+                                xyz_filled_qty=Decimal("0"),
+                                xyz_avg_px=Decimal("0"),
+                                ack_ms=0.0,
+                                thin_oid=None,
+                                xyz_oid=None,
+                                raw_statuses=(),
+                                outcome="error:below_min_notional_hedge",
+                            )
                 except Exception as exc:
                     reason = f"serial_entry_hedge_unknown:{pair_meta.pair}:{type(exc).__name__}"
                     self.ledger.record_execution(
@@ -2435,55 +2464,82 @@ class Hip3ArbRuntime:
                 all_pair_open_xyz = sum((p.xyz_qty for p in same_dir_open), Decimal("0"))
                 all_pair_rem_thin = sum((p.thin_qty for p in same_dir_open), Decimal("0"))
                 if all_pair_rem_thin > 0 and hedge_close_qty < all_pair_open_xyz:
-                    xq_chk = self._current_quote_fresh(pair_meta.xyz_coin, side="buy" if xyz_exit_buy else "sell")
-                    x_chk_px = xq_chk.ask_px if xyz_exit_buy else xq_chk.bid_px
-                    hedge_ntl = hedge_close_qty * x_chk_px
-                    carried_pair_usd = max(Decimal("0"), all_pair_open_xyz - all_pair_rem_thin) * x_chk_px
-                    global_carried_usd = self._global_carried_unhedged_usd(exclude_pair=pair_meta.pair)
-                    if hedge_ntl < MIN_EXIT_ORDER_USD and (
-                        carried_pair_usd + global_carried_usd
-                    ) <= self.plan.limits.max_unhedged_usd:
-                        defer_sub_min_ntl = True
-                        self._log(
-                            f"[LIVE ALO_HEDGE_DEFER] {pair_meta.pair} thin_fill={thin_fill.filled_sz} "
-                            f"deferred_xyz={hedge_close_qty} (${hedge_ntl:.2f} < ${MIN_EXIT_ORDER_USD})"
-                        )
+                    with suppress(RuntimeError):
+                        xq_chk = self._current_quote_fresh(pair_meta.xyz_coin, side="buy" if xyz_exit_buy else "sell")
+                        x_chk_px = xq_chk.ask_px if xyz_exit_buy else xq_chk.bid_px
+                        hedge_ntl = hedge_close_qty * x_chk_px
+                        carried_pair_usd = max(Decimal("0"), all_pair_open_xyz - all_pair_rem_thin) * x_chk_px
+                        global_carried_usd = self._global_carried_unhedged_usd(exclude_pair=pair_meta.pair)
+                        if hedge_ntl < MIN_EXIT_ORDER_USD and (
+                            carried_pair_usd + global_carried_usd
+                        ) <= self.plan.limits.max_unhedged_usd:
+                            defer_sub_min_ntl = True
+                            self._log(
+                                f"[LIVE ALO_HEDGE_DEFER] {pair_meta.pair} thin_fill={thin_fill.filled_sz} "
+                                f"deferred_xyz={hedge_close_qty} (${hedge_ntl:.2f} < ${MIN_EXIT_ORDER_USD})"
+                            )
             if defer_sub_min_ntl:
                 xyz_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "deferred", "sub_min_ntl_partial")
                 total_ack = thin_ack_ms
             elif hedge_close_qty > 0:
-                xq_now = self._current_quote_fresh(pair_meta.xyz_coin, side="buy" if xyz_exit_buy else "sell")
-                xyz_wire = build_single_leg_wire(
-                    asset=pair_meta.xyz_asset,
-                    sz_dec=pair_meta.xyz_sz_dec,
-                    is_buy=xyz_exit_buy,
-                    qty=hedge_close_qty,
-                    quote=xq_now,
-                    slippage_bps=self.plan.policy.serial_xyz_hedge_slippage_bps * slippage_scale,
-                    reduce_only=True,
-                )
-                out_xyz = await self.exec_client.send_bulk_orders([xyz_wire])
-                xyz_fill = _safe_leg(out_xyz, 0)
-                total_ack = round(thin_ack_ms + out_xyz.ack_ms, 2)
-                self.ledger.record_execution(
-                    ts_ms=int(time.time() * 1000),
-                    pair=pair_meta.pair,
-                    action=f"CLOSE_{mode_tag}_XYZ",
-                    direction=pos.direction,
-                    target_qty=hedge_close_qty,
-                    thin_filled_qty=Decimal("0"),
-                    thin_avg_px=Decimal("0"),
-                    xyz_filled_qty=xyz_fill.filled_sz,
-                    xyz_avg_px=xyz_fill.avg_px,
-                    ack_ms=out_xyz.ack_ms,
-                    thin_oid=None,
-                    xyz_oid=xyz_fill.oid,
-                    raw_statuses=out_xyz.raw_statuses,
-                    outcome=xyz_fill.status,
-                )
-                if xyz_fill.filled_sz > 0:
-                    _reduce_lots_fifo(Decimal("0"), xyz_fill.filled_sz)
-                    _book_exit_fill(Decimal("0"), Decimal("0"), xyz_fill.filled_sz, xyz_fill.avg_px)
+                try:
+                    xq_now: BboQuote | None = self._current_quote_fresh(
+                        pair_meta.xyz_coin,
+                        side="buy" if xyz_exit_buy else "sell",
+                    )
+                except RuntimeError:
+                    xq_now = None
+                if xq_now is None:
+                    xyz_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "error", "empty_xyz_book")
+                    total_ack = thin_ack_ms
+                    self.ledger.record_execution(
+                        ts_ms=int(time.time() * 1000),
+                        pair=pair_meta.pair,
+                        action=f"CLOSE_{mode_tag}_XYZ",
+                        direction=pos.direction,
+                        target_qty=hedge_close_qty,
+                        thin_filled_qty=Decimal("0"),
+                        thin_avg_px=Decimal("0"),
+                        xyz_filled_qty=Decimal("0"),
+                        xyz_avg_px=Decimal("0"),
+                        ack_ms=0.0,
+                        thin_oid=None,
+                        xyz_oid=None,
+                        raw_statuses=(),
+                        outcome="error:empty_xyz_book",
+                    )
+                else:
+                    xyz_wire = build_single_leg_wire(
+                        asset=pair_meta.xyz_asset,
+                        sz_dec=pair_meta.xyz_sz_dec,
+                        is_buy=xyz_exit_buy,
+                        qty=hedge_close_qty,
+                        quote=xq_now,
+                        slippage_bps=self.plan.policy.serial_xyz_hedge_slippage_bps * slippage_scale,
+                        reduce_only=True,
+                    )
+                    out_xyz = await self.exec_client.send_bulk_orders([xyz_wire])
+                    xyz_fill = _safe_leg(out_xyz, 0)
+                    total_ack = round(thin_ack_ms + out_xyz.ack_ms, 2)
+                    self.ledger.record_execution(
+                        ts_ms=int(time.time() * 1000),
+                        pair=pair_meta.pair,
+                        action=f"CLOSE_{mode_tag}_XYZ",
+                        direction=pos.direction,
+                        target_qty=hedge_close_qty,
+                        thin_filled_qty=Decimal("0"),
+                        thin_avg_px=Decimal("0"),
+                        xyz_filled_qty=xyz_fill.filled_sz,
+                        xyz_avg_px=xyz_fill.avg_px,
+                        ack_ms=out_xyz.ack_ms,
+                        thin_oid=None,
+                        xyz_oid=xyz_fill.oid,
+                        raw_statuses=out_xyz.raw_statuses,
+                        outcome=xyz_fill.status,
+                    )
+                    if xyz_fill.filled_sz > 0:
+                        _reduce_lots_fifo(Decimal("0"), xyz_fill.filled_sz)
+                        _book_exit_fill(Decimal("0"), Decimal("0"), xyz_fill.filled_sz, xyz_fill.avg_px)
             else:
                 xyz_fill = LegFillResult(Decimal("0"), Decimal("0"), None, "deferred", "sub_step_remainder")
                 total_ack = thin_ack_ms
@@ -2825,12 +2881,18 @@ class Hip3ArbRuntime:
                                 self.ledger.set_reconciliation_lock(halt_msg)
                                 self._log(f"[HALT] {halt_msg}")
                     return
-                if (
-                    reason == "one_sided_bbo"
-                    and pair_meta.thin_coin in self.quotes
-                    and pair_meta.xyz_coin in self.quotes
-                ):
-                    return
+                if reason in ("one_sided_bbo", "periodic_stale_bbo"):
+                    stale_ms = int(self.plan.runtime.quote_stale_secs * Decimal("1000"))
+                    now_chk_ms = int(time.time() * 1000)
+                    tq_chk = self.quotes.get(pair_meta.thin_coin)
+                    xq_chk = self.quotes.get(pair_meta.xyz_coin)
+                    if (
+                        tq_chk is not None
+                        and xq_chk is not None
+                        and (now_chk_ms - tq_chk.local_ms) <= stale_ms
+                        and (now_chk_ms - xq_chk.local_ms) <= stale_ms
+                    ):
+                        return
                 await self._cancel_resting_alo_locked(pair_meta, reason=reason)
 
         task = asyncio.create_task(_worker())
@@ -4137,11 +4199,17 @@ class Hip3ArbRuntime:
                         or (now_ms - tq.local_ms) > stale_ms
                         or (now_ms - xq.local_ms) > stale_ms
                     )
-                    if halted_now or is_stale:
-                        self._schedule_alo_reconcile_cleanup(
-                            pm,
-                            reason="periodic_halt" if halted_now else "periodic_stale_bbo",
-                        )
+                    if halted_now:
+                        self._schedule_alo_reconcile_cleanup(pm, reason="periodic_halt")
+                    elif is_stale:
+                        ro_st = self.resting_alo.get(pair)
+                        if ro_st is not None:
+                            self._schedule_alo_reconcile_cleanup(
+                                pm,
+                                reason="periodic_stale_bbo",
+                                target_oid=ro_st.oid,
+                                target_cloid=ro_st.cloid,
+                            )
             if (
                 self.execute_live
                 and (self.resting_alo or self._alo_oid_to_pair)

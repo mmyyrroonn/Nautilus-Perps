@@ -6125,6 +6125,60 @@ def test_xyz_l1_depth_caps_common_qty_and_bulk_entry(tmp_path: Path, monkeypatch
             assert len(alo_orders) == 2 and alo_cancels == [alo_orders[0]]
             assert pm.pair in rt2.resting_alo and rt2.resting_alo[pm.pair].oid == 402
 
+            # (e) Queued periodic_stale_bbo bound to 401 (or after fresh quotes return) must NOT cancel replacement order 402
+            rt2._schedule_alo_reconcile_cleanup(
+                pm,
+                reason="periodic_stale_bbo",
+                target_oid=401,
+                target_cloid=alo_orders[0],
+            )
+            rt2._schedule_alo_reconcile_cleanup(
+                pm,
+                reason="periodic_stale_bbo",
+                target_oid=402,
+                target_cloid=alo_orders[1],
+            )
+            if rt2.in_flight_tasks:
+                await asyncio.gather(*list(rt2.in_flight_tasks))
+            assert alo_cancels == [alo_orders[0]]
+            assert pm.pair in rt2.resting_alo and rt2.resting_alo[pm.pair].oid == 402
+
+            # (d) Serial buy_thin where BOTH xyz bid and ask disappear mid-flight -> pre-submit empty_xyz_book unwinds thin cleanly without hedge_unknown halt
+            rt2.resting_alo.clear()
+            ledger_r2.mark_all_open_flattened("reset2", now_ms + 60)
+            rt2.last_pair_action_ms.clear()
+            info_r2.empty_xyz_book = True
+
+            class _EmptyXyzUnwindExec(_FakeExec):
+                async def send_bulk_orders(self, wires: list[dict[str, Any]]) -> BulkOrderOutcome:
+                    self.sent_batches.append(wires)
+                    if len(self.sent_batches) == 1:
+                        # Thin leg fills 0.23; simultaneously xyz book goes completely empty [None, None]
+                        rt2._ingest_bbo_message(
+                            {"coin": pm.xyz_coin, "time": now_ms + 70, "bbo": [None, None]},
+                            now_ms + 70,
+                        )
+                        return BulkOrderOutcome(True, "ok", 5.0, (LegFillResult(Decimal("0.23"), Decimal("127.00"), 31, "filled"),), ())
+                    # Second order must be RECOVER_UNWIND_THIN (sell thin, reduceOnly=True), NOT an xyz hedge!
+                    assert wires[0]["a"] == pm.thin_asset and wires[0]["b"] is False and wires[0]["r"] is True
+                    return BulkOrderOutcome(True, "ok", 5.0, (LegFillResult(Decimal("0.23"), Decimal("126.95"), 32, "filled"),), ())
+
+            unwind_exec = _EmptyXyzUnwindExec(responses=[])
+            rt2.exec_client = unwind_exec
+            rt2._ingest_bbo_message(
+                {"coin": pm.thin_coin, "time": now_ms + 65, "bbo": [{"px": "126.90", "sz": "5.0"}, {"px": "127.00", "sz": "5.0"}]},
+                now_ms + 65,
+            )
+            rt2._ingest_bbo_message(
+                {"coin": pm.xyz_coin, "time": now_ms + 65, "bbo": [{"px": "127.18", "sz": "5.0"}, {"px": "127.20", "sz": "5.0"}]},
+                now_ms + 65,
+            )
+            await rt2._on_pair_update(pm)
+            assert len(unwind_exec.sent_batches) == 2
+            assert ledger_r2.open_positions() == []
+            assert not ledger_r2.get_or_init_daily(utc_day_from_ms(now_ms)).halted
+            assert ledger_r2.reconciliation_lock() is None
+
         asyncio.run(_run_r2_cases())
     finally:
         ledger_r2.close()
